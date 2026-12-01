@@ -37,4 +37,23 @@ new_stats=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
     test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$stats" | overlimits "$handle")"
 done
+
+# Preserve both token buckets and the unshaped reverse path. Only forward
+# packets to the two QUIC sinks are eligible for deterministic loss.
+tc qdisc add dev lo handle ffff: ingress
+for port in 19771 19772; do
+    tc filter add dev lo parent ffff: protocol ip prio "$port" u32 \
+        match ip protocol 17 0xff match ip dport "$port" 0xffff action pass random determ drop 97
+done
+setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+    env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_LOSS_PORTS=19771,19772 \
+    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    tests/test_group_bandwidth.py::test_mixed_quic_delivery_estimate_under_loss
+loss_stats=$(tc -s qdisc show dev lo)
+for handle in 10 20; do
+    test "$(printf '%s\n' "$loss_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$new_stats" | overlimits "$handle")"
+done
+for port in 19771 19772; do
+    tc -s filter show dev lo parent ffff: pref "$port" | grep -Eq 'dropped [1-9][0-9]*'
+done
 NAMESPACE

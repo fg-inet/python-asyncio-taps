@@ -370,6 +370,110 @@ async def test_mixed_quic_load_survives_shared_link_loss():
         assert link.dropped and link.peak > 1
 
 
+async def datagram_delivery_estimate(link_bps, port, *, mixed=True):
+    loop = asyncio.get_running_loop()
+    count = link_bps // 2000
+    packets = [i.to_bytes(4, "big") + bytes(680 + i % 47) for i in range(count)]
+    stream_payload = bytes(range(250)) * (2 * count) if mixed else b""
+    received_ids = []
+    receiver = Receiver(0)
+
+    class Sink:
+        def record(self, member, data):
+            receiver.record(member, data)
+            if member:
+                received_ids.append(int.from_bytes(data[:4], "big"))
+
+    async with AsyncExitStack() as stack:
+        server, address = await quic_sink(Sink(), datagrams=True, port=port)
+        stack.callback(server.close)
+        if not port:
+            proxy, link = await loop.create_datagram_endpoint(
+                lambda: FifoLink(address, link_bps / 8), local_addr=LOCAL,
+            )
+            stack.callback(link.close)
+            link.drop_every = 97
+            port = proxy.get_extra_info("sockname")[1]
+        remote = taps.RemoteEndpoint().with_address(LOCAL[0]).with_port(port).with_protocol("quic")
+        security = taps.SecurityParameters()
+        security.add_trust_ca(str(KEYS / "MyRootCA.pem"))
+        security.with_server_name("localhost")
+        security.set_alpn_protocols(["group-load"])
+        stream = await taps.Preconnection(remote_endpoint=remote, security_parameters=security).initiate(timeout=5)
+        stack.push_async_callback(stream.close_group)
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        assoc = stream.quic_association
+        assert channel.quic_association is assoc
+        delivery = assoc.protocol.datagram_delivery
+        slots = asyncio.Semaphore(8)
+
+        async def admitted(ref, conn):
+            slots.release()
+
+        channel.on_sent(admitted)
+        start = loop.time()
+        async with asyncio.timeout(35):
+            if mixed:
+                await stream.send(stream_payload)
+            for packet in packets:
+                await slots.acquire()
+                await channel.send(packet)
+            # Elicit ACKs beyond the final data packet so even a tail loss can resolve.
+            while (delivery.acked_frames + delivery.lost_frames < count
+                   or receiver.totals[0] < len(stream_payload)):
+                await assoc.protocol.ping()
+                await asyncio.sleep(0.025)
+
+        ids = set(received_ids)
+        assert len(received_ids) == len(ids) and ids < set(range(count))
+        observed = sum(len(packets[i]) for i in ids)
+        offered = sum(map(len, packets))
+        assert receiver.totals == [len(stream_payload), observed]
+        assert receiver.digests[0].digest() == hashlib.sha256(stream_payload).digest()
+        assert delivery.snapshot() == {
+            "packetizedFrames": count, "packetizedBytes": offered,
+            "ackedFrames": len(ids), "ackedBytes": observed,
+            "declaredLostFrames": count - len(ids), "declaredLostBytes": offered - observed,
+        }
+        if mixed:
+            counts, duration = receiver.concurrent_window()
+            assert duration > 1 and min(counts) > 0.25 * min(receiver.totals)
+        else:
+            counts, duration = receiver.totals, receiver.arrivals[-1][0] - start
+        received_bps = sum(counts) * 8 / duration
+        [entry] = [e for e in stream.connection_context.get_performance_cache_snapshot() if e["sendThroughputSamples"]]
+        samples = entry["sendThroughputSamples"]
+        for conn in (stream, channel):
+            snapshot = conn.get_properties()["readOnly"]["quicAssociation"]
+            assert snapshot["sendThroughputSamplesRecorded"] == samples
+            assert snapshot["datagramDelivery"] == delivery.snapshot()
+        rate = entry["maxSendThroughputBps"]
+        print(f"QUIC {'mixed' if mixed else 'DATAGRAM only'}: link={link_bps} "
+              f"received={received_bps:.0f} estimate={rate:.0f} bit/s, "
+              f"samples={samples}, DATAGRAM acked={observed} lost={offered - observed} bytes ({count-len(ids)} frames)")
+        assert samples >= 2
+        assert 0.7 * received_bps <= rate <= 1.4 * received_bps
+        # Sparse traffic still has genuine packet ACKs, but not saturated demand.
+        for _ in range(6):
+            await channel.send(packets[0])
+            await asyncio.sleep(0.25)
+        assert assoc._delivery_samples_recorded == samples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("bps", "index"), [(4_000_000, 0), (12_000_000, 1)])
+async def test_mixed_quic_delivery_estimate_under_loss(bps, index, caplog):
+    caplog.set_level(logging.WARNING, logger="pytaps.transports")
+    ports = os.getenv("PYTAPS_QUIC_LOSS_PORTS")
+    await datagram_delivery_estimate(bps, int(ports.split(",")[index]) if ports else 0)
+
+
+@pytest.mark.asyncio
+async def test_datagram_only_send_estimate_without_stream_demand(caplog):
+    caplog.set_level(logging.WARNING, logger="pytaps.transports")
+    await datagram_delivery_estimate(4_000_000, 0, mixed=False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("protocol", "batch"), [
     pytest.param("udp", True, id="udp-batch"),

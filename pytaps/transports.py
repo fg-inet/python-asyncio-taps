@@ -41,6 +41,7 @@ try:
         StreamReset,
     )
     from aioquic.quic.packet import pull_quic_header
+    from .quic_datagram_metrics import DatagramDelivery
     from .quic_probes import send_standby_responses
 except ImportError:
     Buffer = None
@@ -291,6 +292,7 @@ class PytapsQuicProtocol(
 ):
     def __init__(self, quic, *, association):
         super().__init__(quic, stream_handler=self._handle_stream)
+        self.datagram_delivery = DatagramDelivery(quic)
         self.association = association
         self._initial_transport = None
         self._initial_transport_token = object()
@@ -826,7 +828,7 @@ class QuicAssociationManager:
         self.previous_path = previous_path
         self.current_path = path.copy()
         self.path_change_count += 1
-        self._delivery.reset_window()
+        self._reset_datagram_delivery_window()
 
         group = (
             self.anchor_connection.connection_group
@@ -1172,7 +1174,7 @@ class QuicAssociationManager:
                 raise
 
             self.migration_in_progress = True
-            self._delivery.reset_window()
+            self._reset_datagram_delivery_window()
             self._migration_transport = candidate_transport
             self._migration_transport_token = token
             self._migration_waiter = self.loop.create_future()
@@ -1492,6 +1494,7 @@ class QuicAssociationManager:
 
     def resource_snapshot(self):
         quic = getattr(self.protocol, "_quic", None)
+        delivery = getattr(self.protocol, "datagram_delivery", None)
         pending_outbound_datagrams = len(
             getattr(quic, "_datagrams_pending", ())
         )
@@ -1518,6 +1521,7 @@ class QuicAssociationManager:
             "earlyDataRejected": self.early_data_rejected,
             "performance": self.performance_snapshot(),
             "sendThroughputSamplesRecorded": self._delivery_samples_recorded,
+            "datagramDelivery": delivery.snapshot() if delivery is not None else None,
             "currentPath": self.current_path.copy(),
             "previousPath": self.previous_path.copy(),
             "pathChangeCount": self.path_change_count,
@@ -1606,7 +1610,12 @@ class QuicAssociationManager:
             for stream_id in self.streams_by_id
         )
 
-    def _begin_delivery_wait(self, transport, now):
+    def _reset_datagram_delivery_window(self):
+        self._delivery.reset_window()
+        if (delivery := getattr(self.protocol, "datagram_delivery", None)) is not None:
+            delivery.new_epoch()
+
+    def _begin_delivery_wait(self, transport, now, *, datagram=False):
         # Count unsatisfied application demand only when the writer could use
         # new transport credit, not a local rate cap or peer flow-control stall.
         if (not self.handshake_complete or self.migration_in_progress or self._closing
@@ -1614,21 +1623,23 @@ class QuicAssociationManager:
                 or transport._send_window.byte_limit is not None):
             return False
         quic = self.protocol._quic
-        stream = quic._streams.get(transport.stream_id)
-        if (stream is None or stream.is_blocked or stream.sender.highest_offset >= stream.max_stream_data_remote
-                or getattr(quic, "_remote_max_data_used", 0) >= getattr(quic, "_remote_max_data", 0)):
-            return False
+        if not datagram:
+            stream = quic._streams.get(transport.stream_id)
+            if (stream is None or stream.is_blocked or stream.sender.highest_offset >= stream.max_stream_data_remote
+                    or getattr(quic, "_remote_max_data_used", 0) >= getattr(quic, "_remote_max_data", 0)):
+                return False
         if now >= self._delivery.next_poll:
-            self._sample_stream_delivery(quic, now)
+            self._sample_delivery(quic, now)
         self._delivery.enter(now)
         return True
 
-    def _sample_stream_delivery(self, quic, now):
+    def _sample_delivery(self, quic, now):
         path = self.current_path
         if not path["local"] or not path["remote"] or not self._active_network_path_is_validated():
             self._delivery.reset_window()
             return
-        acked = 0
+        delivery = getattr(self.protocol, "datagram_delivery", None)
+        acked = delivery.eligible_acked_bytes if delivery is not None else 0
         ids = []
         for stream_id, transport in self.streams_by_id.items():
             stream = quic._streams.get(stream_id)
@@ -1647,7 +1658,7 @@ class QuicAssociationManager:
         if rate is not None and (context := self._association_context()) is not None:
             if context.record_performance_observation(
                 path["local"], path["remote"], "quic", network_id=network,
-                send_throughput_bps=rate, source="aioquic-stream-acked",
+                send_throughput_bps=rate, source="aioquic-acked-payload",
             ):
                 self._delivery_samples_recorded += 1
 
@@ -2630,6 +2641,10 @@ class QuicAssociationManager:
                     # A capped channel allows only one unsent provider frame.
                     # Start its window at packetization, not before a possible
                     # congestion wait that could otherwise release a burst.
+                    delivery = getattr(self.protocol, "datagram_delivery", None)
+                    if (delivery is not None and transport._send_window.byte_limit is None
+                            and self.handshake_complete and not self.migration_in_progress):
+                        data = delivery.eligible_payload(data)
                     self.protocol._quic.send_datagram_frame(data)
                     if transport._send_window.byte_limit is not None:
                         transport._pending_rate_charge = payload_size or 0
@@ -2638,6 +2653,7 @@ class QuicAssociationManager:
                 else:
                     wait = waiter = self._new_transport_state_waiter()
                     delay = None
+            measuring = waiter is not None and self._begin_delivery_wait(transport, self.loop.time(), datagram=True)
             if context is not None and context.lifetime is not None:
                 remaining = context.created_at + context.lifetime - time.monotonic()
                 delay = remaining if delay is None else min(delay, remaining)
@@ -2646,6 +2662,8 @@ class QuicAssociationManager:
             except asyncio.TimeoutError:
                 pass  # Recheck the live rate, provider capacity and message lifetime.
             finally:
+                if measuring:
+                    self._delivery.leave(self.loop.time())
                 if waiter is not None:
                     self._transport_state_waiters.discard(waiter)
 
@@ -2726,7 +2744,9 @@ class QuicAssociationManager:
             raise RuntimeError(
                 "Raw QUIC provides one association-wide datagram channel"
             )
-        self.datagram_transport = transport
+        if self.datagram_transport is not transport:
+            self._reset_datagram_delivery_window()
+            self.datagram_transport = transport
         pending = self.pending_datagrams
         self.pending_datagrams = []
         for data, is_early_data in pending:
@@ -2748,6 +2768,7 @@ class QuicAssociationManager:
     def remove_datagram(self, transport):
         if self.datagram_transport is transport:
             self.datagram_transport = None
+            self._reset_datagram_delivery_window()
         self._replace_anchor(transport.connection)
         self.transport_state_changed()
 
@@ -4810,7 +4831,10 @@ class QuicDatagramTransport(FramedDatagramTransport):
         return self._raw_closed
 
     def apply_connection_properties(self, *, strict_property=None):
+        previous_limit = self._send_window.byte_limit
         self._apply_datagram_rates()
+        if self._send_window.byte_limit != previous_limit:
+            self.association._reset_datagram_delivery_window()
         policy = self.connection.transport_properties.get(
             "multipathPolicy"
         )

@@ -66,3 +66,84 @@ async def test_rate_and_peer_credit_stalls_are_not_backlogged_time():
     quic._remote_max_data_used = quic._remote_max_data
     assert not manager._begin_delivery_wait(tx, 3)
     assert manager._delivery.writers == 0 and manager._delivery.busy == 0
+    assert manager._begin_delivery_wait(tx, 4, datagram=True)
+    manager._delivery.leave(5)
+    assert manager._delivery.busy == 1
+
+
+def test_datagram_accounting_follows_packet_outcomes_not_queue_admission():
+    pytest.importorskip("aioquic")
+    from aioquic.quic.packet import QuicPacketType
+    from aioquic.quic.packet_builder import QuicDeliveryState
+    from pytaps.quic_datagram_metrics import DatagramDelivery
+
+    encoded = []
+
+    def write(builder, data, frame_type):
+        if not builder.room:
+            return False
+        encoded.append(bytes(data))
+        return True
+
+    provider = SimpleNamespace(_write_datagram_frame=write)
+    delivery = DatagramDelivery(provider)
+    packet = SimpleNamespace(packet_type=QuicPacketType.ZERO_RTT, delivery_handlers=[])
+    builder = SimpleNamespace(room=True, _packet=packet)
+    assert provider._write_datagram_frame(builder, b"early", 0x31)
+    assert not packet.delivery_handlers
+    packet.packet_type = QuicPacketType.ONE_RTT
+    builder.room = False
+    assert not provider._write_datagram_frame(builder, b"no room", 0x31)
+    assert not packet.delivery_handlers and delivery.packetized_frames == 0
+
+    builder.room = True
+    old = delivery.eligible_payload(b"old")
+    delivery.new_epoch()
+    for data in (old, b"capped", delivery.eligible_payload(b"fresh")):
+        assert provider._write_datagram_frame(builder, data, 0x31)
+    assert encoded == [b"early", b"old", b"capped", b"fresh"]
+    assert delivery.acked_bytes == delivery.eligible_acked_bytes == 0
+    for notify, args in packet.delivery_handlers:
+        notify(QuicDeliveryState.ACKED, *args)
+    packet.delivery_handlers.clear()
+    provider._write_datagram_frame(builder, delivery.eligible_payload(b"lost"), 0x31)
+    notify, args = packet.delivery_handlers.pop()
+    notify(QuicDeliveryState.LOST, *args)
+    assert delivery.eligible_acked_bytes == 5
+    assert delivery.snapshot() == {
+        "packetizedFrames": 4, "packetizedBytes": 18, "ackedFrames": 3,
+        "ackedBytes": 14, "declaredLostFrames": 1, "declaredLostBytes": 4,
+    }
+
+
+@pytest.mark.asyncio
+async def test_mixed_rate_uses_only_unique_stream_and_eligible_datagram_ack_deltas(monkeypatch):
+    manager = QuicAssociationManager(loop=asyncio.get_running_loop())
+    path = {"local": ("127.0.0.1", 1), "remote": ("127.0.0.1", 2)}
+    manager.current_path = path
+    stream = SimpleNamespace(_buffer_start=0, _acked=[], _reset_error_code=None)
+    quic = SimpleNamespace(_streams={0: SimpleNamespace(sender=stream)})
+    meter = SimpleNamespace(eligible_acked_bytes=0, acked_bytes=9000, lost_bytes=6000, packetized_bytes=40000)
+    manager.protocol = SimpleNamespace(_quic=quic, datagram_delivery=meter)
+    manager.streams_by_id[0] = SimpleNamespace(can_send=True, raw_closed=False, _send_window=SimpleNamespace(byte_limit=None))
+    rates = []
+
+    def observe(local, remote, protocol, *, network_id, send_throughput_bps, source):
+        assert (local, remote, protocol) == (path["local"], path["remote"], "quic")
+        rates.append(send_throughput_bps)
+        return True
+
+    monkeypatch.setattr(manager, "_active_network_path_is_validated", lambda: True)
+    monkeypatch.setattr(manager, "_association_context", lambda: SimpleNamespace(record_performance_observation=observe))
+    monkeypatch.setattr(manager, "_performance_network_id", lambda: None)
+    manager._delivery.enter(0)
+    for now in range(3):
+        stream._buffer_start = now * 200
+        meter.eligible_acked_bytes = now * 300
+        meter.lost_bytes += 500
+        meter.acked_bytes += 700
+        meter.packetized_bytes += 1500
+        manager._sample_delivery(quic, now)
+    manager._delivery.leave(2)
+    assert rates == [8 * (200 + 300)]
+    assert manager._delivery_samples_recorded == 1

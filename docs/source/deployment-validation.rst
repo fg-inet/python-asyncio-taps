@@ -118,8 +118,27 @@ QUIC streams send distinguishable payloads to one aioquic peer. Compare
 the sum of the receiver's stream bytes with the single shared cache entry
 (``maxSendThroughputBps``), not with the rate of either stream alone.
 Sparse and rate-capped traffic before the bulk transfer must yield no sample;
-sparse traffic afterwards must not refresh it. DATAGRAM frames, retransmissions
-and handshake bytes are not stream goodput.
+sparse traffic afterwards must not refresh it.
+
+The final control adds a forward drop every 97th UDP packet on each queue.
+A reliable STREAM and a cloned RFC 9221 DATAGRAM channel send concurrently to
+one peer on one association. The peer checks the stream hash, records unique
+DATAGRAM sequence numbers, and independently measures payload bits per second
+while both channels are active. Each shaper must show additional pressure and
+each loss filter must report drops. To run just the portable equivalent
+without Linux privileges, run::
+
+   python -m pytest -q -rP tests/test_group_bandwidth.py::test_mixed_quic_delivery_estimate_under_loss
+
+The association's ``datagramDelivery`` diagnostic distinguishes packetized,
+ACKed and declared-lost 1-RTT frame counts and payload bytes. Unresolved
+frames do not count as delivered. Only eligible ACKed bytes join unique
+STREAM bytes in the shared throughput estimate. QUIC framing, retransmissions
+and handshake overhead are not payload. An ACK means the peer transport
+received the packet, not that the application read the message
+(`RFC 9221, Section 5.2 <https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2>`_).
+The deterministic control checks exact agreement with this receiver; on a
+reordering path, a packet declared lost may in fact arrive late.
 
 First run: IPv4 NAT
 -------------------

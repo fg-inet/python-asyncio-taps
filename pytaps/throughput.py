@@ -38,7 +38,7 @@ def _quic_interval_rate(before, after, elapsed):
 
 
 class AssociationSendRate:
-    """Integrate the union (not the sum) of qualified stream-writer waits."""
+    """Integrate the union (not the sum) of qualified QUIC writer waits."""
 
     def __init__(self):
         self.writers = 0

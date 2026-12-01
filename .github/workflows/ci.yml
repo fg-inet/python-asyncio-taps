@@ -38,6 +38,10 @@ jobs:
         run: |
           python -m ruff check .
 
+      - name: Verify shaped TCP, TLS and QUIC goodput, including mixed QUIC under loss
+        if: matrix.python-version == '3.14'
+        run: sh tests/interop/tcp_throughput.sh "$(command -v python)"
+
       - name: Test
         run: |
           python -m pytest -q -W error
@@ -63,7 +67,3 @@ jobs:
         if: matrix.python-version == '3.14'
         run: |
           sh tests/interop/tcp_contention.sh "$(command -v python)"
-
-      - name: Verify sender throughput against shaped TCP, TLS and cloned QUIC peer goodput
-        if: matrix.python-version == '3.14'
-        run: sh tests/interop/tcp_throughput.sh "$(command -v python)"
