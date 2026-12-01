@@ -96,6 +96,22 @@ util-linux and iproute2 installed::
 The runner uses no external host or port. It logs receiver rates, kernel TCP
 statistics and traffic-control counters; pytest runs without root privileges.
 
+TCP send throughput
+-------------------
+
+On Linux, compare the cached send estimate with the receiver's application
+bytes divided by elapsed time on two separately shaped loopback paths::
+
+   sh tests/interop/tcp_throughput.sh "$(command -v python)"
+
+The runner uses a disposable network namespace, 4 and 12 Mbit/s forward
+queues and unshaped ACKs. It tests plain TCP and TLS/TCP, first with sparse
+request/reply traffic (no estimate expected), then with a backlogged sender.
+It checks the received payload, both queue counters, and the estimates on
+each path. The sender counts acknowledged TCP payload, which for TLS includes
+record overhead; the receiver counts plaintext. Neither number is a bandwidth
+reservation or a prediction of reverse-direction capacity.
+
 First run: IPv4 NAT
 -------------------
 

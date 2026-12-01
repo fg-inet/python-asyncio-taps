@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **694 passed, 11 skipped** on 2026-12-01, including negotiated
+  peer: **700 passed, 13 skipped** on 2026-12-01, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -61,13 +61,19 @@ At the time of this audit:
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  two Linux network-namespace RTT cases, and one Network.framework TLS
+  four Linux network-namespace RTT/throughput cases, and one Network.framework TLS
   listener case requiring a keychain identity.
 - TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
   Linux populated the cache from kernel measurements. In a Linux namespace
   with 40 ms of added return-path delay, TCP reported 40.44 ms versus
   0.41 ms on the control; TLS/TCP reported 40.66 ms versus 0.60 ms.
   These are kernel smoothed RTTs, not TLS handshake or echo times.
+- Linux sender throughput versus receiver goodput on 4 and 12 Mbit/s shaped
+  paths (Mbit/s, estimate versus received): TCP 3.84 vs 3.83 and 11.48 vs
+  11.43; TLS/TCP 3.82 vs 3.82 and 11.48 vs 11.43. Sparse sends on the same
+  connections produced no estimate. Reproduce with
+  ``tests/interop/tcp_throughput.sh``; these are loopback observations, not
+  claims about Internet capacity.
 - Linux/Python 3.11 loopback: **43 passed**, one external case deselected,
   across the UDP checksum, UDP ECN and STUN suites. This includes the
   Linux-specific case skipped above; no public UDP service was used.
@@ -147,7 +153,7 @@ Cross-RFC status
        advisories, and automatic validated QUIC handover. Native Linux netlink
        and BSD routing-socket events drive policy refreshes. Per-path resolver
        views, pooling, concurrent multipath,
-       throughput estimation, and several optional transport mappings remain
+       broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
 Latest correctness fixes
@@ -320,8 +326,9 @@ RFC 9621 audit
        averages and separately expires per-network/path/endpoint/protocol RTT,
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
-       contribute kernel RTT and variation on Linux and macOS. Authoritative DNS TTL,
-       TLS/TCP tickets, TFO, throughput, persistence, and subnet
+       contribute kernel RTT and variation on Linux and macOS, and measured
+       send throughput on Linux. Authoritative DNS TTL,
+       TLS/TCP tickets, TFO, persistence, and subnet
        aggregation are absent.
    * - Cache and session isolation
      - ``verified``
@@ -741,7 +748,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        establishment state feeds the cache, as do TCP and TLS/TCP kernel
        estimates. Candidate path/endpoint ordering and racing delays consume
        matching history without overriding required path constraints.
-       Throughput, subnet aggregation, persistent state, authoritative DNS
+       For send-capable Capacity-Seeking races, the largest recent qualified
+       send rate breaks ties between otherwise equivalent paths or endpoints.
+       Rates expire independently (five minutes by default, at most 64 per
+       cache entry). Subnet aggregation, persistent state, authoritative DNS
        TTL, TLS/TCP tickets, and TFO are not integrated.
    * - Connection pooling
      - ``missing``
@@ -769,9 +779,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        DSCP markings are applied where supported. Active and accepted sockets
        sample Linux ``TCP_INFO`` or Darwin ``TCP_CONNECTION_INFO`` on establishment
        and subsequent I/O (at most once per second). Absent kernel measurements
-       stay unknown; establishment latency is cached separately. TCP Fast Open,
-       RFC 5482 User Timeout advertisement, broader keepalive controls, and
-       throughput caching remain incomplete.
+       stay unknown; establishment latency is cached separately. Linux also
+       measures acknowledged TCP payload bits per second across two consecutive
+       busy, backlogged intervals. Application-limited, capped and materially
+       receiver-window-limited intervals do not count. The cache exposes
+       ``maxSendThroughputBps`` (unknown if absent) and ``sendThroughputSamples``.
+       No receive-rate estimate, Darwin throughput reader or general link
+       capacity measurement is inferred. TCP Fast Open, RFC 5482 User Timeout
+       advertisement and broader keepalive controls remain incomplete.
    * - UDP
      - ``partial``
      - Datagram establishment, listening, per-peer Connections, transfer,
@@ -891,7 +906,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, throughput estimation, pooling and
+   TLS/TCP resumption, receive-side and non-Linux-TCP throughput estimation, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

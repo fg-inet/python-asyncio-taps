@@ -15,6 +15,7 @@ DEFAULT_QUIC_SESSION_CACHE_CAPACITY = 32
 DEFAULT_QUIC_SESSION_CACHE_LIFETIME = 24 * 60 * 60
 DEFAULT_PERFORMANCE_CACHE_CAPACITY = 128
 DEFAULT_RTT_CACHE_LIFETIME = 5 * 60
+DEFAULT_THROUGHPUT_CACHE_LIFETIME = 5 * 60
 DEFAULT_ESTABLISHMENT_CACHE_LIFETIME = 60 * 60
 DEFAULT_SUCCESS_CACHE_LIFETIME = 24 * 60 * 60
 PERFORMANCE_EWMA_ALPHA = 0.25
@@ -152,6 +153,7 @@ class ConnectionContext:
             "rttSamples": 0,
             "rttLastUpdated": None,
             "rttExpiresAt": None,
+            "_sendRates": (),
             "establishmentLatency": None,
             "establishmentSamples": 0,
             "establishmentLastUpdated": None,
@@ -168,6 +170,9 @@ class ConnectionContext:
 
     @staticmethod
     def _clear_expired_performance_metrics(entry, now):
+        rates = entry["_sendRates"]
+        if any(expiry <= now for expiry, _ in rates):
+            entry["_sendRates"] = tuple(item for item in rates if item[0] > now)
         rtt_expires_at = entry.get("rttExpiresAt")
         if rtt_expires_at is not None and rtt_expires_at <= now:
             entry.update(
@@ -220,6 +225,7 @@ class ConnectionContext:
             self._clear_expired_performance_metrics(entry, now)
             if (
                 not entry["rttSamples"]
+                and not entry["_sendRates"]
                 and not entry["establishmentSamples"]
                 and not (entry["successes"] + entry["failures"])
             ):
@@ -234,11 +240,13 @@ class ConnectionContext:
         network_id=None,
         rtt=None,
         rtt_variation=None,
+        send_throughput_bps=None,
         establishment_latency=None,
         success=None,
         source=None,
         capacity=None,
         rtt_lifetime=None,
+        throughput_lifetime=None,
         establishment_lifetime=None,
         success_lifetime=None,
     ):
@@ -249,6 +257,9 @@ class ConnectionContext:
             raise ValueError("success must be a boolean")
 
         rtt = self._performance_metric("RTT", rtt)
+        rate = self._performance_metric("Send throughput (bit/s)", send_throughput_bps)
+        if rate == 0:
+            raise ValueError("A send throughput observation must be positive")
         rtt_variation = self._performance_metric(
             "RTT variation",
             rtt_variation,
@@ -261,12 +272,14 @@ class ConnectionContext:
             raise ValueError("RTT variation requires an RTT observation")
         if (
             rtt is None
+            and rate is None
             and establishment_latency is None
             and success is None
         ):
             return False
 
         capacity = self._performance_cache_capacity(capacity)
+        throughput_lifetime = self._performance_lifetime(throughput_lifetime, DEFAULT_THROUGHPUT_CACHE_LIFETIME)
         rtt_lifetime = self._performance_lifetime(
             rtt_lifetime,
             DEFAULT_RTT_CACHE_LIFETIME,
@@ -283,6 +296,7 @@ class ConnectionContext:
             return False
         if (
             (rtt is None or rtt_lifetime == 0)
+            and (rate is None or throughput_lifetime == 0)
             and (
                 establishment_latency is None
                 or establishment_lifetime == 0
@@ -303,6 +317,10 @@ class ConnectionContext:
             self._new_performance_entry(key),
         )
         now = time.time()
+
+        if rate is not None and throughput_lifetime > 0:
+            # A fresh, slower transfer must not extend an old peak's lifetime.
+            entry["_sendRates"] = (entry["_sendRates"] + ((now + throughput_lifetime, rate),))[-PERFORMANCE_SAMPLE_LIMIT:]
 
         if rtt is not None and rtt_lifetime > 0:
             previous_smoothed = entry["smoothedRtt"]
@@ -524,6 +542,7 @@ class ConnectionContext:
                 else None
             ),
             "rttSamples": rtt_samples,
+            **self._send_throughput_summary(entries),
             "establishmentLatency": (
                 sum(
                     entry["establishmentLatency"]
@@ -600,11 +619,16 @@ class ConnectionContext:
     def get_network_performance_score(self, network_id):
         return self.get_performance_score(network_id=network_id)
 
+    @staticmethod
+    def _send_throughput_summary(entries):
+        rates = [rate for entry in entries for _, rate in entry["_sendRates"]]
+        return {"maxSendThroughputBps": max(rates, default=None), "sendThroughputSamples": len(rates)}
+
     def get_performance_cache_snapshot(self):
         """Return current performance entries without expired metrics."""
         self._prune_performance_cache()
         return [
-            dict(entry)
+            {**{k: v for k, v in entry.items() if k != "_sendRates"}, **self._send_throughput_summary([entry])}
             for entry in self._performance_cache.values()
         ]
 

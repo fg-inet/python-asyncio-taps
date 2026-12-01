@@ -228,6 +228,53 @@ async def test_performance_history_orders_equivalent_endpoints_and_paths():
     path_connection._fail_initiate(RuntimeError("test cleanup"))
 
 
+def test_send_capacity_peaks_age_independently_and_stay_scoped(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    ctx = taps.ConnectionContext()
+    key = ("192.0.2.1", ("198.51.100.1", 443), "tcp")
+    def observe(rate, lifetime):
+        return ctx.record_performance_observation(*key, network_id="wifi", send_throughput_bps=rate,
+                                                  throughput_lifetime=lifetime)
+
+    assert not observe(300, 0)
+    for invalid in [0, -1, True, float("nan"), float("inf")]:
+        with pytest.raises(ValueError):
+            observe(invalid, 10)
+    assert observe(1000, 10)
+    now[0] += 5
+    assert observe(100, 20)
+    metrics = ctx.get_performance_metrics(*key, network_id="wifi")
+    assert (metrics["maxSendThroughputBps"], metrics["sendThroughputSamples"]) == (1000, 2)
+    assert ctx.get_performance_metrics(*key, network_id="cell") is None
+    assert ctx.get_performance_metrics(key[0], (key[1][0], 80), "tcp") is None
+    assert ctx.get_performance_metrics(*key[:2], "tls-tcp") is None
+    assert ctx.isolated().get_performance_cache_snapshot() == []
+    now[0] += 5
+    assert ctx.get_performance_metrics(*key)["maxSendThroughputBps"] == 100
+    now[0] += 15
+    assert ctx.get_performance_cache_snapshot() == []
+    for rate in range(1000, 900, -1):
+        observe(rate, 30)
+    assert ctx.get_performance_metrics(*key)["sendThroughputSamples"] == connection_context_module.PERFORMANCE_SAMPLE_LIMIT
+    assert ctx.get_performance_metrics(*key)["maxSendThroughputBps"] < 1000
+
+
+@pytest.mark.asyncio
+async def test_send_throughput_only_breaks_ties_for_send_capacity_seeking():
+    ctx = taps.ConnectionContext()
+    slow, fast = (_candidate("tcp", addr) for addr in ("192.0.2.1", "198.51.100.1"))
+    conn = taps.Connection(taps.Preconnection(remote_endpoint=slow.remote_endpoint, connection_context=ctx))
+    for c, rate in ((slow, 4e6), (fast, 12e6)):
+        ctx.record_performance_observation(None, (c.remote_address, 443), "tcp", send_throughput_bps=rate)
+    assert order_candidates_for_racing(conn, [slow, fast]) == [slow, fast]
+    conn.transport_properties.set_property("connCapacityProfile", "Capacity-Seeking")
+    assert order_candidates_for_racing(conn, [slow, fast]) == [fast, slow]
+    conn.transport_properties.set_property("direction", "Unidirectional Receive")
+    assert order_candidates_for_racing(conn, [slow, fast]) == [slow, fast]
+    conn._fail_initiate(RuntimeError("test cleanup"))
+
+
 @pytest.mark.asyncio
 async def test_ready_records_establishment_performance_once():
     context = taps.ConnectionContext()

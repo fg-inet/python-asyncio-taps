@@ -1,0 +1,27 @@
+#!/bin/sh
+# Two separately shaped forward paths; ACKs bypass both token buckets.
+set -eu
+python=${1:?usage: sh tests/interop/tcp_throughput.sh /absolute/path/to/python}
+uid=$(id -u)
+gid=$(id -g)
+if [ "$uid" = 0 ]; then
+    uid=$(id -u nobody)
+    gid=$(id -g nobody)
+fi
+
+sudo unshare --net sh -eu -s -- "$python" "$uid" "$gid" "$HOME" "${LD_LIBRARY_PATH:-}" <<'NAMESPACE'
+ip link set lo mtu 1500 up
+tc qdisc add dev lo root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+tc qdisc add dev lo parent 1:1 handle 10: tbf rate 4mbit burst 3000 latency 200ms
+tc qdisc add dev lo parent 1:2 handle 20: tbf rate 12mbit burst 3000 latency 200ms
+tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip protocol 6 0xff match ip dport 19771 0xffff flowid 1:1
+tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip dport 19772 0xffff flowid 1:2
+setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+    env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_TCP_RATE_PORTS=19771,19772 \
+    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    tests/test_tcp_metrics.py::test_backlogged_send_estimate_tracks_receiver_goodput
+stats=$(tc -s qdisc show dev lo)
+for handle in 10 20; do
+    printf '%s\n' "$stats" | grep -A1 "^qdisc tbf $handle:" | grep -Eq 'overlimits [1-9][0-9]*'
+done
+NAMESPACE

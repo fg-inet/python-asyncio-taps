@@ -11,7 +11,7 @@ from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
-from .tcp_metrics import read_tcp_rtt
+from .tcp_metrics import LINUX_DELIVERY_INFO, SendRateEstimator, read_delivery_counters, read_tcp_rtt
 from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
@@ -4927,6 +4927,8 @@ class TcpTransport(FramedStreamTransport):
         self._rate_paused_reading = False
         self._framer_feeds = 0
         self._next_rtt_poll = 0.0
+        self._delivery_timer = None
+        self._delivery_estimator = None
 
     def _sample_tcp_rtt(self):
         conn = self.connection
@@ -5047,6 +5049,8 @@ class TcpTransport(FramedStreamTransport):
             return
         logger.info("Data written successfully.")
         self._sample_tcp_rtt()
+        if isinstance(data, (bytes, bytearray, memoryview)) and len(data) >= 65536:
+            self._arm_delivery_poll()
         self.connection._queue_send_event(
             "sent",
             message_context,
@@ -5063,6 +5067,43 @@ class TcpTransport(FramedStreamTransport):
 
     def pause_writing(self):
         self._write_paused = True
+        self._arm_delivery_poll()
+
+    def _arm_delivery_poll(self):
+        if LINUX_DELIVERY_INFO and self._delivery_timer is None and self._send_window.byte_limit is None:
+            self._delivery_timer = self.loop.call_later(0.5, self._poll_delivery)
+
+    def _stop_delivery_poll(self):
+        if self._delivery_timer is not None:
+            self._delivery_timer.cancel()
+            self._delivery_timer = None
+        self._delivery_estimator = None
+
+    def _poll_delivery(self):
+        self._delivery_timer = None
+        estimator, self._delivery_estimator = self._delivery_estimator, None
+        conn = self.connection
+        if (self._send_window.byte_limit is not None
+                or conn.state is not ConnectionState.ESTABLISHED
+                or not conn.transports or conn.transports[0] is not self):
+            return
+        counters = read_delivery_counters(self._transport_socket())
+        if counters is None or not counters.notsent:
+            return
+        now = self.loop.time()
+        local = self.transport.get_extra_info("sockname")
+        remote = self.transport.get_extra_info("peername")
+        if not local or not remote:
+            return
+        network = conn._performance_network_id()
+        self._delivery_estimator = estimator or SendRateEstimator()
+        rate = self._delivery_estimator.observe((local, remote, network), counters, now)
+        if rate is not None:
+            conn.connection_context.record_performance_observation(
+                local, remote, self.protocol_name, network_id=network,
+                send_throughput_bps=rate, source="linux-tcp-acked",
+            )
+        self._arm_delivery_poll()
 
     def eof_received(self):
         super().eof_received()
@@ -5081,6 +5122,7 @@ class TcpTransport(FramedStreamTransport):
             self._write_waiters[0].set()
 
     def connection_lost(self, exc):
+        self._stop_delivery_poll()
         super().connection_lost(exc)
         self.resume_writing()
 
@@ -5195,6 +5237,7 @@ class TcpTransport(FramedStreamTransport):
                 await self._wait_write_wakeup(turn, delay, None if offset else message_context)
 
     async def _close_raw(self):
+        self._stop_delivery_poll()
         self._discard_decoded()
         if self.transport is not None:
             self.transport.close()
@@ -5204,6 +5247,10 @@ class TcpTransport(FramedStreamTransport):
             return
         properties = self.connection.transport_properties
         self._apply_stream_rates()
+        if self._send_window.byte_limit is not None:
+            self._stop_delivery_poll()
+        elif self._write_paused:
+            self._arm_delivery_poll()
         self._apply_capacity_profile()
         keep_alive = properties.get("keepAlive")
         keep_alive_timeout = properties.get("keepAliveTimeout")

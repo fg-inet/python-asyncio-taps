@@ -461,6 +461,14 @@ def path_satisfies_constraints(endpoint, properties, context, *, inventory=None)
     return True
 
 
+def _send_capacity_hint(properties, context, local, remote, protocol, network):
+    if (properties.get("connCapacityProfile") != "Capacity-Seeking"
+            or properties.get("direction") == "Unidirectional Receive"):
+        return 0
+    metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
+    return (metrics or {}).get("maxSendThroughputBps") or 0
+
+
 def _rank_path_candidate(
     local_endpoint,
     transport_properties,
@@ -473,17 +481,18 @@ def _rank_path_candidate(
 
     def performance_score():
         if connection_context is None:
-            return 0
+            return (0, 0)
         address = local_endpoint.effective_address() if local_endpoint is not None else None
         interface = local_endpoint.interface if local_endpoint is not None else None
         network = connection_context.get_network_id(interface, local_address=address)
         if performance_targets is None:  # standalone path ranking, no race
-            return connection_context.get_network_performance_score(network)
+            return (connection_context.get_network_performance_score(network), 0)
         return max((
-            connection_context.get_performance_score(address, remote, proto, network_id=network)
+            (connection_context.get_performance_score(address, remote, proto, network_id=network),
+             _send_capacity_hint(transport_properties, connection_context, address, remote, proto, network))
             for remote, proto in performance_targets
             if local_endpoint is None or local_endpoint.protocol in (None, proto)
-        ), default=0)
+        ), default=(0, 0))
 
     if local_endpoint is None or not local_endpoint.interface:
         return (
@@ -615,7 +624,8 @@ def _rank_path_candidates_with_endpoints(
             -(candidate[3] - candidate[4] + candidate[5]),
             -candidate[3],
             candidate[4],
-            -candidate[6],
+            -candidate[6][0],
+            -candidate[6][1],
             candidate[7],
         )
     )
@@ -984,6 +994,8 @@ def order_candidates_for_racing(connection, candidates):
             path_order[candidate.path],
             protocol_order[candidate.protocol],
             -cache_score,
+            -_send_capacity_hint(connection.transport_properties, connection.connection_context,
+                                 local_path, remote_path, candidate.protocol, network_id),
             index,
         )
 

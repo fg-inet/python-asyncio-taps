@@ -1182,8 +1182,16 @@ async def test_route_scoped_performance_history_orders_future_candidate_paths():
     assert branches[0].path == "wifi"
     connection.remote_endpoint.port = 8443
     assert connection._candidate_branches_for_racing()[0].path == "cell"
-    connection.remote_endpoint.port = 443
+    context.record_performance_observation(
+        ("192.0.2.10", 0), (remote_path[0], 8443), "tcp",
+        network_id="wifi|192.0.2.1", send_throughput_bps=12_000_000,
+    )
+    assert connection._candidate_branches_for_racing()[0].path == "cell"
+    connection.transport_properties.set_property("connCapacityProfile", "Capacity-Seeking")
+    assert connection._candidate_branches_for_racing()[0].path == "wifi"
     connection.transport_properties.add_interface_preference("cell", taps.PreferenceLevel.REQUIRE)
+    assert {branch.path for branch in connection._candidate_branches_for_racing()} == {"cell"}
+    connection.remote_endpoint.port = 443
     assert {branch.path for branch in connection._candidate_branches_for_racing()} == {"cell"}
     connection._fail_initiate(RuntimeError("test cleanup"))
     await asyncio.sleep(0)

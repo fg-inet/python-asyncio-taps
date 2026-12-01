@@ -63,3 +63,7 @@ jobs:
         if: matrix.python-version == '3.14'
         run: |
           sh tests/interop/tcp_contention.sh "$(command -v python)"
+
+      - name: Verify sender throughput against shaped TCP and TLS peer goodput
+        if: matrix.python-version == '3.14'
+        run: sh tests/interop/tcp_throughput.sh "$(command -v python)"
