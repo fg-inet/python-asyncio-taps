@@ -5,6 +5,8 @@ import struct
 import sys
 from typing import NamedTuple
 
+from .throughput import SustainedSendRate
+
 
 # Stable prefixes from linux/tcp.h (struct tcp_info) and Darwin netinet/tcp.h
 # (struct tcp_connection_info). Later fields differ across kernel versions.
@@ -69,21 +71,6 @@ def backlogged_send_bps(before, after, elapsed):
     return 8 * acked / elapsed
 
 
-class SendRateEstimator:
-    """Keep only two adjacent, qualified intervals from the same socket path."""
-
+class SendRateEstimator(SustainedSendRate):
     def __init__(self):
-        self.previous = None
-        self.previous_rate = None
-
-    def observe(self, scope, counters, now):
-        rate = None
-        if self.previous is not None:
-            old_scope, old_counters, start = self.previous
-            if old_scope == scope:
-                rate = backlogged_send_bps(old_counters, counters, now - start)
-        # A cluster of ACKs in a single interval is not a faster path.
-        sustained = min(rate, self.previous_rate) if rate is not None and self.previous_rate is not None else None
-        self.previous = (scope, counters, now)
-        self.previous_rate = rate
-        return sustained
+        super().__init__(backlogged_send_bps)

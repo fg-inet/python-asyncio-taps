@@ -96,8 +96,8 @@ util-linux and iproute2 installed::
 The runner uses no external host or port. It logs receiver rates, kernel TCP
 statistics and traffic-control counters; pytest runs without root privileges.
 
-TCP send throughput
--------------------
+TCP and QUIC send throughput
+----------------------------
 
 On Linux, compare the cached send estimate with the receiver's application
 bytes divided by elapsed time on two separately shaped loopback paths::
@@ -111,6 +111,15 @@ It checks the received payload, both queue counters, and the estimates on
 each path. The sender counts acknowledged TCP payload, which for TLS includes
 record overhead; the receiver counts plaintext. Neither number is a bandwidth
 reservation or a prediction of reverse-direction capacity.
+
+With the QUIC extra installed, the same runner directs UDP to those same
+queues and checks that both shapers record additional overlimits. Two cloned
+QUIC streams send distinguishable payloads to one aioquic peer. Compare
+the sum of the receiver's stream bytes with the single shared cache entry
+(``maxSendThroughputBps``), not with the rate of either stream alone.
+Sparse and rate-capped traffic before the bulk transfer must yield no sample;
+sparse traffic afterwards must not refresh it. DATAGRAM frames, retransmissions
+and handshake bytes are not stream goodput.
 
 First run: IPv4 NAT
 -------------------

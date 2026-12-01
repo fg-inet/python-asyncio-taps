@@ -209,7 +209,7 @@ def test_tcp_concurrent_window(arrivals, expected):
     assert receiver.concurrent_window() == expected
 
 
-async def quic_sink(receiver, *, datagrams=False):
+async def quic_sink(receiver, *, datagrams=False, port=0):
     pytest.importorskip("aioquic")
     from aioquic.asyncio import serve
     from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -230,8 +230,99 @@ async def quic_sink(receiver, *, datagrams=False):
     if datagrams:
         config.max_datagram_frame_size = 65535
     config.load_cert_chain(KEYS / "localhost.pem", KEYS / "localhost.pem")
-    server = await serve(*LOCAL, configuration=config, create_protocol=Peer)
+    server = await serve(LOCAL[0], port, configuration=config, create_protocol=Peer)
     return server, server._transport.get_extra_info("sockname")
+
+
+async def cloned_stream_estimate(link_bps, port=0):
+    loop = asyncio.get_running_loop()
+    bulk = link_bps // 4  # four seconds total, split across the two streams
+    sparse = b"x" * 7
+    capped = b"c" * 2048
+    receiver = Receiver(6 * len(sparse) + len(capped) + bulk)
+    async with AsyncExitStack() as stack:
+        server, address = await quic_sink(receiver, port=port)
+        stack.callback(server.close)
+        if not port:
+            proxy, link = await loop.create_datagram_endpoint(
+                lambda: FifoLink(address, link_bps / 8), local_addr=LOCAL,
+            )
+            stack.callback(link.close)
+            port = proxy.get_extra_info("sockname")[1]
+        remote = taps.RemoteEndpoint().with_address(LOCAL[0]).with_port(port).with_protocol("quic")
+        security = taps.SecurityParameters()
+        security.add_trust_ca(str(KEYS / "MyRootCA.pem"))
+        security.with_server_name("localhost")
+        security.set_alpn_protocols(["group-load"])
+        client = await taps.Preconnection(remote_endpoint=remote, security_parameters=security).initiate(timeout=5)
+        stack.push_async_callback(client.close_group)
+        clone = await client.clone()
+        members = (client, clone)
+        assert clone.quic_association is client.quic_association
+
+        def estimated_entries(conn):
+            return [entry for entry in conn.connection_context.get_performance_cache_snapshot()
+                    if entry["sendThroughputSamples"]]
+
+        for _ in range(6):
+            for conn in members:
+                await conn.send(sparse)
+            await asyncio.sleep(0.25)
+        client.set_property("maxSendRate", 8192)
+        for conn in members:
+            await conn.send(capped)
+
+        async def warmup_done():
+            while min(receiver.totals) < receiver.offered - bulk:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(warmup_done(), 4)
+        assert estimated_entries(client) == []
+        client.default_property("maxSendRate")
+        receiver.arrivals.clear()
+        start = loop.time()
+        for i, conn in enumerate(members):
+            await conn.send(bytes([i]) * bulk)
+        await asyncio.wait_for(receiver.done.wait(), 18)
+        duration = receiver.arrivals[-1][0] - start
+        assert receiver.totals == [receiver.offered] * 2
+        overlapping, overlap_duration = receiver.concurrent_window()
+        assert overlap_duration > duration / 2 and min(overlapping) > bulk / 3
+        assert [d.digest() for d in receiver.digests] == [
+            hashlib.sha256(sparse * 6 + capped + bytes([i]) * bulk).digest() for i in range(2)
+        ]
+        [entry] = estimated_entries(client)
+        assert estimated_entries(clone) == [entry]
+        assert (entry["protocol"], entry["remotePort"]) == ("quic", port)
+        count = entry["sendThroughputSamples"]
+        for conn in members:
+            assert conn.get_properties()["readOnly"]["quicAssociation"]["sendThroughputSamplesRecorded"] == count
+        assert 2 <= count <= 1 + duration / 0.5
+        rate = entry["maxSendThroughputBps"]
+        received_bps = 2 * bulk * 8 / duration
+        print(f"QUIC two streams: link={link_bps} received={received_bps:.0f} estimate={rate:.0f} bit/s, samples={count}")
+        assert received_bps * 0.75 <= rate <= received_bps * 1.30
+        for _ in range(6):
+            await clone.send(sparse)
+            await asyncio.sleep(0.25)
+        assert estimated_entries(client)[0]["sendThroughputSamples"] == count
+        return received_bps, rate
+
+
+@pytest.mark.asyncio
+async def test_quic_cloned_stream_send_estimate_on_fifo_link():
+    await cloned_stream_estimate(2_000_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("PYTAPS_QUIC_RATE_PORTS"), reason="requires isolated Linux shaped paths")
+async def test_quic_cloned_stream_send_estimate_on_shaped_links():
+    rates = []
+    for port, bps in zip(map(int, os.environ["PYTAPS_QUIC_RATE_PORTS"].split(",")), (4_000_000, 12_000_000), strict=True):
+        received, estimate = await cloned_stream_estimate(bps, port)
+        assert 0.6 * bps <= received <= 1.15 * bps
+        rates.append(estimate)
+    assert rates[1] > 2 * rates[0]
 
 
 @pytest.mark.asyncio

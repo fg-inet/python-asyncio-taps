@@ -24,4 +24,17 @@ stats=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
     printf '%s\n' "$stats" | grep -A1 "^qdisc tbf $handle:" | grep -Eq 'overlimits [1-9][0-9]*'
 done
+tc filter add dev lo parent 1: protocol ip prio 3 u32 match ip protocol 17 0xff match ip dport 19771 0xffff flowid 1:1
+tc filter add dev lo parent 1: protocol ip prio 4 u32 match ip protocol 17 0xff match ip dport 19772 0xffff flowid 1:2
+setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+    env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RATE_PORTS=19771,19772 \
+    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    tests/test_group_bandwidth.py::test_quic_cloned_stream_send_estimate_on_shaped_links
+overlimits() {
+    sed -n "/^qdisc tbf $1:/{n;s/.*overlimits \([0-9]*\).*/\1/p;}"
+}
+new_stats=$(tc -s qdisc show dev lo)
+for handle in 10 20; do
+    test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$stats" | overlimits "$handle")"
+done
 NAMESPACE

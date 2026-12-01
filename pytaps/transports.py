@@ -12,6 +12,7 @@ from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
 from .tcp_metrics import LINUX_DELIVERY_INFO, SendRateEstimator, read_delivery_counters, read_tcp_rtt
+from .throughput import AssociationSendRate, stream_acked_bytes
 from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
@@ -465,6 +466,8 @@ class QuicAssociationManager:
         self._last_performance_recorded_at = None
         self._last_performance_path = None
         self._last_performance_rtt = None
+        self._delivery = AssociationSendRate()
+        self._delivery_samples_recorded = 0
 
     @staticmethod
     def _stream_id(writer):
@@ -823,6 +826,7 @@ class QuicAssociationManager:
         self.previous_path = previous_path
         self.current_path = path.copy()
         self.path_change_count += 1
+        self._delivery.reset_window()
 
         group = (
             self.anchor_connection.connection_group
@@ -1168,6 +1172,7 @@ class QuicAssociationManager:
                 raise
 
             self.migration_in_progress = True
+            self._delivery.reset_window()
             self._migration_transport = candidate_transport
             self._migration_transport_token = token
             self._migration_waiter = self.loop.create_future()
@@ -1512,6 +1517,7 @@ class QuicAssociationManager:
             "earlyDataAccepted": self.early_data_accepted,
             "earlyDataRejected": self.early_data_rejected,
             "performance": self.performance_snapshot(),
+            "sendThroughputSamplesRecorded": self._delivery_samples_recorded,
             "currentPath": self.current_path.copy(),
             "previousPath": self.previous_path.copy(),
             "pathChangeCount": self.path_change_count,
@@ -1599,6 +1605,51 @@ class QuicAssociationManager:
             self._stream_buffered_bytes(stream_id)
             for stream_id in self.streams_by_id
         )
+
+    def _begin_delivery_wait(self, transport, now):
+        # Count unsatisfied application demand only when the writer could use
+        # new transport credit, not a local rate cap or peer flow-control stall.
+        if (not self.handshake_complete or self.migration_in_progress or self._closing
+                or transport.connection.state is not ConnectionState.ESTABLISHED
+                or transport._send_window.byte_limit is not None):
+            return False
+        quic = self.protocol._quic
+        stream = quic._streams.get(transport.stream_id)
+        if (stream is None or stream.is_blocked or stream.sender.highest_offset >= stream.max_stream_data_remote
+                or getattr(quic, "_remote_max_data_used", 0) >= getattr(quic, "_remote_max_data", 0)):
+            return False
+        if now >= self._delivery.next_poll:
+            self._sample_stream_delivery(quic, now)
+        self._delivery.enter(now)
+        return True
+
+    def _sample_stream_delivery(self, quic, now):
+        path = self.current_path
+        if not path["local"] or not path["remote"] or not self._active_network_path_is_validated():
+            self._delivery.reset_window()
+            return
+        acked = 0
+        ids = []
+        for stream_id, transport in self.streams_by_id.items():
+            stream = quic._streams.get(stream_id)
+            if (stream is not None and transport.can_send and not transport.raw_closed
+                    and transport._send_window.byte_limit is None and stream.sender._reset_error_code is None):
+                count = stream_acked_bytes(stream.sender)
+                if count is None:
+                    self._delivery.reset_window()
+                    self._delivery.next_poll = now + 0.5
+                    return
+                acked += count
+                ids.append(stream_id)
+        network = self._performance_network_id()
+        scope = (id(quic), path["local"], path["remote"], network, tuple(ids))
+        rate = self._delivery.observe(scope, acked, now)
+        if rate is not None and (context := self._association_context()) is not None:
+            if context.record_performance_observation(
+                path["local"], path["remote"], "quic", network_id=network,
+                send_throughput_bps=rate, source="aioquic-stream-acked",
+            ):
+                self._delivery_samples_recorded += 1
 
     def _stream_write_limit(self, transport):
         limit = self.stream_write_buffer_high_water
@@ -1698,12 +1749,16 @@ class QuicAssociationManager:
                     wait = self._wait_for_transport_state_change(self._new_transport_state_waiter())
                 else:
                     wait = transport._rate_changed.wait()
+            measuring = allowance and self._begin_delivery_wait(transport, now)
             if lifetime is not None:
                 delay = lifetime if delay is None else min(delay, lifetime)
             try:
                 await asyncio.wait_for(wait, delay)
             except asyncio.TimeoutError:
                 pass  # Recompute credit, the current rate, and the message deadline.
+            finally:
+                if measuring:
+                    self._delivery.leave(self.loop.time())
 
     def _attach_connection(self, connection, *, from_peer=False):
         if self.anchor_connection is None:
@@ -4277,7 +4332,10 @@ class QuicTransport(FramedStreamTransport):
         return self._raw_closed
 
     def apply_connection_properties(self, *, strict_property=None):
+        previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
+        if self._send_window.byte_limit != previous_limit:
+            self.association._delivery.reset_window()
         policy = self.connection.transport_properties.get(
             "multipathPolicy"
         )

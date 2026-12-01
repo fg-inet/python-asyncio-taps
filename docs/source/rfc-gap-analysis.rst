@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **700 passed, 13 skipped** on 2026-12-01, including negotiated
+  peer: **704 passed, 14 skipped** on 2026-12-01, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -61,7 +61,7 @@ At the time of this audit:
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  four Linux network-namespace RTT/throughput cases, and one Network.framework TLS
+  five Linux network-namespace RTT/throughput cases, and one Network.framework TLS
   listener case requiring a keychain identity.
 - TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
   Linux populated the cache from kernel measurements. In a Linux namespace
@@ -70,7 +70,9 @@ At the time of this audit:
   These are kernel smoothed RTTs, not TLS handshake or echo times.
 - Linux sender throughput versus receiver goodput on 4 and 12 Mbit/s shaped
   paths (Mbit/s, estimate versus received): TCP 3.84 vs 3.83 and 11.48 vs
-  11.43; TLS/TCP 3.82 vs 3.82 and 11.48 vs 11.43. Sparse sends on the same
+  11.43; TLS/TCP 3.82 vs 3.82 and 11.48 vs 11.43. Two cloned QUIC streams
+  on the same queues yielded 3.71 vs 3.67 and 11.07 vs 11.00, each with
+  seven samples total for the association. Sparse sends on the same
   connections produced no estimate. Reproduce with
   ``tests/interop/tcp_throughput.sh``; these are loopback observations, not
   claims about Internet capacity.
@@ -327,7 +329,8 @@ RFC 9621 audit
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
        contribute kernel RTT and variation on Linux and macOS, and measured
-       send throughput on Linux. Authoritative DNS TTL,
+       send throughput on Linux. QUIC associations contribute observed
+       aggregate STREAM send throughput. Authoritative DNS TTL,
        TLS/TCP tickets, TFO, persistence, and subnet
        aggregation are absent.
    * - Cache and session isolation
@@ -828,6 +831,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        groups. Live RTT and congestion state are exposed, and migration-aware
        RTT plus fresh-association latency and success feed future candidate
        selection without counting cloned streams as new handshakes.
+       Two consecutive intervals with ACK progress and sustained uncapped
+       send demand contribute one association-wide STREAM rate. Overlapping
+       writer waits and retransmitted bytes do not count twice. Short
+       transfers that never exhaust the write budget may yield no estimate.
        Independent quic-go loopback tests cover both endpoint roles, mixed
        bidi/uni streams and datagrams on one handshake, stream-local resets,
        and datagram-clone failure without disrupting streams when the peer
@@ -841,7 +848,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        that association; it reads exactly one replay-safe Message on the
        fresh 1-RTT fallback for both streams and DATAGRAMs. This tests the
        rejection/retry path, not general exactly-once DATAGRAM delivery.
-       Concurrent multipath, throughput estimation, and general pooling remain.
+       Concurrent multipath, receive throughput, DATAGRAM delivery-rate
+       estimation, and general pooling remain.
    * - Multicast receive and send
      - ``partial``
      - Optional native bindings provide useful runtime support through final
@@ -906,7 +914,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, receive-side and non-Linux-TCP throughput estimation, pooling and
+   TLS/TCP resumption, receive-side, Darwin TCP and QUIC DATAGRAM throughput estimation, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
