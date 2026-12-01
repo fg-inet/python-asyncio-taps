@@ -8,6 +8,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.14"]
 
@@ -58,8 +59,13 @@ jobs:
           fi
 
       - name: Test
+        shell: bash
         run: |
-          python -m pytest -q -W error
+          set -o pipefail
+          status=0
+          python -m pytest -q -W error | tee "$RUNNER_TEMP/pytest.log" || status=$?
+          sed -n -E 's@^(FAILED|ERROR) (tests/[^ ]*).*@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
+          exit "$status"
 
       - name: Verify UDP DF and MTU on an isolated IPv4 loopback
         if: matrix.python-version == '3.14'
