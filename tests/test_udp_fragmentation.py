@@ -6,10 +6,10 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
 
 import pytest
 
@@ -312,7 +312,13 @@ async def test_udp_message_one_byte_over_loopback_mtu(prop):
             ["/sbin/ifconfig", "lo0"], text=True
         )).group(1))
     elif sys.platform == "linux":
-        mtu = int(Path("/sys/class/net/lo/mtu").read_text())
+        import fcntl
+
+        # unshare --net does not remount sysfs. Query lo in the socket's
+        # namespace, independently of the UDP path MTU reported by PyTAPS.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            ifreq = fcntl.ioctl(probe, 0x8921, struct.pack("16s24x", b"lo"))  # SIOCGIFMTU
+        mtu, = struct.unpack_from("i", ifreq, 16)
     else:
         pytest.skip("no loopback MTU fixture for this OS")
     if mtu >= 65535:

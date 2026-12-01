@@ -69,6 +69,7 @@ jobs:
 
       - name: Verify UDP DF and MTU on an isolated IPv4 loopback
         if: matrix.python-version == '3.14'
+        shell: bash
         run: |
           if ! command -v tcpdump >/dev/null; then
             sudo apt-get update -qq
@@ -82,9 +83,21 @@ jobs:
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
               "$2" -m pytest -q -W error tests/test_udp_fragmentation.py
-          ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}"
+          ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
       - name: Measure TCP group contention with symmetric and impaired paths
         if: matrix.python-version == '3.14'
+        shell: bash
         run: |
-          sh tests/interop/tcp_contention.sh "$(command -v python)"
+          sh tests/interop/tcp_contention.sh "$(command -v python)" 2>&1 | tee "$RUNNER_TEMP/tcp-contention.log"
+
+      - name: Report wire test failures
+        if: failure() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          for log in "$RUNNER_TEMP/udp-wire.log" "$RUNNER_TEMP/tcp-contention.log"; do
+            if [[ -f "$log" ]]; then
+              sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=Wire test \1::\2@p;
+                         s/^E +/::notice title=Wire assertion::/p' "$log"
+            fi
+          done
