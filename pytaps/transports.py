@@ -6,6 +6,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
+from weakref import WeakValueDictionary
 
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
@@ -43,7 +44,7 @@ try:
     from aioquic.quic.packet import pull_quic_header
     from .quic_datagram_metrics import DatagramDelivery
     from .quic_receive_metrics import ReceivedPayload
-    from .quic_probes import send_standby_responses
+    from .quic_probes import restore_path_challenges, send_standby_responses, take_path_challenges
 except ImportError:
     Buffer = None
     aioquic_serve = None
@@ -295,9 +296,15 @@ class PytapsQuicProtocol(
         super().__init__(quic, stream_handler=self._handle_stream)
         self.datagram_delivery = DatagramDelivery(quic)
         self.received_payload = ReceivedPayload(quic)
+        self._taps_readers = WeakValueDictionary()
         self.association = association
         self._initial_transport = None
         self._initial_transport_token = object()
+
+    def _create_stream(self, stream_id):
+        reader, writer = super()._create_stream(stream_id)
+        self._taps_readers[stream_id] = reader
+        return reader, writer
 
     def connection_made(self, transport):
         super().connection_made(transport)
@@ -344,7 +351,8 @@ class PytapsQuicProtocol(
             self.association._record_received_payload(addr, transport_token, size, arrival)
 
     def transmit(self):
-        if not self._quic._is_client and len(self._quic._network_paths) > 1:
+        if (not self._quic._is_client and len(self._quic._network_paths) > 1
+                and not hasattr(self._quic, "_send_probing_frames")):
             send_standby_responses(self._quic, self._transport, self._loop.time())
         pending = self._quic._datagrams_pending
         queued = len(pending)
@@ -365,7 +373,9 @@ class PytapsQuicProtocol(
         if StreamDataReceived is not None and isinstance(event, StreamDataReceived) and event.end_stream:
             # aioquic also feeds EOF on association teardown, even without
             # STREAM FIN. Remember only real FIN, including before Accept.
-            self._stream_readers[event.stream_id]._pytaps_received_fin = True
+            reader = self._taps_readers.get(event.stream_id)
+            if reader is not None:
+                reader._pytaps_received_fin = True
         if (
             DatagramFrameReceived is not None
             and isinstance(event, DatagramFrameReceived)
@@ -1148,7 +1158,7 @@ class QuicAssociationManager:
                 ),
                 "bytes_received": network_path.bytes_received,
                 "bytes_sent": network_path.bytes_sent,
-                "local_challenges": dict(quic._local_challenges),
+                "validation_deadline": getattr(network_path, "validation_deadline", None),
             }
             sock = None
             candidate_transport = None
@@ -1202,12 +1212,10 @@ class QuicAssociationManager:
                 ),
             )
 
+            saved_challenges = take_path_challenges(quic, network_path)
             try:
-                quic._local_challenges = {
-                    challenge: path
-                    for challenge, path in quic._local_challenges.items()
-                    if path is not network_path
-                }
+                if hasattr(network_path, "validation_deadline"):
+                    network_path.validation_deadline = None
                 network_path.is_validated = False
                 network_path.local_challenge_sent = False
                 migration_receive_floor = max(
@@ -1271,9 +1279,9 @@ class QuicAssociationManager:
                 network_path.bytes_sent = saved_network_state[
                     "bytes_sent"
                 ]
-                quic._local_challenges = saved_network_state[
-                    "local_challenges"
-                ]
+                restore_path_challenges(quic, network_path, saved_challenges)
+                if hasattr(network_path, "validation_deadline"):
+                    network_path.validation_deadline = saved_network_state["validation_deadline"]
                 candidate_transport.close()
                 self._client_transports.discard(candidate_transport)
                 self._migration_transport = None
@@ -4735,6 +4743,11 @@ class QuicTransport(FramedStreamTransport):
             # Sent only hands data to aioquic. Keep the stream registered so
             # it can retransmit until the contiguous data and FIN are ACKed.
             while self._delivery_pending() and not self._raw_closed and self._peer_event_task is None:
+                # Some providers reset on STOP_SENDING after FIN without
+                # emitting another event. That FIN can no longer be ACKed.
+                if self._sender._reset_error_code is not None:
+                    self.peer_stream_event(self._sender._reset_error_code, "stop-sending")
+                    break
                 waiter = self.association._new_transport_state_waiter()
                 await self.association._wait_for_transport_state_change(waiter)
         if self._raw_closed or self._peer_event_task is not None:

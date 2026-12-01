@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **718 passed, 14 skipped** on 2026-12-01, including negotiated
+  peer: **720 passed, 14 skipped** on 2026-12-01, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -82,10 +82,10 @@ At the time of this audit:
   missing 21 and 62 numbered DATAGRAMs respectively. Their exact byte totals
   were excluded from delivery, and both reliable streams arrived intact.
 - With PyTAPS as receiver, two STREAMs and a DATAGRAM channel shared one
-  receive estimate independent of send history. On portable 4/12 Mbit/s
-  queues the estimates vs application goodput were 3.72/3.68 and
-  10.77/10.72 Mbit/s without loss; with one in 97 forward packets dropped,
-  3.70/3.66 and 10.66/10.64. The missing 22/2000 and 52/6000 datagrams
+  receive estimate independent of send history. On Linux 4/12 Mbit/s
+  queues the estimates vs application goodput were 3.74/3.73 and
+  11.22/11.22 Mbit/s without intentional loss; with one in 97 forward packets
+  dropped, 3.68/3.68 and 11.05/11.05. The missing 21/2000 and 62/6000 datagrams
   contributed no bytes. See :doc:`deployment-validation` for the kernel
   shapers, cap, buffered-read and validated-handover controls.
 - Linux/Python 3.11 loopback: **43 passed**, one external case deselected,

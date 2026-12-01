@@ -1,3 +1,5 @@
+from collections import deque
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -37,6 +39,7 @@ def test_standby_probe_budget_and_payload(received, sent, cwnd, expected):
     standby.bytes_received, standby.bytes_sent = received, sent
     active = quic._network_paths[0]
     quic._network_paths.append(standby)
+    quic._remote_max_datagram_frame_size = 1200
     quic.send_datagram_frame(b"only on active path")
     transport = Mock()
 
@@ -70,3 +73,26 @@ def test_standby_probe_budget_and_payload(received, sent, cwnd, expected):
     assert not standby.remote_challenges
     send_standby_responses(quic, transport, now=2)
     transport.sendto.assert_called_once()
+
+
+@pytest.mark.parametrize("per_path", [False, True])
+def test_rollback_restores_only_previous_challenges_on_the_rebound_path(per_path):
+    pytest.importorskip("aioquic")
+    from pytaps.quic_probes import restore_path_challenges, take_path_challenges
+
+    path, other, quic = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    if per_path:
+        path.local_challenges = deque([b"old"], maxlen=5)
+        other.local_challenges = deque([b"other"], maxlen=5)
+    else:
+        quic._local_challenges = {b"old": path, b"other": other}
+    old = take_path_challenges(quic, path)
+    assert old == (b"old",)
+    if per_path:
+        path.local_challenges.append(b"candidate")
+        other.local_challenges.append(b"later")
+    else:
+        quic._local_challenges.update({b"candidate": path, b"later": other})
+    restore_path_challenges(quic, path, old)
+    assert take_path_challenges(quic, path) == (b"old",)
+    assert take_path_challenges(quic, other) == (b"other", b"later")

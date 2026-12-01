@@ -7,6 +7,26 @@ from aioquic.quic.packet_builder import QuicPacketBuilder, QuicPacketBuilderStop
 from aioquic.tls import Epoch
 
 
+def take_path_challenges(quic, path):
+    """Detach only this path's outstanding challenges for local rebinding."""
+    if hasattr(path, "local_challenges"):
+        saved = tuple(path.local_challenges)
+        path.local_challenges.clear()
+    else:
+        saved = tuple(key for key, owner in quic._local_challenges.items() if owner is path)
+        for key in saved:
+            del quic._local_challenges[key]
+    return saved
+
+
+def restore_path_challenges(quic, path, saved):
+    take_path_challenges(quic, path)
+    if hasattr(path, "local_challenges"):
+        path.local_challenges.extend(saved)
+    else:
+        quic._local_challenges.update((key, path) for key in saved)
+
+
 def send_standby_responses(quic, transport, now):
     # aioquic's normal writer drains only the active path. A probe alone must
     # not promote a path or move pending STREAM / DATAGRAM frames onto it.
