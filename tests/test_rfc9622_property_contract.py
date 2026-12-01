@@ -472,6 +472,10 @@ def test_capacity_profile_applies_recommended_dscp(
         def __init__(self):
             self.options = []
 
+        def getsockopt(self, *args):
+            # No connected-path MTU estimate on this DSCP-only test socket.
+            raise OSError("Socket is not connected")
+
         def setsockopt(self, level, option, value):
             self.options.append((level, option, value))
 

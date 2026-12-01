@@ -455,16 +455,23 @@ async def test_quic_framed_pending_receive_drains_after_peer_fin_and_close():
         sid = client.transports[0].stream_id
         await client.send(b"open")
         await asyncio.wait_for(first[sid].wait(), 1)
-        peer._quic.send_stream_data(sid, _wire(b"a") + _wire(b"b"), end_stream=True)
+        # A close with unacknowledged sends is a different (error) case.
+        await _wait_until(lambda: not client.transports[0]._delivery_pending())
+        # Retain more than the maximum three-second termination wait at one
+        # byte/s. A single buffered byte can legitimately drain before then.
+        frames = [bytes([v]) for v in b"abcde"]
+        peer._quic.send_stream_data(sid, b"".join(map(_wire, frames)), end_stream=True)
         peer.transmit()
-        assert (await client.receive(timeout=1)).data == b"a"
-        pending = asyncio.create_task(client.receive())
-        await _wait_until(lambda: client.transports[0].waiters and client.transports[0]._decoded_bytes)
-        peer.close()
-        await _wait_until(lambda: client.quic_association._terminated)
-        assert not pending.done()
-        client.default_property("maxRecvRate")
-        assert (await asyncio.wait_for(pending, 0.5)).data == b"b"
+        assert (await client.receive(timeout=1)).data == frames[0]
+        async with asyncio.TaskGroup() as group:
+            pending = [group.create_task(client.receive()) for _ in frames[1:]]
+            await _wait_until(lambda: len(client._receive_waiters) == len(pending) and client.transports[0]._decoded_bytes)
+            peer.close()
+            await _wait_until(lambda: client.quic_association._terminated)
+            assert not pending[-1].done()
+            client.default_property("maxRecvRate")
+            messages = await asyncio.wait_for(asyncio.gather(*pending), 1)
+            assert [message.data for message in messages] == frames[1:]
         await client.wait_closed(timeout=1)
         assert client.last_error is None
 
