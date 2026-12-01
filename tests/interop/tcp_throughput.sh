@@ -41,10 +41,11 @@ done
 receive_control() {
     scenario=$1
     shift
+    printf 'Control: receive %s\n' "$scenario"
     before=$(tc -s qdisc show dev lo)
     setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
         env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
-        "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+        "$1" -m pytest -p no:cacheprovider -q -rP --tb=short --show-capture=stdout -W error \
         tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate -k "$scenario"
     after=$(tc -s qdisc show dev lo)
     for handle in 10 20; do
@@ -77,9 +78,11 @@ drops() {
 slow_drops=$(drops 19771)
 fast_drops=$(drops 19772)
 receive_control loss "$@"
+printf 'Control: receive loss filter deltas: %s to %s; %s to %s\n' "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
 test "$(drops 19771)" -gt "$slow_drops"
 test "$(drops 19772)" -gt "$fast_drops"
+printf 'Control: receive cap, buffer and handover\n'
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
-    "$1" -m pytest -p no:cacheprovider -q -W error tests/test_quic_integration.py::test_quic_ingress_controls_on_handover
+    "$1" -m pytest -p no:cacheprovider -q --tb=short -W error tests/test_quic_integration.py::test_quic_ingress_controls_on_handover
 NAMESPACE
