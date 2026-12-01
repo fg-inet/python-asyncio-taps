@@ -1,14 +1,16 @@
 import asyncio
 import ipaddress
 import socket
+import weakref
+from collections import deque
 from copy import deepcopy
 try:
     import netifaces
 except ImportError:
     netifaces = None
 
-from . import transports as transport_impl
 from .connection_group import ConnectionGroup
+from .datagram_send import DatagramSends, PartialSeries
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
@@ -25,8 +27,12 @@ from .transportProperties import (
     get_backend_property_support,
     get_protocol_capabilities,
 )
-from .transports import MulticastSendTransport, QuicAssociationManager, TcpTransport, UdpTransport
+from .transports import (
+    DatagramTransport, FramedStreamTransport, MulticastSendTransport, QuicAssociationManager, TcpTransport, UdpTransport,
+)
+from .udp import checksum_mode, open_udp_endpoint
 from .utility import (
+    EVENT_HISTORY_LIMIT,
     Candidate,
     CandidateBranch,
     ConnectionState,
@@ -34,12 +40,16 @@ from .utility import (
     _CURRENT_CANDIDATE_VIEW,
     build_candidate_branches,
     build_protocol_candidates,
+    constrained_bindings,
     create_candidates,
     current_task_or_none,
+    has_path_constraints,
     order_candidates_for_racing,
     order_remote_addresses,
+    path_satisfies_constraints,
     schedule_callback,
     setup_logger,
+    uses_temporary_address,
 )
 logger = setup_logger(__name__)
 # Staggered racing delays, following the Connection Attempt Delay of Section 5
@@ -162,13 +172,14 @@ class Connection:
         self._next_send_event_id = 1
         self._pending_send_events = {}
         self._send_calls = {}
-        self._completed_send_calls = set()
         self._send_drain_waiter = self.loop.create_future()
         self._send_drain_waiter.set_result(None)
         self._partial_send_contexts = {}
+        self._datagram_sends = DatagramSends(self)
         self._receive_sequence = 0
         self._queued_messages = []
         self._race_gates = []
+        self._final_message_id = None
         self._sent_final_message = False
         self._received_final_message = False
         self._close_requested = False
@@ -188,7 +199,8 @@ class Connection:
             "remote": None,
         }
         self._soft_errors = []
-        self._event_history = []
+        self._event_history = deque(maxlen=EVENT_HISTORY_LIMIT)
+        self._event_count = 0
         self._recommended_candidates = []
         self._reestablishment_advice = None
         self._auto_reestablishment_enabled = False
@@ -240,6 +252,7 @@ class Connection:
         context,
         *,
         resolve_connection_defaults=True,
+        protocol_details=None,
     ):
         for prop in self.message_properties.explicit_properties:
             if prop not in context.explicit_properties:
@@ -247,38 +260,15 @@ class Connection:
                     setattr(context, prop, getattr(self.message_properties, prop))
         if not resolve_connection_defaults:
             return context
-        if context.ordered is None:
-            if self.protocol in {"tcp", "tls-tcp"}:
-                context.ordered = True
-            elif self.protocol == "udp":
-                context.ordered = False
-            elif self.protocol == "quic":
-                context.ordered = bool(
-                    (self._selected_protocol_details() or {}).get(
-                        "preserveOrder"
-                    )
+        if protocol_details is None:
+            protocol_details = self._selected_protocol_details()
+        for attribute, prop in (("ordered", "preserveOrder"), ("reliable", "reliability")):
+            if getattr(context, attribute) is None:
+                value = (
+                    bool(protocol_details[prop]) if protocol_details is not None
+                    else self.transport_properties.get(prop) is not PreferenceLevel.PROHIBIT
                 )
-            else:
-                context.ordered = (
-                    self.transport_properties.get("preserveOrder")
-                    is not PreferenceLevel.PROHIBIT
-                )
-        if context.reliable is None:
-            if self.protocol in {"tcp", "tls-tcp"}:
-                context.reliable = True
-            elif self.protocol == "udp":
-                context.reliable = False
-            elif self.protocol == "quic":
-                context.reliable = bool(
-                    (self._selected_protocol_details() or {}).get(
-                        "reliability"
-                    )
-                )
-            else:
-                context.reliable = (
-                    self.transport_properties.get("reliability")
-                    is not PreferenceLevel.PROHIBIT
-                )
+                setattr(context, attribute, value)
         if context.capacity_profile is None:
             context.capacity_profile = self.transport_properties.get("connCapacityProfile")
         return context
@@ -315,6 +305,7 @@ class Connection:
             "details": details,
         }
         self._event_history.append(event)
+        self._event_count += 1
         self.connection_context.record_event(
             name,
             source="connection",
@@ -601,6 +592,8 @@ class Connection:
                 continue
             self._report_receive_error(message_context, reason)
             waiter.set_exception(reason)
+        if waiters and self.transports and isinstance(self.transports[0], (DatagramTransport, FramedStreamTransport)):
+            self.transports[0]._wake_receive_waiter()
 
     def _report_clone_error(self, reason, *, detached=False):
         self.last_error = reason
@@ -777,17 +770,19 @@ class Connection:
 
     def _finish_send_call(self, call_id):
         self._send_calls.pop(call_id, None)
-        self._completed_send_calls.add(call_id)
         if not self._send_calls and not self._send_drain_waiter.done():
             self._send_drain_waiter.set_result(None)
 
     def _fail_pending_sends(self, reason, *, suppress_initiate_with_send=False):
+        self._datagram_sends.cancel_incomplete(reason)
+        self._datagram_sends.writes.clear()
+        self._partial_send_contexts.clear()
         for call_id in sorted(self._send_calls):
             send_call = self._send_calls.get(call_id)
             if send_call is None:
                 continue
             if suppress_initiate_with_send and send_call["initiateWithSend"]:
-                self._finish_send_call(call_id)
+                self._queue_send_event("suppressed", send_call["context"], send_call_id=call_id)
                 continue
             self._queue_send_event(
                 "send_error",
@@ -806,8 +801,17 @@ class Connection:
             call_id = getattr(message_context, "_pytaps_send_call_id", None)
         if call_id is None:
             call_id = self._allocate_send_call_id()
-        if call_id in self._completed_send_calls:
+        if call_id < self._next_send_event_id or call_id in self._pending_send_events:
             return
+        calls = self._datagram_sends.writes.pop(call_id, None)
+        if calls is not None:
+            for call in calls:
+                self._queue_send_event(kind, self._send_calls[call]["context"], reason, send_call_id=call)
+            return
+        if (kind in {"send_error", "expired"} and getattr(message_context, "_pytaps_partial_datagram", False)
+                and self._final_message_id == message_context.message_id):
+            self._final_message_id = None
+            self._sent_final_message = False
         self._pending_send_events[call_id] = (kind, message_context, reason)
         self._finish_send_call(call_id)
         self._flush_send_events()
@@ -955,6 +959,8 @@ class Connection:
         if self._is_terminal():
             return None
         self._mark_first_message()
+        if context.final and context.end_of_message:
+            self._received_final_message = True
         self._receive_sequence += 1
         context.received_at = context.received_at or self.loop.time()
         context.receive_sequence = self._receive_sequence
@@ -977,6 +983,8 @@ class Connection:
         if self._is_terminal():
             return None
         self._mark_first_message()
+        if context.final and context.end_of_message:
+            self._received_final_message = True
         self._receive_sequence += 1
         context.received_at = context.received_at or self.loop.time()
         context.receive_sequence = self._receive_sequence
@@ -1004,7 +1012,10 @@ class Connection:
         return received_message
 
     def _check_send_allowed(self, message_context=None):
-        if self._sent_final_message:
+        if self._sent_final_message or (
+            self._final_message_id is not None
+            and getattr(message_context, "message_id", None) != self._final_message_id
+        ):
             return RuntimeError("Cannot send after a final message has been sent")
         if self._close_requested or self.state in {
             ConnectionState.CLOSING,
@@ -1012,9 +1023,17 @@ class Connection:
         }:
             return RuntimeError("Cannot send after Close has been requested")
         direction = str(self.transport_properties.get("direction") or "").lower()
-        if direction == "unidirectional receive":
+        if direction == "unidirectional receive" or (
+            self.state is ConnectionState.ESTABLISHED and self.transports
+            and getattr(self.transports[0], "can_send", True) is False
+        ):
             return RuntimeError("The Connection does not support sending")
         return None
+
+    def _uses_datagrams(self):
+        return self.protocol == "udp" or (
+            self.protocol == "quic" and self.transport_properties.get("_pytaps.quicTransportMode") == "Datagram"
+        )
 
     def _send_limits(self):
         if self.transports:
@@ -1053,7 +1072,8 @@ class Connection:
             True,
         ) is False:
             return False
-        return self.state is ConnectionState.ESTABLISHED and not self._close_requested
+        return (self.state is ConnectionState.ESTABLISHED
+                and not self._close_requested and not self._sent_final_message)
 
     def _can_receive(self):
         direction = str(self.transport_properties.get("direction") or "").lower()
@@ -1083,20 +1103,37 @@ class Connection:
         return selected
 
     def _runtime_available_protocols(self):
-        available = {"tcp", "udp"}
-        if self.security_context is not None:
-            available.add("tls-tcp")
-        if transport_impl.aioquic_connect is not None:
-            available.add("quic")
-        return available
+        return self._originating_preconnection._available_protocols()
+
+    def _unsupported_multicast_rates(self):
+        if not self.transports:
+            return ()
+        transport = self.transports[0]
+        remote = getattr(transport, "remote_endpoint", None)
+        local = getattr(transport, "local_endpoint", None)
+        if isinstance(transport, MulticastSendTransport) or (remote is not None and remote.has_multicast_address):
+            return ("maxRecvRate",)
+        if local is not None and local.has_multicast_address:
+            return ("maxSendRate",)
+        return ()
 
     def _backend_property_support(self):
         if self.protocol is None:
             return {"connection": {}, "message": {}}
-        return get_backend_property_support(
+        support = get_backend_property_support(
             self.protocol,
             self.transport_properties,
         )
+        if self.transports and isinstance(self.transports[0], MulticastSendTransport):
+            support["message"].update(noFragmentation="unsupported", noSegmentation="unsupported",
+                                      msgCapacityProfile="unsupported")
+        if self.framers and self.protocol == "quic" and self._uses_datagrams():
+            support["connection"]["maxSendRate"] = "unsupported-with-framer"
+            support["connection"]["maxRecvRate"] = "unsupported-with-framer"
+        if self.protocol == "udp":
+            for prop in self._unsupported_multicast_rates():
+                support["connection"][prop] = "unsupported-multicast"
+        return support
 
     def _selection_properties_view(self):
         if self.state not in {
@@ -1109,30 +1146,30 @@ class Connection:
         selected_protocol = self._selected_protocol_details() or {}
         properties = {}
         for prop, value in self.transport_properties.get_selection_properties().items():
-            if prop in PREFERENCE_SELECTION_PROPERTIES:
+            if prop == "useTemporaryLocalAddress":
+                properties[prop] = uses_temporary_address(self.local_endpoint, self.connection_context)
+            elif prop in PREFERENCE_SELECTION_PROPERTIES:
                 properties[prop] = bool(selected_protocol.get(prop))
             else:
                 properties[prop] = value
         return properties
 
-    def _validate_message_context(self, data, context):
-        selected_protocol = self._selected_protocol_details() or {}
+    def _validate_message_context(self, data, context, *, protocol_details=None, size=None):
+        if protocol_details is None:
+            protocol_details = self._selected_protocol_details()
         if (
-            self.protocol is not None
+            protocol_details is not None
             and context.ordered
-            and not selected_protocol.get("preserveOrder", False)
+            and not protocol_details["preserveOrder"]
         ):
             return RuntimeError(
                 "msgOrdered requires an ordered Connection"
             )
-        connection_reliable = self._apply_message_defaults(MessageContext()).reliable
         if (
-            context.reliable is not None
-            and context.reliable != connection_reliable
-            and not self._selection_properties_view().get(
-                "perMsgReliability",
-                False,
-            )
+            protocol_details is not None
+            and context.reliable is not None
+            and context.reliable != protocol_details["reliability"]
+            and not protocol_details["perMsgReliability"]
         ):
             return RuntimeError(
                 "Per-message reliability overrides require perMsgReliability support"
@@ -1141,14 +1178,17 @@ class Connection:
             return RuntimeError(
                 "UDP Messages must set safelyReplayable to true"
             )
+        if self.protocol == "udp" and self.framers:
+            # Only the Framer's output is a wire datagram. It may shrink as well as expand.
+            return None
         limits = self._send_limits()
-        data_len = len(data)
+        data_len = len(data) if size is None else size
         send_limit = limits["sendMsgMaxLen"]
         singular_limit = limits["singularTransmissionMsgMaxLen"]
         if send_limit and data_len > send_limit:
             return RuntimeError("Message exceeds sendMsgMaxLen")
         if (
-            (context.no_segmentation or context.no_fragmentation)
+            (context.no_segmentation or (self.protocol == "udp" and context.no_fragmentation))
             and singular_limit
             and data_len > singular_limit
         ):
@@ -1176,15 +1216,27 @@ class Connection:
         protocol=None,
         transport_properties=None,
         ignore_inapplicable_protocol=False,
+        udp_multicast=None,
     ):
         properties = transport_properties or self.transport_properties
         selected_protocol = self.protocol if protocol is None else protocol
 
-        if canonical in {"maxSendRate", "maxRecvRate"} and value != "Unlimited":
-            raise NotImplementedError(
-                f"{canonical} requires application-rate shaping, which is "
-                "not implemented"
-            )
+        if (canonical == "recvChecksumLen" and value != 0 and selected_protocol == "udp"
+                and self.transports and getattr(self.transports[0], "checksum_mode", None) == "unchecked-permitted"):
+            raise NotImplementedError("This IPv4 UDP socket cannot guarantee receive checksum coverage")
+
+        if canonical in {"maxRecvRate", "maxSendRate"} and value != "Unlimited":
+            if selected_protocol == "udp":
+                if (udp_multicast and canonical == "maxRecvRate") or (
+                    udp_multicast is None and canonical in self._unsupported_multicast_rates()
+                ):
+                    raise NotImplementedError(f"{canonical} is not supported for multicast UDP")
+            elif selected_protocol not in {None, "tcp", "tls-tcp", "quic"}:
+                raise NotImplementedError(
+                    f"{canonical} requires application-rate shaping not available on {selected_protocol}"
+                )
+            if self.framers and selected_protocol == "quic" and properties.get("_pytaps.quicTransportMode") == "Datagram":
+                raise NotImplementedError(f"{canonical} with a custom Framer is not supported")
         if canonical.startswith("tcp."):
             if selected_protocol not in {None, "tcp", "tls-tcp"}:
                 if ignore_inapplicable_protocol:
@@ -1217,7 +1269,7 @@ class Connection:
                 "connTimeout is not configurable on QUIC streams"
             )
 
-    def _validate_connection_configuration(self, protocol):
+    def _validate_connection_configuration(self, protocol, *, udp_multicast=None):
         for canonical in (
             self.transport_properties.get_explicit_connection_properties()
         ):
@@ -1226,6 +1278,7 @@ class Connection:
                 self.transport_properties.get(canonical),
                 protocol=protocol,
                 ignore_inapplicable_protocol=True,
+                udp_multicast=udp_multicast,
             )
 
     def _set_local_connection_property(
@@ -1276,9 +1329,9 @@ class Connection:
                 self.transport_properties.connection_properties[
                     "tcp.userTimeoutChangeable"
                 ] = False
-        for transport in list(self.transports):
+        if self.transports and self.protocol is not None:
             apply_properties = getattr(
-                transport,
+                self.transports[0],
                 "apply_connection_properties",
                 None,
             )
@@ -1362,6 +1415,7 @@ class Connection:
 
     def get_properties(self):
         limits = self._send_limits()
+        can_send, can_receive = self._can_send(), self._can_receive()
         return {
             "selection": self._selection_properties_view(),
             "connection": self.transport_properties.get_connection_properties(),
@@ -1375,11 +1429,11 @@ class Connection:
             ),
             "readOnly": {
                 "connState": self.state.name.title(),
-                "canSend": self._can_send(),
-                "canReceive": self._can_receive(),
-                "singularTransmissionMsgMaxLen": limits["singularTransmissionMsgMaxLen"],
-                "sendMsgMaxLen": limits["sendMsgMaxLen"],
-                "recvMsgMaxLen": limits["recvMsgMaxLen"],
+                "canSend": can_send,
+                "canReceive": can_receive,
+                "singularTransmissionMsgMaxLen": limits["singularTransmissionMsgMaxLen"] if can_send else 0,
+                "sendMsgMaxLen": limits["sendMsgMaxLen"] if can_send else 0,
+                "recvMsgMaxLen": limits["recvMsgMaxLen"] if can_receive else 0,
                 "protocol": self.protocol,
                 "localEndpoint": self.local_endpoint,
                 "remoteEndpoint": self.remote_endpoint,
@@ -1398,6 +1452,10 @@ class Connection:
                 ),
                 "messageDefaults": self.message_properties.get_properties(),
                 "receiveSequence": self._receive_sequence,
+                "udpReceiveQueueDrops": getattr(self.transports[0], "receive_queue_drops", None)
+                if self.transports and self.protocol == "udp" else None,
+                "quicDatagramReceiveQueueDrops": getattr(self.transports[0], "receive_queue_drops", None)
+                if self.transports and self.protocol == "quic" else None,
                 "softErrorCount": len(self._soft_errors),
                 "connectionContext": self.connection_context.get_snapshot(),
                 "currentPath": self._current_path.copy(),
@@ -1421,13 +1479,14 @@ class Connection:
                     self._reestablishment_advice["pathDegraded"]
                     if self._reestablishment_advice else False
                 ),
-                "eventCount": len(self._event_history),
+                "eventCount": self._event_count,
                 "lastEvent": self._event_history[-1] if self._event_history else None,
                 "lastError": str(self.last_error) if self.last_error else None,
             },
         }
 
     def get_event_history(self):
+        """Return the latest 50 events in chronological order."""
         return list(self._event_history)
 
     async def wait_ready(self, timeout=None):
@@ -1455,25 +1514,34 @@ class Connection:
             await asyncio.wait_for(asyncio.shield(self._closed_waiter), timeout)
         return self
 
+    @staticmethod
+    def _add_endpoints(known, endpoints, endpoint_type):
+        # Identifiers can include STUN credentials that are not hashable.
+        identifiers = [endpoint._identifiers() for endpoint in known]
+        for endpoint in endpoints:
+            if not isinstance(endpoint, endpoint_type):
+                raise TypeError(f"Expected a {endpoint_type.__name__} object")
+            key = endpoint._identifiers()
+            if key not in identifiers:
+                known.append(endpoint.clone())
+                identifiers.append(key)
+
     def add_remote(self, remote_endpoints):
-        for endpoint in remote_endpoints:
-            if not hasattr(endpoint, "clone"):
-                raise TypeError("Remote endpoints must be RemoteEndpoint objects")
-            self.remote_endpoints.append(endpoint.clone())
+        self._add_endpoints(self.remote_endpoints, remote_endpoints, RemoteEndpoint)
         if self.remote_endpoint is None and self.remote_endpoints:
             self.remote_endpoint = self.remote_endpoints[0]
         return list(self.remote_endpoints)
 
     def remove_remote(self, remote_endpoints):
-        remove_values = [endpoint.__dict__ for endpoint in remote_endpoints]
+        remove_values = [endpoint._identifiers() for endpoint in remote_endpoints]
         self.remote_endpoints = [
             endpoint
             for endpoint in self.remote_endpoints
-            if endpoint.__dict__ not in remove_values
+            if endpoint._identifiers() not in remove_values
         ]
         if (
             self.remote_endpoint is not None
-            and self.remote_endpoint.__dict__ in remove_values
+            and self.remote_endpoint._identifiers() in remove_values
         ):
             self.remote_endpoint = (
                 self.remote_endpoints[0] if self.remote_endpoints else None
@@ -1481,10 +1549,7 @@ class Connection:
         return list(self.remote_endpoints)
 
     def add_local(self, local_endpoints):
-        for endpoint in local_endpoints:
-            if not hasattr(endpoint, "clone"):
-                raise TypeError("Local endpoints must be LocalEndpoint objects")
-            self.local_endpoints.append(endpoint.clone())
+        self._add_endpoints(self.local_endpoints, local_endpoints, LocalEndpoint)
         if self.local_endpoint is None and self.local_endpoints:
             self.local_endpoint = self.local_endpoints[0]
         return list(self.local_endpoints)
@@ -1504,6 +1569,8 @@ class Connection:
             local_endpoint = LocalEndpoint()
         if not isinstance(local_endpoint, LocalEndpoint):
             raise TypeError("local_endpoint must be a LocalEndpoint")
+        if not path_satisfies_constraints(local_endpoint, self.transport_properties, self.connection_context):
+            raise ValueError("Migration path does not satisfy the required path constraints")
         return await self.quic_association.migrate_local_path(
             self,
             local_endpoint,
@@ -1511,15 +1578,15 @@ class Connection:
         )
 
     def remove_local(self, local_endpoints):
-        remove_values = [endpoint.__dict__ for endpoint in local_endpoints]
+        remove_values = [endpoint._identifiers() for endpoint in local_endpoints]
         self.local_endpoints = [
             endpoint
             for endpoint in self.local_endpoints
-            if endpoint.__dict__ not in remove_values
+            if endpoint._identifiers() not in remove_values
         ]
         if (
             self.local_endpoint is not None
-            and self.local_endpoint.__dict__ in remove_values
+            and self.local_endpoint._identifiers() in remove_values
         ):
             self.local_endpoint = (
                 self.local_endpoints[0] if self.local_endpoints else None
@@ -1541,6 +1608,12 @@ class Connection:
         template.local_endpoints = [
             self.local_endpoint.clone()
         ] if self.local_endpoint else []
+        if self.active and self.protocol in {"tcp", "tls-tcp"} and template.local_endpoints:
+            # The selected ephemeral port is an observation, not a bind
+            # constraint: an independent stream needs a new socket tuple.
+            if not any(ep.effective_port(self.protocol) == self.local_endpoint.port
+                       for ep in self._originating_preconnection.local_endpoints):
+                template.local_endpoints[0].with_port(0)
         template.remote_endpoints = [
             self.remote_endpoint.clone()
         ] if self.remote_endpoint else []
@@ -1575,6 +1648,7 @@ class Connection:
                 and self.quic_association is not None
             ):
                 cloned_connection = Connection(template)
+                cloned_connection.protocol = "quic"
                 self.connection_group.add_connection(cloned_connection)
                 if (
                     template.transport_properties.get(
@@ -1629,9 +1703,11 @@ class Connection:
             if partial_key is not None
             else None
         )
-        if partial is not None and partial["source"] is message_context:
-            context = deepcopy(partial["context"])
+        if partial is not None and partial[0]() is message_context:
+            _, snapshot, series = partial
+            context = deepcopy(snapshot)
         else:
+            series = None
             context = deepcopy(message_context) if message_context is not None else MessageContext()
             context.end_of_message = end_of_message
             context = self._apply_message_defaults(
@@ -1643,15 +1719,31 @@ class Connection:
             if message_context is not None:
                 message_context.message_id = context.message_id
             if not end_of_message:
-                self._partial_send_contexts[partial_key] = {
-                    "source": message_context,
-                    "context": deepcopy(context),
-                }
+                series = PartialSeries()
+                pending = self._partial_send_contexts
+
+                def abandoned(ref):
+                    if pending.get(partial_key, (None,))[0] is ref:
+                        del pending[partial_key]
+                    # Without the source identity no caller can supply the final part.
+                    # Its last reference need not have been dropped on the event loop.
+                    if series.failure is None and not self.loop.is_closed():
+                        self.loop.call_soon_threadsafe(
+                            self._datagram_sends.fail, series, "send_error",
+                            ConnectionError("Partial MessageContext was abandoned"),
+                        )
+
+                source = weakref.ref(message_context, abandoned)
+                pending[partial_key] = (source, deepcopy(context), series)
 
         context.end_of_message = end_of_message
+        if series is not None:
+            series.count += 1
+            if end_of_message:
+                series.last = series.count
         if end_of_message and partial_key is not None:
             self._partial_send_contexts.pop(partial_key, None)
-        return context
+        return context, series
 
     def _enqueue_send_action(
         self,
@@ -1664,7 +1756,7 @@ class Connection:
     ):
         if isinstance(data, str):
             data = data.encode()
-        context = self._prepare_send_context(
+        context, series = self._prepare_send_context(
             message_context,
             end_of_message,
         )
@@ -1675,6 +1767,8 @@ class Connection:
         setattr(context, "_pytaps_send_call_id", send_call_id)
         send_error = self._check_send_allowed(context)
         if send_error is not None:
+            if series is not None and self._uses_datagrams():
+                self._datagram_sends.fail(series, "send_error", send_error)
             self._queue_send_event(
                 "send_error",
                 context,
@@ -1683,7 +1777,8 @@ class Connection:
             )
             return context.message_id
         if context.final:
-            self._sent_final_message = True
+            self._final_message_id = context.message_id
+            self._sent_final_message = end_of_message
 
         Connection._enqueue_order += 1
         entry = {
@@ -1696,7 +1791,13 @@ class Connection:
             "end_of_message": end_of_message,
             "send_call_id": send_call_id,
             "initiateWithSend": initiate_with_send,
+            "series": series,
+            "part": series.count if series is not None else None,
         }
+        if series is not None and self._uses_datagrams() and self.state is ConnectionState.ESTABLISHED:
+            context._pytaps_partial_datagram = True
+            if not self._datagram_sends.admit(entry):
+                return context.message_id
         if defer or (self._batch_depth and not initiate_with_send):
             if self._active_batch_id is not None and context.batch_id is None:
                 context.batch_id = self._active_batch_id
@@ -1739,6 +1840,12 @@ class Connection:
 
     def _dispatch_send(self, entry):
         context = self._apply_message_defaults(entry["context"])
+        if entry.get("series") is not None and self._uses_datagrams():
+            context._pytaps_partial_datagram = True
+            entry = self._datagram_sends.release(entry)
+            if entry is None:
+                return
+            context = entry["context"]
         send_call_id = entry["send_call_id"]
         if context.is_expired():
             self._queue_send_event("expired", context, send_call_id=send_call_id)
@@ -1783,8 +1890,6 @@ class Connection:
                 send_call_id=send_call_id,
             )
             return
-        if result is not None and context.final:
-            self._sent_final_message = True
 
     async def _flush_pre_ready_sends(self):
         queued = self._pre_ready_sends
@@ -1913,6 +2018,12 @@ class Connection:
         if self._is_terminal():
             return
         self._close_requested = True
+        if (
+            self.state is ConnectionState.ESTABLISHING
+            and self.race_task is not None
+            and not self.race_task.done()
+        ):
+            self.race_task.cancel()
         self._report_connection_error(reason, suggest_reestablishment=False)
         for transport in list(self.transports):
             abort_member = getattr(transport, "abort", None)
@@ -1945,6 +2056,13 @@ class Connection:
         )
 
     def _expanded_local_endpoints_for_racing(self):
+        if has_path_constraints(self.transport_properties):
+            return [
+                concrete for endpoint in self.local_endpoints or [None]
+                for concrete in constrained_bindings(
+                    endpoint, self.transport_properties, self.connection_context
+                )
+            ]
         if not self.local_endpoints:
             system_endpoints = (
                 self.connection_context.get_system_local_endpoints()
@@ -2113,14 +2231,24 @@ class Connection:
             expanded_addresses.append((address_family, address))
 
         candidates = []
+        checksum_error = None
         seen = set()
         for address_family, address in expanded_addresses:
+            if requested_family not in (socket.AF_UNSPEC, address_family):
+                continue
             key = (address_family, address, remote_endpoint.port)
             if key in seen:
                 continue
             seen.add(key)
             candidate_remote = remote_endpoint.clone()
             candidate_remote.address = address
+            if branch.protocol == "udp" and not candidate_remote.is_multicast:
+                try:
+                    checksum_mode(address, self.transport_properties)
+                except OSError as error:
+                    logger.info("Skipping UDP candidate %s: %s", address, error)
+                    checksum_error = error
+                    continue
             candidate_local = (
                 branch.local_endpoint.clone()
                 if branch.local_endpoint is not None
@@ -2144,6 +2272,8 @@ class Connection:
                     resolution_duration=resolution_duration,
                 )
             )
+        if not candidates and checksum_error is not None:
+            raise checksum_error
         return candidates
 
     def _candidate_branches_for_racing(self):
@@ -2238,7 +2368,14 @@ class Connection:
             candidate.resolution_source,
         )
         candidate_remote = candidate.remote_endpoint.clone()
+        # In particular, reject unsupported rates before a candidate can send early data.
+        self._validate_connection_configuration(
+            candidate.protocol,
+            udp_multicast=candidate_remote.has_multicast_address if candidate.protocol == "udp" else None,
+        )
         candidate_local = self._candidate_local_address(candidate)
+        if not path_satisfies_constraints(candidate_local, self.transport_properties, self.connection_context):
+            raise ValueError("Candidate no longer satisfies the required path constraints")
         local_address_to_use = self._candidate_local_bind(candidate_local)
 
         if candidate.protocol == "udp":
@@ -2259,9 +2396,10 @@ class Connection:
                 remote_endpoint=candidate_remote,
             )
             try:
+                transport.checksum_mode = checksum_mode(candidate.remote_address, self.transport_properties)
                 return await _open_asyncio_candidate(
-                    self.loop.create_datagram_endpoint(
-                        lambda: transport,
+                    open_udp_endpoint(
+                        self.loop, lambda: transport, transport.checksum_mode,
                         remote_addr=(
                             candidate_remote.socket_address(),
                             candidate_remote.port,
@@ -2300,6 +2438,8 @@ class Connection:
         if candidate.protocol in {"tcp", "tls-tcp"}:
             server_hostname = None
             if candidate.protocol == "tls-tcp":
+                if self.security_context is None:
+                    raise ValueError("No TLS/TCP context can enforce the requested security parameters")
                 server_hostname = (
                     self.security_parameters.server_name
                     if (
@@ -2511,6 +2651,7 @@ class Connection:
             for attempt in all_attempts:
                 if attempt in self.pending:
                     self.pending.remove(attempt)
+            self._race_gates.clear()
 
         if self.state is not ConnectionState.ESTABLISHED:
             self._fail_initiate(
@@ -2593,11 +2734,14 @@ class Connection:
 
             waiter = self.loop.create_future()
             self._receive_waiters.append(waiter)
-            read_task = self.transports[0].receive(
-                min_incomplete_length,
-                max_length,
-            )
+            transport = self.transports[0]
+            read_task = None
             try:
+                if (isinstance(transport, UdpTransport)
+                        or (isinstance(transport, DatagramTransport) and transport.framer_stack is None)
+                        or (isinstance(transport, FramedStreamTransport) and transport.framer_stack is not None)):
+                    return await transport.receive_for_waiter(min_incomplete_length, max_length, waiter)
+                read_task = transport.receive(min_incomplete_length, max_length)
                 if read_task is None:
                     return await waiter
                 done, _pending = await asyncio.wait(
@@ -2673,6 +2817,8 @@ class Connection:
         try:
             if self._queued_messages:
                 await self.flush_messages()
+            self._datagram_sends.cancel_incomplete(ConnectionError("Close before the end of a partial datagram"))
+            self._partial_send_contexts.clear()
             await asyncio.shield(self._send_drain_waiter)
             companion_tasks = []
             companions = self._rendezvous_companions
@@ -2746,16 +2892,10 @@ class Connection:
         if current_path == previous_path:
             return current_path
         self._current_path = current_path.copy()
-        if self.local_endpoint is not None and not any(
-            endpoint.__dict__ == self.local_endpoint.__dict__
-            for endpoint in self.local_endpoints
-        ):
-            self.local_endpoints.append(self.local_endpoint.clone())
-        if self.remote_endpoint is not None and not any(
-            endpoint.__dict__ == self.remote_endpoint.__dict__
-            for endpoint in self.remote_endpoints
-        ):
-            self.remote_endpoints.append(self.remote_endpoint.clone())
+        if self.local_endpoint is not None:
+            self.add_local([self.local_endpoint])
+        if self.remote_endpoint is not None:
+            self.add_remote([self.remote_endpoint])
         if _update_group and self.connection_group is not None:
             self.connection_group.note_path_change(
                 previous_path,
@@ -2901,6 +3041,8 @@ class Connection:
             remote_is_loopback = False
 
         for endpoint in self.connection_context.get_system_local_endpoints():
+            if not path_satisfies_constraints(endpoint, self.transport_properties, self.connection_context):
+                continue
             constraint = self._system_policy_endpoint_constraint(endpoint)
             if constraint is False:
                 continue

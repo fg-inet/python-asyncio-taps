@@ -1,0 +1,154 @@
+Deployment validation
+=====================
+
+The :doc:`rfc-gap-analysis` closes the core alignment milestone for the
+advertised backends. This milestone asks a different question: which behaviors
+have we observed on independent hosts and real network paths? A loopback,
+namespace or simulated-loss result is a control, not a field pass.
+
+Open field checks
+-----------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 35 45
+
+   * - Scenario
+     - Existing control
+     - Evidence needed to close
+   * - IPv4 NAT binding continuity
+     - STUN and Rendezvous tests include port rewriting. The mapping demo
+       also exercises discovery and application roles in separate local
+       processes without translation. On home Wi-Fi, the same-host control
+       and distinct-host client-first exchange passed; the distinct-host
+       peer-first attempt did not (details below).
+     - On a translating client network, use distinct public discovery and
+       application hosts. Record different bound and observed tuples, the
+       first inbound application payload from the second host, and its
+       verified reply from the advertised tuple.
+   * - Contention on unequal paths
+     - The Linux TCP matrix below measures both members with a shared bottleneck
+       and per-flow delay or loss. Mixed QUIC stream/DATAGRAM progress has a
+       separate single-link control.
+     - Repeat on independent hosts with measured path characteristics;
+       report simultaneous receiver goodput and payload integrity. Simulated
+       delay or loss on loopback is not physical path diversity.
+   * - Physical QUIC handover
+     - Local path validation, group notifications and failure rollback.
+     - Move between two physical interfaces during transfer. Record old and
+       new peer-observed tuples, path validation, and stream data continuity
+       on the same association. A reconnect is not a handover.
+   * - Source-specific multicast
+     - Optional send and receive bindings and listener demultiplexing tests.
+     - Run sender and receiver on separate hosts on a multicast-capable
+       network. Record family, group, source, port and interfaces. Check
+       matching-source delivery and exclusion of an alternate sender.
+   * - Network.framework TLS listener
+     - Reverse-direction TLS interop is automated on macOS.
+     - Use an authorized test identity with the actual Swift listener.
+       Record server authentication and a PyTAPS client round trip. Don't
+       weaken the keychain ACL or count a reverse-direction pass.
+
+TCP contention: controlled results
+----------------------------------
+
+On 2026-11-30, two runs on Linux 6.1.0-44-amd64 (CUBIC, Python 3.11)
+used two independent TCP members of one PyTAPS group, WFQ priorities A=0
+and B=1, and one shared 8 Mbit/s forward bottleneck. Only the named flow
+was impaired. Delay added 40 ms on its return path; loss dropped every 97th
+matching forward packet as seen by the kernel. Each trial used a fresh
+loopback-only network namespace.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Condition
+     - A's share during overlap, run 1 / run 2
+     - Aggregate payload goodput, run 1 / run 2 (Mbit/s)
+   * - Control
+     - 31.8% / 31.5%
+     - 7.63 / 7.63
+   * - Delay A
+     - 13.8% / 12.4%
+     - 7.62 / 7.62
+   * - Delay B
+     - 83.8% / 84.0%
+     - 7.63 / 7.63
+   * - Loss A
+     - 23.8% / 24.9%
+     - 7.56 / 7.60
+   * - Loss B
+     - 68.6% / 71.6%
+     - 7.59 / 7.60
+
+Both receivers were reading before the group flush. Share counts application
+bytes after the later first read and through the earlier final read; aggregate
+goodput covers the whole transfer. In all ten trials both members made
+progress in the overlap and each delivered its 2 MiB payload with the expected
+digest. The loss filter counted 15 drops in each loss case. These are measured
+shares, not CI thresholds or a TCP bandwidth reservation.
+
+To reproduce from the checkout on Linux, with the test dependencies, sudo,
+util-linux and iproute2 installed::
+
+   sh tests/interop/tcp_contention.sh "$(command -v python)"
+
+The runner uses no external host or port. It logs receiver rates, kernel TCP
+statistics and traffic-control counters; pytest runs without root privileges.
+
+First run: IPv4 NAT
+-------------------
+
+Start with the commands in the demo suite README, under *Checking a STUN
+mapping*. Run the single-host control, then repeat from the same client network
+with all three ``--peer-*`` options. Both public addresses must belong to
+different hosts; a second address on the same host is not sufficient. Use
+only agreed ports on hosts you control. No firewall change is part of the test.
+
+The checker prints the bound tuple, observed tuple, discovery and application
+endpoints, and whether translation was observed. It prints PASS only after
+verifying the payload in both directions. Only the distinct-host case with
+``translation observed: yes`` meets the NAT criterion, and only for that
+topology. If discovery succeeds but the first application datagram never
+arrives, record that stage; the timeout alone cannot identify the filtering
+device or its policy.
+
+Record each field run with date, revision (including whether the checkout is
+dirty), OS/provider versions, topology, command options, and observations
+from both ends. Keep raw tuples private if necessary; use consistent aliases
+in shared reports so differences survive redaction. Do not publish SSH
+credentials, private keys or the one-use payload token. Leave a scenario open
+if its prerequisite is unavailable; a skip is not deployment evidence.
+
+Home Wi-Fi field result (2026-12-01)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Client: macOS 26.5.1, Python 3.14.5, working tree ``5400da6-dirty``,
+ordinary IPv4 UDP via ``en0``. All three runs used the demo's explicit
+``--allow-unchecked-udp`` receive policy and a fresh STUN binding.
+The SSH-controlled peers used the one-shot demo peer as ``nobody`` on
+pre-agreed ports. H denotes the Mac's private address, M the observed
+public address, and P1, P2 and P3 distinct ephemeral ports.
+
+- **Same-host control: passed.** The socket bound H:P1; discovery saw M:P1.
+  The first tokenized application datagram arrived from that same discovery
+  socket, Rendezvous retained H:P1, and the peer verified the reply from M:P1.
+- **Distinct public hosts, peer first: did not pass.** The discovery host independently
+  confirmed M:P2 for H:P2. Only then did the separate application host bind
+  and send one datagram to M:P2, with no preceding client UDP packet to that
+  host. Its send returned, but its connected receive reported
+  ``EHOSTUNREACH`` (errno 113). Rendezvous on the Mac timed out after six
+  seconds; no application payload or reply was verified. Both server ports
+  were confirmed released. No firewall or service settings were changed.
+- **Distinct public hosts, client first: passed.** Fresh STUN discovery on
+  H:P3 returned M:P3, independently confirmed by the discovery host. The
+  Mac took PyTAPS' retained STUN socket (no rebind) and sent one tokenized
+  probe to the application host. That host reported M:P3 over SSH and sent
+  one reply to the source it actually observed, not to an address supplied
+  by signaling. The Mac verified the reply payload and application source
+  tuple on H:P3. Both peers exited and both ports were confirmed free.
+
+In the client-first run, the same public mapping worked for both tested
+destinations. This was a retained-socket diagnostic, not a peer-first
+Rendezvous pass. The contrasting results do not identify a filtering
+device or establish a general NAT policy.

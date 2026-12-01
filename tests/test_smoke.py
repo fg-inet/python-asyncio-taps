@@ -267,8 +267,11 @@ def test_connection_group_limit_is_enforced():
     first.connection_group.set_property("groupConnLimit", 1)
     first.connection_group.add_connection(second, from_peer=True)
 
+    original_group = third.connection_group
     with pytest.raises(RuntimeError, match="limit"):
         first.connection_group.add_connection(third, from_peer=True)
+    assert third.connection_group is original_group
+    assert third in original_group
 
     first.loop.close()
 
@@ -621,6 +624,7 @@ def test_rfc8305_section_4_single_family_is_left_untouched():
 def test_alternate_remote_hints_expand_quic_candidates_only():
     remote = taps.RemoteEndpoint().with_address("203.0.113.10").with_port(443)
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.opportunistic(),
         remote_endpoint=remote,
         event_loop=asyncio.new_event_loop(),
     )
@@ -1791,8 +1795,29 @@ def test_direction_property_controls_can_send_and_can_receive():
 
     assert send_props["canSend"] is True
     assert send_props["canReceive"] is False
+    assert send_props["sendMsgMaxLen"] > 0 and send_props["recvMsgMaxLen"] == 0
     assert recv_props["canSend"] is False
     assert recv_props["canReceive"] is True
+    assert recv_props["sendMsgMaxLen"] == 0 and recv_props["recvMsgMaxLen"] > 0
+
+
+@pytest.mark.parametrize("owner_type", [taps.Connection, Listener])
+@pytest.mark.asyncio
+async def test_event_history_evicts_oldest_but_counts_every_event(owner_type):
+    local = taps.LocalEndpoint().with_address("127.0.0.1").with_port(0)
+    owner = owner_type(taps.Preconnection(local_endpoint=local))
+    assert owner.get_property("eventCount") == 0
+    assert owner.get_property("lastEvent") is None
+
+    for sequence in range(57):
+        owner._record_event("sample", sequence=sequence)
+
+    history = owner.get_event_history()
+    assert [event["details"]["sequence"] for event in history] == list(range(7, 57))
+    snapshot = owner.get_monitoring_snapshot()
+    assert snapshot["events"] == history
+    assert snapshot["properties"]["readOnly"]["eventCount"] == 57
+    assert snapshot["properties"]["readOnly"]["lastEvent"] == history[-1]
 
 
 def test_connection_event_history_records_ready_and_closed():
@@ -2806,10 +2831,7 @@ def test_security_parameters_build_context_and_properties():
     cert_path = str(TESTS_DIR / "keys" / "localhost.pem")
     security.add_allowed_security_protocol("TLS1.3")
     security.add_pinned_server_certificate(cert_path)
-    security.add_security_algorithm("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
-    security.add_pre_shared_key("shared-secret")
     security.add_private_key(cert_path)
-    security.add_private_key_callback_handle("pkcb")
     security.add_public_key(cert_path)
     security.add_alpn_protocol("h2")
     security.with_server_name("svc.example.com")
@@ -2832,15 +2854,13 @@ def test_security_parameters_build_context_and_properties():
     assert properties["pinnedServerCertificate"] == [cert_path]
     assert properties["serverName"] == "svc.example.com"
     assert properties["requirePeerAuthentication"] is False
-    assert properties["securityAlgorithms"] == ["TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"]
-    assert properties["preSharedKey"] == "shared-secret"
+    assert properties["securityAlgorithms"] == []
+    assert properties["preSharedKey"] is None
     assert properties["privateKey"] == cert_path
-    assert properties["privateKeyCallbackHandle"] == "pkcb"
     assert properties["publicKey"] == cert_path
     assert properties["sessionCacheCapacity"] == 16
     assert properties["sessionCacheLifetime"] == 3600
     assert preconnection.security_context._pytaps_allowed_security_protocols == ["TLS1.3"]
-    assert preconnection.security_context._pytaps_private_key_callback_handle == "pkcb"
     assert preconnection.security_context._pytaps_server_name == "svc.example.com"
     assert preconnection.security_context._pytaps_session_cache_capacity == 16
     assert preconnection.security_context._pytaps_session_cache_lifetime == 3600
@@ -2896,6 +2916,7 @@ def test_security_parameters_tls12_policy_excludes_quic_candidates():
     candidates = build_protocol_candidates(
         preconnection.transport_properties,
         preconnection.connection_context,
+        available_protocols=preconnection._available_protocols(),
     )
     preconnection.loop.close()
 
@@ -2950,6 +2971,7 @@ def test_preconnection_rendezvous_returns_one_connection():
     remote = taps.RemoteEndpoint().with_hostname("127.0.0.1").with_port(port)
     loop = asyncio.new_event_loop()
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=local,
         remote_endpoint=remote,
         event_loop=loop,
@@ -2985,6 +3007,7 @@ def test_rendezvous_done_is_the_only_establishment_event():
     remote = taps.RemoteEndpoint().with_hostname("127.0.0.1").with_port(port)
     loop = asyncio.new_event_loop()
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=local,
         remote_endpoint=remote,
         event_loop=loop,
@@ -3128,7 +3151,7 @@ def test_multicast_adapter_uses_mcrx_core(monkeypatch):
 
     packet = types.SimpleNamespace(
         payload=b"hello",
-        source_address="198.51.100.10",
+        source_addr="198.51.100.10",
         source_port=6000,
     )
     forwarded = {}
@@ -3161,7 +3184,7 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
     loop = asyncio.new_event_loop()
     local = taps.LocalEndpoint().with_address("232.1.1.1").with_port(5000)
     remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(5000)
-    properties = taps.TransportProperties()
+    properties = taps.TransportProperties().allow_unchecked_receive().set_property("maxRecvRate", 8000)
     preconnection = taps.Preconnection(
         local_endpoint=local,
         remote_endpoint=remote,
@@ -3169,6 +3192,11 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
         event_loop=loop,
     )
     delivered = []
+
+    def accept(connection):
+        delivered.append(connection)
+        return True
+
     listener = types.SimpleNamespace(
         local_endpoint=local,
         remote_endpoint=remote,
@@ -3177,11 +3205,12 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
         loop=loop,
         framer=None,
         active_ports={},
-        _deliver_connection=delivered.append,
+        _deliver_connection=accept,
     )
 
     try:
         preconnection.got_mc(listener, b"first", 6000)
+        preconnection.got_mc(listener, b"next", 6000)
         preconnection.got_mc(
             listener,
             b"second-source",
@@ -3194,7 +3223,8 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
         second = listener.active_ports[("127.0.0.2", 6000)]
         assert delivered == [first, second]
         assert first.remote_endpoint.address == "127.0.0.1"
-        assert first.transports[0].recv_buffer[0][0] == b"first"
+        assert [data for data, _ in first.transports[0].recv_buffer] == [b"first", b"next"]
+        assert first.get_property("propertyEffects")["maxRecvRate"] == "applied:delivery-window"
         assert (
             first.transports[0].recv_buffer[0][1].remote_address
             == "127.0.0.1"
@@ -3225,11 +3255,11 @@ def test_multicast_send_uses_mctx_core(monkeypatch):
             calls["loop"] = loop
             self.publication = publication
 
-        async def send(self, payload):
+    class FakePublication:
+        def send(self, payload):
             calls.setdefault("payloads", []).append(payload)
             return FakeSendReport()
 
-    class FakePublication:
         def local_addr(self):
             return ("fd06::1", 5001)
 
@@ -3294,6 +3324,10 @@ def test_multicast_send_uses_mctx_core(monkeypatch):
 
     connection.on_sent(handle_sent)
     loop.run_until_complete(transport.active_open(None))
+    for prop in ("noFragmentation", "noSegmentation"):
+        flagged = connection.new_message_context(safelyReplayable=True, **{prop: True})
+        with pytest.raises(NotImplementedError, match="source fragmentation"):
+            loop.run_until_complete(transport.write(b"not published", flagged, True))
     context = connection.new_message_context(safelyReplayable=True, final=False)
     loop.run_until_complete(transport.write(b"hello", context, True))
     loop.run_until_complete(asyncio.sleep(0))
@@ -3354,7 +3388,7 @@ def test_from_yang_reads_extended_security_credentials():
     assert security["identity"] == cert_path
     assert security["trustedCAs"] == [ca_path]
     assert security["securityAlgorithms"] == ["TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"]
-    assert security["preSharedKey"] == "shared-secret"
+    assert security["preSharedKey"] == "[redacted]"
     assert security["privateKey"] == cert_path
     assert security["privateKeyCallbackHandle"] == "pkcb"
     assert security["publicKey"] == cert_path

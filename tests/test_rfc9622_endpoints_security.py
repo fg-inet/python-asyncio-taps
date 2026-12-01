@@ -200,6 +200,7 @@ async def test_section_6_1_address_and_interface_form_one_local_constraint(
     )
 
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoints=[
             (
                 taps.LocalEndpoint()
@@ -438,3 +439,26 @@ async def test_section_6_3_tls_hostname_and_exact_pin_verification():
         )
 
     await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side,endpoint_type", [
+    ("remote", taps.RemoteEndpoint),
+    ("local", taps.LocalEndpoint),
+])
+async def test_section_7_5_add_known_endpoints_is_idempotent(side, endpoint_type):
+    endpoint = endpoint_type().with_address("2001:db8::1").with_port(443)
+    connection = taps.Connection(taps.Preconnection(**{f"{side}_endpoint": endpoint}))
+    add = getattr(connection, f"add_{side}")
+    remove = getattr(connection, f"remove_{side}")
+    other_port = endpoint.clone().with_port(8443)
+    scoped = endpoint.clone().with_interface("wifi")
+
+    known = add([endpoint.clone(), other_port, other_port.clone(), scoped])
+    assert [(ep.port, ep.interface) for ep in known] == [
+        (443, None), (8443, None), (443, "wifi")
+    ]
+    assert add([other_port.clone(), scoped.clone()]) == known
+    other_port.with_port(7)
+    assert known[1].port == 8443
+    assert remove([endpoint.clone().with_port(8443)]) == [known[0], known[2]]

@@ -1,12 +1,16 @@
 import asyncio
 import contextvars
 import datetime
+import ipaddress
 import logging
 import socket
 import warnings
 from dataclasses import dataclass
 from enum import Enum
 
+from .endpoint import LocalEndpoint
+from .system_policy import PortableInterfacePolicyProvider
+from .udp import checksum_mode
 from pytaps.transportProperties import (
     PreferenceLevel,
     canonicalize_property_name,
@@ -18,6 +22,8 @@ _CURRENT_CANDIDATE_VIEW = contextvars.ContextVar(
     "pytaps_current_candidate_view",
     default=None,
 )
+
+EVENT_HISTORY_LIMIT = 50
 
 
 def current_task_or_none():
@@ -343,12 +349,126 @@ def describe_unsatisfiable_properties(
     return "; ".join(reasons)
 
 
+_HARD = {PreferenceLevel.REQUIRE, PreferenceLevel.PROHIBIT}
+
+
+def has_path_constraints(properties):
+    return properties.get("useTemporaryLocalAddress") in _HARD or any(
+        level in _HARD for key in ("interface", "pvd") for level, _ in properties.get(key)
+    )
+
+
+def _path_inventory(context):
+    if context and (context.interface_policy or context.system_policy_source != "manual"):
+        return context.interface_policy
+    try:
+        return PortableInterfacePolicyProvider().snapshot().interfaces
+    except (OSError, ImportError):
+        return {}
+
+
+def constrained_bindings(endpoint, properties, context):
+    """Expand wildcard binds to concrete source addresses, preserving port and family."""
+    inventory = _path_inventory(context)
+    endpoint = endpoint if endpoint is not None else LocalEndpoint()
+    address = ipaddress.ip_address(endpoint.address) if endpoint.address else None
+    if (address and not address.is_unspecified) or endpoint.host_name or endpoint.is_multicast:
+        candidates = [endpoint]
+    else:
+        candidates = []
+        for interface, policy in inventory.items():
+            if policy.get("available") is False or endpoint.interface not in (None, interface):
+                continue
+            for entry in policy.get("addresses", ()):
+                value = entry.get("address") if isinstance(entry, dict) else entry
+                try:
+                    ip = ipaddress.ip_address(value)
+                except ValueError:
+                    continue
+                if address and address.version != ip.version:
+                    continue
+                candidates.append(endpoint.clone().with_address(str(ip)).with_interface(interface))
+    return [candidate for candidate in candidates if path_satisfies_constraints(
+        candidate, properties, context, inventory=inventory
+    )]
+
+
+def _source_owner(address, inventory):
+    # A source address alone identifies a path only when it has one owner.
+    owners = []
+    for interface, policy in inventory.items():
+        for entry in policy.get("addresses", ()):
+            value = entry.get("address") if isinstance(entry, dict) else entry
+            try:
+                matches = ipaddress.ip_address(value) == address
+            except ValueError:
+                continue
+            if matches:
+                owners.append((interface, policy, entry))
+                break
+    return owners[0] if len(owners) == 1 else (None, {}, {})
+
+
+def _temporary_status(address, entry):
+    if address.version == 4 or address.ipv4_mapped or address.is_loopback:
+        return False
+    return entry.get("temporary") if isinstance(entry, dict) else None
+
+
+def uses_temporary_address(endpoint, context):
+    if not endpoint or not endpoint.address:
+        return False
+    try:
+        address = ipaddress.ip_address(endpoint.address)
+    except ValueError:
+        return False
+    _, _, entry = _source_owner(address, context.interface_policy)
+    return _temporary_status(address, entry) is True
+
+
+def path_satisfies_constraints(endpoint, properties, context, *, inventory=None):
+    """Only admit hard path preferences that the concrete bind can satisfy."""
+    if not has_path_constraints(properties):
+        return True
+    if endpoint is None or not endpoint.address:
+        return False
+    try:
+        address = ipaddress.ip_address(endpoint.address)
+    except ValueError:
+        return False
+    if address.is_unspecified or address.is_multicast:
+        return False
+    if inventory is None:
+        inventory = _path_inventory(context)
+    interface, policy, entry = _source_owner(address, inventory)
+    if policy.get("available") is False or (
+        endpoint.interface and interface and endpoint.interface != interface
+    ):
+        return False
+    for key, actual in (("interface", interface), ("pvd", policy.get("pvdId"))):
+        rules = [(level, value) for level, value in properties.get(key) if level in _HARD]
+        required = {value for level, value in rules if level is PreferenceLevel.REQUIRE}
+        prohibited = {value for level, value in rules if level is PreferenceLevel.PROHIBIT}
+        if rules and (actual is None or actual in prohibited or (required and actual not in required)):
+            return False
+    if context and context.pvd_policy.get(policy.get("pvdId"), {}).get("available") is False:
+        return False
+    temporary = properties.get("useTemporaryLocalAddress")
+    if temporary in _HARD:
+        is_temporary = _temporary_status(address, entry)
+        if is_temporary is not (temporary is PreferenceLevel.REQUIRE):
+            return False
+    return True
+
+
 def _rank_path_candidate(
     local_endpoint,
     transport_properties,
     connection_context,
     index,
 ):
+    if not path_satisfies_constraints(local_endpoint, transport_properties, connection_context):
+        return None
     if local_endpoint is None or not local_endpoint.interface:
         performance_score = (
             connection_context.get_network_performance_score(
@@ -628,6 +748,8 @@ def build_candidate_branches(
         ordered_paths
     ):
         for protocol_index, protocol_name in enumerate(ordered_protocols):
+            if local_endpoint is not None and local_endpoint.protocol not in (None, protocol_name):
+                continue
             for endpoint_index, remote_endpoint in enumerate(
                 connection.remote_endpoints
             ):
@@ -686,6 +808,8 @@ def create_candidates(
     candidates = []
     for path_label, _path_interface, local_endpoint in ordered_paths:
         for protocol_name in ordered_protocols:
+            if local_endpoint is not None and local_endpoint.protocol not in (None, protocol_name):
+                continue
             protocol_remotes = []
             for remote_entry in remote_addrs:
                 if len(remote_entry) == 2:
@@ -756,6 +880,11 @@ def create_candidates(
                     (family, remote_address, remote_endpoint)
                 )
             for family, remote_address, remote_endpoint in deduped_remotes:
+                if protocol_name == "udp" and not (remote_endpoint and remote_endpoint.is_multicast):
+                    try:
+                        checksum_mode(remote_address, connection.transport_properties)
+                    except OSError:
+                        continue
                 candidate_remote = (
                     remote_endpoint.clone()
                     if remote_endpoint is not None

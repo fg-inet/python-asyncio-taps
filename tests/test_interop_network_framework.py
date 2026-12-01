@@ -142,6 +142,7 @@ async def test_section_3_4_pytaps_client_to_network_framework_listener(nwpeer):
     process, port = await _start_nw_listener(nwpeer, mode="tcp")
     try:
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             remote_endpoint=(
                 taps.RemoteEndpoint().with_address("127.0.0.1").with_port(port)
             ),
@@ -223,7 +224,7 @@ async def _pytaps_echo_listener(*, security=None):
     preconnection = taps.Preconnection(
         local_endpoint=taps.LocalEndpoint().with_address("127.0.0.1").with_port(0),
         transport_properties=_properties(),
-        security_parameters=security,
+        security_parameters=security if security is not None else taps.SecurityParameters.disabled(),
     )
     preconnection.on_connection_received(on_connection)
     listener = await preconnection.listen(timeout=10)

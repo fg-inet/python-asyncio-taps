@@ -74,6 +74,7 @@ class RendezvousPeer:
         properties.set_property("direction", "Bidirectional")
 
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[local],
             remote_endpoints=[remote],
             transport_properties=properties,

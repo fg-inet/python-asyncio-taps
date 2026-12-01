@@ -48,6 +48,8 @@ def build_local_endpoint(args):
 def build_transport_properties(args):
     if args.transport == "udp":
         properties = taps.TransportProperties().unreliable_datagram()
+        if args.allow_unchecked_udp:
+            properties.allow_unchecked_receive()
     else:
         properties = taps.TransportProperties().reliable_inorder_stream()
         if args.transport == "auto":
@@ -89,6 +91,8 @@ class FeatureServer:
     async def arm_receive(self, connection):
         try:
             await connection.receive(min_incomplete_length=1, max_length=4096)
+        except EOFError:
+            connection.close()
         except ConnectionError:
             if connection.state is taps.ConnectionState.CLOSED:
                 return
@@ -121,7 +125,9 @@ class FeatureServer:
         )
         try:
             await connection.send(data, reply)
-            if not context.final and connection.state is taps.ConnectionState.ESTABLISHED:
+            if context.final:
+                await connection.close()
+            elif connection.state is taps.ConnectionState.ESTABLISHED:
                 await self.arm_receive(connection)
         except Exception:
             logger.exception("failed while echoing full message on %s", connection.protocol)
@@ -136,11 +142,13 @@ class FeatureServer:
         )
         reply = connection.new_message_context(
             safelyReplayable=connection.protocol == "udp",
-            final=False,
+            final=context.final and end_of_message,
         )
         try:
-            await connection.send(data, reply, end_of_message=end_of_message)
-            if connection.state is taps.ConnectionState.ESTABLISHED:
+            await connection.send(data, reply)
+            if context.final and end_of_message:
+                await connection.close()
+            elif connection.state is taps.ConnectionState.ESTABLISHED:
                 await self.arm_receive(connection)
         except Exception:
             logger.exception("failed while echoing partial message on %s", connection.protocol)
@@ -166,6 +174,7 @@ class FeatureServer:
         local = build_local_endpoint(args)
         properties = build_transport_properties(args)
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[local],
             transport_properties=properties,
         )
@@ -210,6 +219,8 @@ def parse_args():
         default=True,
         help="Hide lower-level pytaps INFO logs by default.",
     )
+    parser.add_argument("--allow-unchecked-udp", action="store_true",
+                        help="permit receiving IPv4 UDP datagrams without a checksum")
     return parser.parse_args()
 
 

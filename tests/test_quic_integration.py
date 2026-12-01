@@ -1,6 +1,8 @@
 import asyncio
 import socket
 import ssl
+from collections import defaultdict
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,17 +47,19 @@ def _quic_properties(*, multipath=None):
     return properties
 
 
-async def _start_quic_listener(*, connection_context=None):
+async def _start_quic_listener(*, connection_context=None, transport_properties=None, framer=None):
     preconnection = taps.Preconnection(
         local_endpoint=(
             taps.LocalEndpoint()
             .with_address("127.0.0.1")
             .with_port(0)
         ),
-        transport_properties=_quic_properties(),
+        transport_properties=transport_properties or _quic_properties(),
         security_parameters=_quic_security(server=True),
         connection_context=connection_context,
     )
+    if framer is not None:
+        preconnection.add_framer(framer)
     return await preconnection.listen(timeout=3)
 
 
@@ -66,6 +70,8 @@ async def _connect_quic_stream(
     message_context=None,
     initiate_with_send=None,
     transport_properties=None,
+    security_parameters=None,
+    framer=None,
 ):
     port = listener.quic_association.bound_port()
     preconnection = taps.Preconnection(
@@ -78,9 +84,11 @@ async def _connect_quic_stream(
         transport_properties=(
             transport_properties or _quic_properties()
         ),
-        security_parameters=_quic_security(server=False),
+        security_parameters=security_parameters or _quic_security(server=False),
         connection_context=connection_context,
     )
+    if framer is not None:
+        preconnection.add_framer(framer)
     if initiate_with_send is not None:
         return await preconnection.initiate_with_send(
             initiate_with_send,
@@ -150,6 +158,696 @@ async def _close_connections(*connections):
             tasks.append(task)
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=None):
+    """Observe STREAM and optional DATAGRAM frames at a stock QUIC peer."""
+    pytest.importorskip("aioquic")
+    from aioquic.asyncio import serve
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import DatagramFrameReceived, HandshakeCompleted, StreamDataReceived
+
+    peers = asyncio.get_running_loop().create_future()
+    received, fins, first_read = defaultdict(bytearray), set(), defaultdict(asyncio.Event)
+
+    class Peer(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.datagrams = asyncio.Queue()
+
+        def quic_event_received(self, event):
+            if isinstance(event, DatagramFrameReceived):
+                self.datagrams.put_nowait((asyncio.get_running_loop().time(), event.data))
+                return
+            if isinstance(event, StreamDataReceived):
+                received[event.stream_id].extend(event.data)
+                if event.end_stream:
+                    fins.add(event.stream_id)
+                first_read[event.stream_id].set()
+                return
+            if isinstance(event, HandshakeCompleted):
+                peers.set_result(self)
+            super().quic_event_received(event)
+
+    config = QuicConfiguration(is_client=False, alpn_protocols=["taps-quic-test"])
+    if datagrams:
+        config.max_datagram_frame_size = 65536
+    config.load_cert_chain(SERVER_CERTIFICATE, SERVER_CERTIFICATE)
+    server = await serve("127.0.0.1", 0, configuration=config, create_protocol=Peer)
+    client = None
+    try:
+        remote = (taps.RemoteEndpoint().with_address("127.0.0.1").with_protocol("quic")
+                  .with_port(server._transport.get_extra_info("sockname")[1]))
+        pre = taps.Preconnection(remote_endpoint=remote, security_parameters=_quic_security(server=False),
+                                 transport_properties=transport_properties)
+        if framer is not None:
+            pre.add_framer(framer)
+        client = await pre.initiate(timeout=3)
+        yield client, await asyncio.wait_for(peers, 3), received, fins, first_read
+    finally:
+        try:
+            if client is not None:
+                await client.quic_association.abort_association("delivery test cleanup")
+        finally:
+            server.close()
+
+
+async def _wait_until(predicate):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(poll(), 3)
+
+
+def _wire(payload):
+    return len(payload).to_bytes(2, "big") + payload
+
+
+class _Envelope(taps.Framer):
+    async def new_sent_message(self, connection, data, context, end_of_message):
+        return _wire(data)
+
+    async def handle_received_data(self, connection):
+        wire, ctx, _ = self.parse(connection)
+        if len(wire) < 2:
+            return
+        size = int.from_bytes(wire[:2], "big")
+        if len(wire) < 2 + size:
+            return
+        self.advance_receive_cursor(connection, 2 + size)
+        self.deliver(connection, ctx, wire[2:2 + size])
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_send_charges_original_payload_once_per_stream():
+    props = _quic_properties().set_property("maxSendRate", 32)
+    async with _delivery_peer(props, framer=_Envelope()) as (client, _, received, fins, _first):
+        clone = await client.clone()
+        sid, cid = [c.transports[0].stream_id for c in (client, clone)]
+        await client.send(b"oversized")
+        await _wait_until(lambda: any(e["name"] == "send_error" for e in client.get_event_history()))
+        start = asyncio.get_running_loop().time()
+        await client.send_batch([b"ab", b"cd", b"ef"])
+        await clone.send(b"1234")
+        first = _wire(b"ab") + _wire(b"cd")
+        await asyncio.wait_for(_wait_until(lambda: received[sid] == first and received[cid] == _wire(b"1234")), 0.5)
+        await _wait_until(lambda: received[sid] == first + _wire(b"ef"))
+        assert asyncio.get_running_loop().time() - start >= 0.99
+        await client.send(b"zzz", taps.MessageContext(lifetime=0.05))
+        await _wait_until(lambda: client.get_event_history()[-1]["name"] == "expired")
+        await client.send(b"end", taps.MessageContext(final=True))
+        clone.set_property("maxSendRate", 40)
+        await asyncio.wait_for(_wait_until(lambda: sid in fins), 0.5)
+        assert bytes(received[sid]) == first + _wire(b"ef") + _wire(b"end")
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_send_rechecks_budget_after_encoding_and_provider_stall(monkeypatch):
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class Shrink(_Envelope):
+        async def new_sent_message(self, connection, data, context, end_of_message):
+            if data == b"wait":
+                entered.set()
+                await resume.wait()
+            return b"X"
+
+    async with _delivery_peer(framer=Shrink()) as (client, _, received, _, _first):
+        transport = client.transports[0]
+        association = client.quic_association
+        sid = transport.stream_id
+        await client.send(b"wait")
+        await asyncio.wait_for(entered.wait(), 1)
+        client.set_property("maxSendRate", 24)
+        resume.set()
+        await _wait_until(lambda: client.get_event_history()[-1]["name"] == "send_error")
+        with monkeypatch.context() as patch:
+            patch.setattr(association, "_stream_write_limit", lambda _: 0)
+            await client.send(b"123")
+            await _wait_until(lambda: association._transport_state_waiters)
+            client.set_property("maxSendRate", 16)
+            await _wait_until(lambda: sum(e["name"] == "send_error" for e in client.get_event_history()) == 2)
+            await client.send(b"12", taps.MessageContext(lifetime=0.05))
+            await _wait_until(lambda: client.get_event_history()[-1]["name"] == "expired")
+        assert not received[sid]
+        await client.send(b"ok")
+        await asyncio.wait_for(_wait_until(lambda: received[sid] == b"X"), 0.5)
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_empty_encoding_and_abort_while_waiting_for_credit():
+    encoded = []
+
+    class Buffer(_Envelope):
+        async def new_sent_message(self, connection, data, context, end_of_message):
+            encoded.append(data)
+            return b"" if data == b"x" else _wire(data)
+
+    props = _quic_properties().set_property("maxSendRate", 8)
+    async with _delivery_peer(props, framer=Buffer()) as (client, _, received, _, _first):
+        clone = await client.clone()
+        sid, cid = [c.transports[0].stream_id for c in (client, clone)]
+        await client.send(b"x")
+        await _wait_until(lambda: client.get_event_history()[-1]["name"] == "sent")
+        await client.send(b"y")
+        await clone.send(b"z")
+        await asyncio.wait_for(_wait_until(lambda: received[cid] == _wire(b"z")), 0.5)
+        assert client.transports[0]._send_tasks and not received[sid]
+        clone.default_property("maxSendRate")  # Wake the writer, then abort before it resumes.
+        client.abort()
+        await client.wait_closed(timeout=1)
+        await asyncio.wait_for(client._close_task, 1)
+        assert encoded == [b"x", b"z"] and not client.transports[0]._send_tasks
+        assert [e["name"] for e in client.get_event_history()].count("send_error") == 1
+        await clone.send(b"alive")
+        await _wait_until(lambda: received[cid] == _wire(b"z") + _wire(b"alive"))
+        assert not received[sid]
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_listener_bounds_decoding_and_cancellation_per_clone():
+    pytest.importorskip("aioquic")
+    listener = await _start_quic_listener(framer=_Envelope(),
+                                          transport_properties=_quic_properties().set_property("maxRecvRate", 32))
+    client = None
+    try:
+        client = await _connect_quic_stream(listener)
+        clone = await client.clone()
+        await client.send(_wire(b"ab") + _wire(b"cd") + _wire(b"abcdef"))
+        a = await listener.accept(timeout=2)
+        t = a.transports[0]
+        await _wait_until(lambda: not t._read_allowed.is_set())
+        assert t._decoded_bytes == 2
+        await clone.send(_wire(b"1234"))
+        b = await listener.accept(timeout=1)
+        assert (await b.receive(timeout=0.5)).data == b"1234"
+        assert [(await a.receive(timeout=0.5)).data for _ in range(2)] == [b"ab", b"cd"]
+        with pytest.raises(ValueError, match="maxRecvRate"):
+            await a.receive(timeout=0.5)
+        pending = asyncio.create_task(a.receive(1, 2))
+        await _wait_until(lambda: t.waiters and t._decoded_bytes == 6)
+        b.set_property("maxRecvRate", 48)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        part = await a.receive(1, 2, timeout=0.5)
+        assert part.data == b"ab" and not part.end_of_message
+        with pytest.raises(asyncio.TimeoutError):
+            await a.receive(timeout=0.05)
+        a.default_property("maxRecvRate")
+        rest = await a.receive(timeout=0.5)
+        assert rest.data == b"cdef" and rest.end_of_message and rest.context is part.context
+    finally:
+        if client is not None:
+            await client.quic_association.abort_association("framed listener cleanup")
+            await _wait_until(lambda: not listener.quic_association.child_associations)
+        await listener.stop()
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_committed_frame_finishes_after_expiry_without_interleaved_control(monkeypatch):
+    framer = _Envelope()
+    props = _quic_properties().set_property("maxSendRate", 8)
+    async with _delivery_peer(props, framer=framer) as (client, _, received, _, _first):
+        transport = client.transports[0]
+        sid = transport.stream_id
+        # Admit just the first header byte, then hold stream credit until the deadline has passed.
+        with monkeypatch.context() as patch:
+            patch.setattr(client.quic_association, "_stream_write_limit",
+                          lambda _: 0 if transport._sender._buffer_stop else 1)
+            ctx = taps.MessageContext(lifetime=0.1)
+            await client.send(b"x", ctx)
+            await _wait_until(lambda: received[sid] == _wire(b"x")[:1])
+            control = asyncio.create_task(framer.send(client, b"control"))
+            await _wait_until(ctx.is_expired)
+            client.set_property("maxSendRate", 1)
+            assert received[sid] == _wire(b"x")[:1]
+        client.quic_association._wake_transport_waiters()
+        await asyncio.wait_for(control, 1)
+        await _wait_until(lambda: received[sid] == _wire(b"x") + b"control")
+        assert [e["name"] for e in client.get_event_history()].count("sent") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["reset", "close", "overflow"])
+async def test_quic_framed_decoder_shutdown_is_stream_local(how):
+    entered, exited = asyncio.Event(), asyncio.Event()
+
+    class Stall(_Envelope):
+        async def handle_received_data(self, connection):
+            wire, _, _ = self.parse(connection)
+            if wire == _wire(b"stall"):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    exited.set()
+            await super().handle_received_data(connection)
+
+    props = _quic_properties().set_property("maxRecvRate", 32)
+    async with _delivery_peer(props, framer=Stall()) as (client, peer, _, _, first):
+        clone = await client.clone()
+        transport = client.transports[0]
+        sid, cid = transport.stream_id, clone.transports[0].stream_id
+        for conn in (client, clone):
+            await conn.send(b"open")
+        for i in (sid, cid):
+            await asyncio.wait_for(first[i].wait(), 1)
+        transport.FRAMED_QUEUE_BYTES = 4
+        pending = asyncio.create_task(client.receive())
+        peer._quic.send_stream_data(sid, _wire(b"stall" if how != "overflow" else b"12345"))
+        peer._quic.send_stream_data(cid, _wire(b"okay"))
+        peer.transmit()
+        assert (await clone.receive(timeout=0.5)).data == b"okay"
+        if how != "overflow":
+            await asyncio.wait_for(entered.wait(), 1)
+            if how == "close":
+                await asyncio.wait_for(client.close(), 1)
+            else:
+                peer._quic.reset_stream(sid, 12)
+                peer.transmit()
+            await asyncio.wait_for(exited.wait(), 1)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(pending, 1)
+        await client.wait_closed(timeout=1)
+        if how == "overflow":
+            assert "decoded queue limit" in str(client.last_error)
+        assert transport._reader_task.done() and not transport.framer_buffer
+        clone.default_property("maxRecvRate")
+        peer._quic.send_stream_data(cid, _wire(b"alive"))
+        peer.transmit()
+        assert (await clone.receive(timeout=0.5)).data == b"alive"
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_pending_receive_drains_after_peer_fin_and_close():
+    props = _quic_properties().set_property("maxRecvRate", 8)
+    async with _delivery_peer(props, framer=_Envelope()) as (client, peer, _, _, first):
+        sid = client.transports[0].stream_id
+        await client.send(b"open")
+        await asyncio.wait_for(first[sid].wait(), 1)
+        peer._quic.send_stream_data(sid, _wire(b"a") + _wire(b"b"), end_stream=True)
+        peer.transmit()
+        assert (await client.receive(timeout=1)).data == b"a"
+        pending = asyncio.create_task(client.receive())
+        await _wait_until(lambda: client.transports[0].waiters and client.transports[0]._decoded_bytes)
+        peer.close()
+        await _wait_until(lambda: client.quic_association._terminated)
+        assert not pending.done()
+        client.default_property("maxRecvRate")
+        assert (await asyncio.wait_for(pending, 0.5)).data == b"b"
+        await client.wait_closed(timeout=1)
+        assert client.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_quic_stream_send_rate_clones_and_live_changes():
+    properties = _quic_properties().set_property("maxSendRate", 32)
+    async with _delivery_peer(properties) as (client, _, received, fins, _first):
+        clone = await client.clone()
+        streams = [client, clone]
+        ids = [c.transports[0].stream_id for c in streams]
+        payloads = [b"abcdefghij", b"0123456789"]
+        start = asyncio.get_running_loop().time()
+        for conn, payload in zip(streams, payloads):
+            assert conn.get_property("maxSendRate") == 32
+            assert conn.get_property("propertySupport")["connection"]["maxSendRate"] == "enforced"
+            await conn.send(payload, taps.MessageContext(final=True, lifetime=0.5))
+        await _wait_until(lambda: all(len(received[i]) >= 4 for i in ids))
+        assert [bytes(received[i]) for i in ids] == [p[:4] for p in payloads]
+        clone.set_property("maxSendRate", 8)
+        await _wait_until(lambda: all(len(received[i]) >= 5 for i in ids))
+        assert asyncio.get_running_loop().time() - start >= 1
+        assert [bytes(received[i]) for i in ids] == [p[:5] for p in payloads]
+        assert not fins
+        # Raising the finite ceiling releases only the additional credit;
+        # removing it wakes both still-blocked writers immediately.
+        client.set_property("maxSendRate", 24)
+        await asyncio.wait_for(_wait_until(lambda: all(len(received[i]) >= 7 for i in ids)), 0.5)
+        assert [bytes(received[i]) for i in ids] == [p[:7] for p in payloads]
+        clone.set_property("maxSendRate", "Unlimited")
+        await asyncio.wait_for(_wait_until(lambda: set(ids) <= fins), 0.5)
+        assert [bytes(received[i]) for i in ids] == payloads
+        assert all([e["name"] for e in c.get_event_history()].count("sent") == 1 for c in streams)
+
+
+@pytest.mark.asyncio
+async def test_quic_stream_receive_rate_clones_cancel_and_resume():
+    pytest.importorskip("aioquic")
+    listener = await _start_quic_listener(transport_properties=_quic_properties().set_property("maxRecvRate", 32))
+    client = None
+    try:
+        client = await _connect_quic_stream(listener)
+        clone = await client.clone()
+        await client.send(b"abcdefghij", taps.MessageContext(final=True))
+        first = await listener.accept(timeout=3)
+        await clone.send(b"1234567890", taps.MessageContext(final=True))
+        second = await listener.accept(timeout=3)
+        assert first.connection_group is second.connection_group
+        assert second.get_property("maxRecvRate") == 32
+        pending = asyncio.create_task(first.receive(8, 8))
+        await _wait_until(lambda: first.transports[0]._recv_admitted == 4)
+        assert (await second.receive(4, 4, timeout=0.5)).data == b"1234"
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        second.set_property("maxRecvRate", 8)
+        assert (await first.receive(4, 4, timeout=0.5)).data == b"abcd"
+        with pytest.raises(asyncio.TimeoutError):
+            await first.receive(1, 1, timeout=0.05)
+        # The reverse direction and the other stream remain usable.
+        await first.send(b"reply")
+        assert (await client.receive(5, 5, timeout=0.5)).data == b"reply"
+        reads = [asyncio.create_task(c.receive(1, 8)) for c in (first, second)]
+        assert [r.data for r in await asyncio.wait_for(asyncio.gather(*reads), 2)] == [b"e", b"5"]
+        second.set_property("maxRecvRate", 1)
+        reads = [asyncio.create_task(c.receive()) for c in (first, second)]
+        assert not (await asyncio.wait(reads, timeout=0.05))[0]
+        first.set_property("maxRecvRate", "Unlimited")
+        results = await asyncio.wait_for(asyncio.gather(*reads), 0.5)
+        assert [r.data for r in results] == [b"fghij", b"67890"]
+        assert all(r.context.final for r in results)
+    finally:
+        if client is not None:
+            await client.quic_association.abort_association("rate test cleanup")
+        await listener.stop()
+
+
+@pytest.mark.asyncio
+async def test_quic_stream_rate_wait_expiry_abort_and_sibling_survival():
+    async with _delivery_peer() as (client, _, received, _, _first):
+        clone = await client.clone()
+        sid, cid = [c.transports[0].stream_id for c in (client, clone)]
+        client.set_property("maxSendRate", 1)
+        await client.send(b"expire", taps.MessageContext(lifetime=0.05))
+        await _wait_until(lambda: any(e["name"] == "expired" for e in client.get_event_history()))
+        await client.send(b"abort")
+        await client.send(b"expires in queue", taps.MessageContext(lifetime=0.05))
+        await clone.send(b"sibling")
+        await _wait_until(lambda: bool(client._pending_send_events))
+        client.abort("cancel rate-limited writes")
+        await client.wait_closed(timeout=3)
+        clone.set_property("maxSendRate", "Unlimited")
+        await _wait_until(lambda: received[cid] == b"sibling")
+        names = [e["name"] for e in client.get_event_history()]
+        assert names.count("expired") == 2 and names.count("send_error") == 1
+        assert "sent" not in names and not received[sid]
+        assert not client.transports[0]._send_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_quic_capped_receive_survives_peer_close_after_fin(cancel):
+    async with _delivery_peer() as (client, peer, _received, _, first_read):
+        client.set_property("maxRecvRate", 8)
+        sid = client.transports[0].stream_id
+        await client.send(b"open")
+        await asyncio.wait_for(first_read[sid].wait(), 1)
+        read = asyncio.create_task(client.receive())
+        peer._quic.send_stream_data(sid, b"end", end_stream=True)
+        peer.transmit()
+        await _wait_until(lambda: client.transports[0]._recv_admitted == 1)
+        peer.close()
+        await _wait_until(lambda: client.quic_association._terminated)
+        assert not read.done()
+        if cancel:
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await read
+        else:
+            client.set_property("maxRecvRate", "Unlimited")
+            result = await asyncio.wait_for(read, 1)
+            assert result.data == b"end" and result.context.final
+        await client.wait_closed(timeout=1)
+        assert client.last_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framed", [False, True])
+async def test_quic_capped_initiate_with_send_resumes_without_bypassing_stream_budget(framed):
+    pytest.importorskip("aioquic")
+    context = taps.ConnectionContext()
+    listener = await _start_quic_listener()
+    connections = []
+    try:
+        await _bootstrap_quic_ticket(listener, context)
+        client = await _connect_quic_stream(
+            listener, connection_context=context, transport_properties=_quic_properties().set_property("maxSendRate", 16),
+            initiate_with_send=b"ab" if framed else b"abcdef",
+            message_context=taps.MessageContext(safely_replayable=True, final=not framed),
+            framer=_Envelope() if framed else None,
+        )
+        connections.append(client)
+        server = await listener.accept(timeout=3)
+        connections.append(server)
+        expected = _wire(b"ab") if framed else b"ab"
+        prefix = await server.receive(len(expected), len(expected), timeout=1)
+        assert prefix.data == expected and not prefix.get("isEarlyData")
+        if framed:
+            await client.send(b"cd", taps.MessageContext(final=True))
+        with pytest.raises(asyncio.TimeoutError):
+            await server.receive(1, 1, timeout=0.05)
+        assert client.quic_association.session_resumed and not client.quic_association.early_data_attempted
+        client.set_property("maxSendRate", "Unlimited")
+        tail = await server.receive(timeout=1)
+        assert tail.data == (_wire(b"cd") if framed else b"cdef") and tail.context.final
+        assert [e["name"] for e in client.get_event_history()].count("sent") == (2 if framed else 1)
+    finally:
+        await _close_connections(*connections)
+        await listener.stop()
+
+
+@pytest.mark.asyncio
+async def test_quic_datagram_send_rate_on_wire_and_independent_stream_budget():
+    async with _delivery_peer(datagrams=True) as (stream, peer, received, _, first_read):
+        stream.set_property("maxSendRate", 8000)
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        assert channel.get_property("maxSendRate") == 8000
+        assert channel.get_property("propertySupport")["connection"]["maxSendRate"] == "enforced"
+        await channel.send(b"x" * 1001)
+        await _wait_until(lambda: any(e["name"] == "send_error" for e in channel.get_event_history()))
+        start = asyncio.get_running_loop().time()
+        await channel.send(b"a" * 600)
+        first, data = await asyncio.wait_for(peer.datagrams.get(), 0.5)
+        assert data == b"a" * 600
+        parts = taps.MessageContext()
+        await channel.send(b"b" * 300, parts, False)
+        await channel.send(b"c" * 300, parts)
+        await stream.send(b"s" * 1000)
+        sid = stream.transports[0].stream_id
+        await asyncio.wait_for(first_read[sid].wait(), 0.5)
+        assert received[sid] == b"s" * 1000 and peer.datagrams.empty()
+        second, data = await asyncio.wait_for(peer.datagrams.get(), 2)
+        assert second - start >= 1 and second - first >= 0.9
+        assert data == b"b" * 300 + b"c" * 300 and peer.datagrams.empty()
+
+
+@pytest.mark.asyncio
+async def test_quic_datagram_provider_backlog_does_not_burst_after_a_stall(monkeypatch):
+    async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
+        from aioquic.quic.packet_builder import QuicPacketBuilderStop
+
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        channel.set_property("maxSendRate", 8000)
+        protocol = stream.quic_association.protocol
+
+        def no_packet_space(**_):
+            raise QuicPacketBuilderStop
+
+        with monkeypatch.context() as patch:
+            patch.setattr(protocol._quic, "_write_datagram_frame", no_packet_space)
+            await channel.send(b"a" * 600)
+            await channel.send(b"b" * 600)
+            await _wait_until(lambda: bool(protocol._quic._datagrams_pending))
+            await asyncio.sleep(1.05)
+            assert list(protocol._quic._datagrams_pending) == [b"a" * 600]
+            assert peer.datagrams.empty()
+        released = asyncio.get_running_loop().time()
+        protocol.transmit()
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"a" * 600
+        when, data = await asyncio.wait_for(peer.datagrams.get(), 2)
+        assert when - released >= 1 and data == b"b" * 600
+
+
+@pytest.mark.asyncio
+async def test_quic_datagram_live_send_cap_and_expiry_do_not_leak_credit(monkeypatch):
+    async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        channel.set_property("maxSendRate", 32)
+        await channel.send(b"used")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"used"
+        parts = taps.MessageContext(lifetime=0.05)
+        await channel.send(b"n", parts, False)
+        await channel.send(b"o", parts)
+        await _wait_until(lambda: [e["name"] for e in channel.get_event_history()].count("expired") == 2)
+        await channel.send(b"next")
+        stream.set_property("maxSendRate", 64)
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"next"
+
+        # A writer sleeping on QUIC capacity must recheck the cap before
+        # enqueueing, including when a live reduction makes it impossible.
+        with monkeypatch.context() as patch:
+            patch.setattr("pytaps.transports.QUIC_DATAGRAM_QUEUE_LIMIT", 0)
+            stream.set_property("maxSendRate", "Unlimited")
+            await channel.send(b"large")
+            await _wait_until(lambda: channel.quic_association.resource_snapshot()["transportStateWaiters"] > 0)
+            channel.set_property("maxSendRate", 24)
+            await _wait_until(lambda: any(e["name"] == "send_error" for e in channel.get_event_history()))
+            assert not channel.quic_association.resource_snapshot()["transportStateWaiters"]
+        await channel.send(b"yes")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"yes"
+        assert peer.datagrams.empty()
+
+
+@pytest.mark.asyncio
+async def test_quic_datagram_receive_rate_cancellation_partial_delivery_and_overflow(monkeypatch):
+    async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        transport = channel.transports[0]
+        stream.set_property("maxRecvRate", 32)
+        assert channel.get_property("propertySupport")["connection"]["maxRecvRate"] == "enforced"
+        for data in (b"1234", b"abcd"):
+            peer._quic.send_datagram_frame(data)
+        peer.transmit()
+        assert (await channel.receive(timeout=1)).data == b"1234"
+        read = asyncio.create_task(channel.receive())
+        await _wait_until(lambda: bool(transport.waiters) and transport._queued_receive_bytes == 4)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        retry = asyncio.create_task(channel.receive())
+        await _wait_until(lambda: bool(transport.waiters))
+        stream.set_property("maxRecvRate", 64)
+        assert (await asyncio.wait_for(retry, 0.5)).data == b"abcd"
+        with pytest.raises(asyncio.TimeoutError):
+            await channel.receive(timeout=0.05)
+
+        # Exercise each queue bound with real frames without filling a MiB.
+        monkeypatch.setattr(transport, "RECEIVE_QUEUE_BYTES", 6)
+        monkeypatch.setattr(transport, "RECEIVE_QUEUE_DATAGRAMS", 2)
+        for data in (b"ABCDE", b"xx", b"Z", b""):
+            peer._quic.send_datagram_frame(data)
+        peer.transmit()
+        await _wait_until(lambda: channel.get_property("quicDatagramReceiveQueueDrops") == 2)
+        assert channel.get_property("udpReceiveQueueDrops") is None
+        channel.set_property("maxRecvRate", "Unlimited")
+        part = await channel.receive(1, 2, timeout=1)
+        assert part.data == b"AB" and not part.context.end_of_message
+        tail = await channel.receive(timeout=1)
+        assert tail.data == b"CDE" and tail.context.end_of_message and tail.context is part.context
+        assert (await channel.receive(timeout=1)).data == b"Z"
+        assert transport._queued_receive_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_quic_listener_datagram_receive_budget_and_impossible_message():
+    pytest.importorskip("aioquic")
+    props = _quic_properties().set_property("maxRecvRate", 32)
+    listener = await _start_quic_listener(transport_properties=props)
+    connections = []
+    try:
+        stream = await _connect_quic_stream(listener)
+        connections.append(stream)
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        connections.append(channel)
+        for data in (b"large", b"1234", b"abcd"):
+            await channel.send(data)
+        server = await listener.accept(timeout=3)
+        connections.append(server)
+        assert server.get_property("maxRecvRate") == 32
+        with pytest.raises(ValueError, match="maxRecvRate"):
+            await server.receive(timeout=1)
+        start = asyncio.get_running_loop().time()
+        assert (await server.receive(timeout=1)).data == b"1234"
+        assert (await server.receive(timeout=2)).data == b"abcd"
+        assert asyncio.get_running_loop().time() - start >= 1
+        assert server.get_property("quicDatagramReceiveQueueDrops") == 0
+    finally:
+        await _close_connections(*connections)
+        await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_packet", [False, True])
+async def test_quic_last_stream_close_delivers_all_data_and_fin(drop_packet, monkeypatch):
+    async with _delivery_peer() as (client, _, received, fins, _first_read):
+        data = bytes(range(256)) * 512
+        sid = client.transports[0].stream_id
+        dropped = False
+        if drop_packet:
+            udp = client.quic_association.protocol._transport
+            sendto = udp.sendto
+
+            def drop_once(packet, addr):
+                nonlocal dropped
+                if not dropped and len(packet) > 1000:
+                    dropped = True
+                    return
+                sendto(packet, addr)
+
+            monkeypatch.setattr(udp, "sendto", drop_once)
+        await client.send(data)
+        await asyncio.wait_for(client.close(), 3)
+        assert dropped == drop_packet
+        assert received[sid] == data
+        assert sid in fins
+        assert client.last_error is None
+        assert [e["name"] for e in client.get_event_history()].count("closed") == 1
+
+
+@pytest.mark.asyncio
+async def test_quic_closing_flow_blocked_stream_leaves_sibling_usable():
+    async with _delivery_peer() as (client, _, received, fins, first_read):
+        sibling = await client.clone()
+        protocol = client.quic_association.protocol
+        sid, sibling_id = (c.transports[0].stream_id for c in (client, sibling))
+        stream = protocol._quic._streams[sid]
+        credit = stream.max_stream_data_remote
+        stream.max_stream_data_remote = 1024
+        data = bytes(range(256)) * 512
+        await client.send(data)
+        closing = client.close()
+        await asyncio.wait_for(first_read[sid].wait(), 3)
+        await sibling.send(b"still usable")
+        await asyncio.wait_for(first_read[sibling_id].wait(), 3)
+        assert received[sibling_id] == b"still usable"
+        assert received[sid] == data[:1024]
+        assert not closing.done()
+        stream.max_stream_data_remote = credit
+        protocol.transmit()
+        await asyncio.wait_for(closing, 3)
+        assert received[sid] == data and sid in fins
+        first_read[sibling_id].clear()
+        await sibling.send(b" after close")
+        await asyncio.wait_for(first_read[sibling_id].wait(), 3)
+        assert received[sibling_id] == b"still usable after close"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["association-error", "association-no-error", "stop-no-error", "local-abort"])
+async def test_quic_shutdown_before_delivery_never_reports_closed(failure):
+    async with _delivery_peer() as (client, peer, received, _, first_read):
+        sid = client.transports[0].stream_id
+        client.quic_association.protocol._quic._streams[sid].max_stream_data_remote = 512
+        await client.send(b"x" * 32768)
+        closing = client.close()
+        await asyncio.wait_for(first_read[sid].wait(), 3)
+        if failure == "local-abort":
+            client.abort("stop waiting")
+        elif failure == "stop-no-error":
+            peer._quic.stop_stream(sid, error_code=0)
+            peer.transmit()
+        else:
+            peer.close(error_code=91 if failure == "association-error" else 0)
+        await asyncio.wait_for(closing, 3)
+        await client.wait_closed(timeout=3)
+        assert len(received[sid]) == 512
+        events = [e["name"] for e in client.get_event_history()]
+        assert events.count("connection_error") == 1 and "closed" not in events
+        assert isinstance(client.last_error, ConnectionError)
+        assert not client.quic_association._transport_state_waiters
 
 
 def test_quic_session_ticket_caches_are_bounded_expiring_and_isolated(
@@ -557,6 +1255,43 @@ async def test_quic_invalid_write_watermarks_fail_without_waiting():
 
 
 @pytest.mark.asyncio
+async def test_partial_quic_datagram_expires_while_waiting_for_send_capacity(monkeypatch):
+    pytest.importorskip("aioquic")
+    listener = await _start_quic_listener()
+    connections = []
+    try:
+        stream = await _connect_quic_stream(listener)
+        connections.append(stream)
+        datagrams = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        connections.append(datagrams)
+        expired = asyncio.Queue()
+        async def on_expired(context, _):
+            expired.put_nowait(context.message_id)
+        datagrams.on_expired(on_expired)
+        ctx = taps.MessageContext(lifetime=0.2)
+        with monkeypatch.context() as patch:
+            patch.setattr("pytaps.transports.QUIC_DATAGRAM_QUEUE_LIMIT", 0)
+            await datagrams.send(b"no", ctx, False)
+            await datagrams.send(b"room", ctx)
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if datagrams.quic_association.resource_snapshot()["transportStateWaiters"]:
+                    break
+            assert datagrams.quic_association.resource_snapshot()["transportStateWaiters"] == 1
+            for _ in range(2):
+                assert await asyncio.wait_for(expired.get(), 2) == ctx.message_id
+            assert not datagrams.quic_association.resource_snapshot()["transportStateWaiters"]
+        await datagrams.send(b"fresh")
+        server = await listener.accept(timeout=3)
+        connections.append(server)
+        assert (await server.receive(timeout=3)).data == b"fresh"
+        assert expired.empty()
+    finally:
+        await _close_connections(*reversed(connections))
+        await listener.stop()
+
+
+@pytest.mark.asyncio
 async def test_real_quic_association_mixes_bidi_uni_and_datagrams():
     pytest.importorskip("aioquic")
 
@@ -624,7 +1359,11 @@ async def test_real_quic_association_mixes_bidi_uni_and_datagrams():
             "_pytaps.quicTransportMode": "Datagram",
         }
     )
-    await client_datagrams.send(b"datagram")
+    partial = taps.MessageContext()
+    await client_datagrams.send(b"prefix", partial, end_of_message=False)
+    with pytest.raises(asyncio.TimeoutError):
+        await listener.accept(timeout=0.05)
+    await client_datagrams.send(b"suffix", partial)
     server_datagrams = await listener.accept(timeout=3)
     datagram_message = await server_datagrams.receive(timeout=3)
 
@@ -636,12 +1375,23 @@ async def test_real_quic_association_mixes_bidi_uni_and_datagrams():
         server_datagrams.transports[0],
         QuicDatagramTransport,
     )
-    assert datagram_message.data == b"datagram"
+    assert datagram_message.data == b"prefixsuffix"
     assert datagram_message.get("msgReliable") is False
     assert client_datagrams.quic_association is client_bidi.quic_association
     assert server_datagrams.quic_association is server_bidi.quic_association
 
-    await server_datagrams.send(b"datagram-reply")
+    sent = [e for e in client_datagrams.get_event_history() if e["name"] == "sent"]
+    assert [e["details"]["message_id"] for e in sent] == [partial.message_id] * 2
+    too_big = taps.MessageContext()
+    await client_datagrams.send(bytes(client_datagrams.get_property("sendMsgMaxLen")), too_big, False)
+    await client_datagrams.send(b"!", too_big)
+    errors = [e for e in client_datagrams.get_event_history() if e["name"] == "send_error"]
+    assert [e["details"]["message_id"] for e in errors] == [too_big.message_id] * 2
+    await client_datagrams.send(b"next")
+    assert (await server_datagrams.receive(timeout=3)).data == b"next"
+    reply_ctx = taps.MessageContext()
+    await server_datagrams.send(b"datagram-", reply_ctx, end_of_message=False)
+    await server_datagrams.send(b"reply", reply_ctx)
     reply = await client_datagrams.receive(timeout=3)
     assert reply.data == b"datagram-reply"
 
@@ -805,17 +1555,18 @@ async def test_quic_bidirectional_half_close_allows_peer_reply():
     listener = await _start_quic_listener()
     client = await _connect_quic_stream(listener)
 
-    await client.send(
-        b"request",
-        client.new_message_context(final=True),
-    )
+    final = client.new_message_context(final=True)
+    await client.send(b"req", final, end_of_message=False)
+    await client.send(b"uest", final)
     server = await listener.accept(timeout=3)
     request = await server.receive(
-        min_incomplete_length=1,
+        min_incomplete_length=float("inf"),
         timeout=3,
     )
     assert request.data == b"request"
     assert request.is_complete is True
+    assert not client.get_property("canSend") and client.get_property("sendMsgMaxLen") == 0
+    assert server.get_property("canSend") and server.get_property("recvMsgMaxLen") == 0
 
     await server.send(
         b"response",
@@ -1433,6 +2184,34 @@ async def test_quic_datagram_limits_and_pending_queue_are_bounded():
 
 
 @pytest.mark.asyncio
+async def test_quic_application_trust_callback_gets_a_fresh_chain():
+    pytest.importorskip("aioquic")
+    context = taps.ConnectionContext()
+    listener = await _start_quic_listener()
+    try:
+        await _bootstrap_quic_ticket(listener, context)
+        chains = []
+        security = _quic_security(server=False)
+
+        def verify(chain):
+            chains.append(chain)
+            return bool(chain)
+
+        security.set_trust_verification_callback(verify)
+        client = await _connect_quic_stream(
+            listener, connection_context=context, security_parameters=security
+        )
+        try:
+            assert chains and chains[0]
+            assert all(isinstance(cert, bytes) for cert in chains[0])
+            assert not client.quic_association.session_resumed
+        finally:
+            await _close_connections(client)
+    finally:
+        await listener.stop()
+
+
+@pytest.mark.asyncio
 async def test_quic_initiate_with_send_uses_accepted_zero_rtt():
     pytest.importorskip("aioquic")
     client_context = taps.ConnectionContext()
@@ -1467,6 +2246,43 @@ async def test_quic_initiate_with_send_uses_accepted_zero_rtt():
 
     await _close_connections(connection, server_connection)
     await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("datagram", [False, True], ids=["stream", "datagram"])
+async def test_resumed_quic_rejects_incompatible_reliability_before_zero_rtt(datagram):
+    pytest.importorskip("aioquic")
+    context = taps.ConnectionContext()
+    listener = await _start_quic_listener()
+    connections = []
+    try:
+        await _bootstrap_quic_ticket(listener, context)
+        properties = _quic_properties()
+        if datagram:
+            properties.apply_profile("unreliable-datagram")
+            properties.set_property("_pytaps.quicTransportMode", "Datagram")
+        client = await _connect_quic_stream(
+            listener,
+            connection_context=context,
+            transport_properties=properties,
+            initiate_with_send=b"invalid",
+            message_context=taps.MessageContext(safely_replayable=True, reliable=datagram),
+        )
+        connections.append(client)
+        assert client.quic_association.session_resumed
+        assert not client.quic_association.early_data_attempted
+        await client.send(b"valid")
+        server = await listener.accept(timeout=3)
+        connections.append(server)
+        received = await server.receive(min_incomplete_length=5, timeout=3)
+        assert received.data == b"valid"
+        assert [
+            event["name"] for event in client.get_event_history()
+            if event["name"] in {"send_error", "sent", "expired"}
+        ] == ["send_error", "sent"]
+    finally:
+        await _close_connections(*connections)
+        await listener.stop()
 
 
 @pytest.mark.asyncio
@@ -1541,6 +2357,51 @@ async def test_quic_rejected_zero_rtt_reconnects_and_sends_once():
 
     await _close_connections(connection, server_connection)
     await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_cap", [False, True], ids=["configured", "during-establishment"])
+async def test_quic_capped_datagram_initiate_with_send_resumes_once_and_spends_credit(late_cap, monkeypatch):
+    pytest.importorskip("aioquic")
+    context = taps.ConnectionContext()
+    listener = await _start_quic_listener()
+    connections = []
+    try:
+        await _bootstrap_quic_ticket(listener, context)
+        props = _quic_properties().apply_profile("unreliable-datagram")
+        props.set_property("_pytaps.quicTransportMode", "Datagram")
+        if late_cap:
+            original = QuicAssociationManager._send_replayable_early_message
+
+            async def change_cap(association, connection, transport, entry):
+                connection.set_property("maxSendRate", 32)
+                return await original(association, connection, transport, entry)
+
+            monkeypatch.setattr(QuicAssociationManager, "_send_replayable_early_message", change_cap)
+        else:
+            props.set_property("maxSendRate", 32)
+        client = await _connect_quic_stream(
+            listener, connection_context=context, transport_properties=props,
+            initiate_with_send=b"init", message_context=taps.MessageContext(safely_replayable=True),
+        )
+        connections.append(client)
+        server = await listener.accept(timeout=3)
+        connections.append(server)
+        initial = await server.receive(timeout=1)
+        assert client.get_property("maxSendRate") == 32
+        assert initial.data == b"init" and not initial.get("isEarlyData")
+        assert client.quic_association.session_resumed and not client.quic_association.early_data_attempted
+        await client.send(b"next")
+        with pytest.raises(asyncio.TimeoutError):
+            await server.receive(timeout=0.1)
+        client.set_property("maxSendRate", "Unlimited")
+        assert (await server.receive(timeout=0.5)).data == b"next"
+        with pytest.raises(asyncio.TimeoutError):
+            await server.receive(timeout=0.05)
+        assert [e["name"] for e in client.get_event_history()].count("sent") == 2
+    finally:
+        await _close_connections(*connections)
+        await listener.stop()
 
 
 @pytest.mark.asyncio

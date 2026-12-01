@@ -71,7 +71,9 @@ class TestServer():
 
     async def main(self, fname):
         try:
-            self.preconnection = taps.Preconnection().from_yangfile(fname)
+            self.preconnection = taps.Preconnection(
+                security_parameters=taps.SecurityParameters.disabled()
+            ).from_yangfile(fname)
         except ImportError as exc:
             print(exc)
             self.loop.stop()

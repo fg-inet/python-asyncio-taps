@@ -71,6 +71,7 @@ def test_receive_only_udp_candidate_does_not_require_replay_safe_messages():
 def test_preconnection_replay_safe_default_controls_udp_eligibility():
     loop = asyncio.new_event_loop()
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         remote_endpoint=_remote(),
         transport_properties=taps.TransportProperties().unreliable_datagram(),
         event_loop=loop,
@@ -127,6 +128,36 @@ def test_udp_rejects_ordered_message_without_writing():
     loop.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inherited", [True, False], ids=["preconnection", "per-send"])
+async def test_section_9_1_3_7_reliable_udp_send_fails_without_transmitting(inherited):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.bind(("127.0.0.1", 0))
+        peer.setblocking(False)
+        pre = taps.Preconnection(
+            remote_endpoint=taps.RemoteEndpoint().with_address("127.0.0.1").with_port(peer.getsockname()[1]),
+            transport_properties=taps.TransportProperties().unreliable_datagram().set_property("direction", "Unidirectional Send"),
+            security_parameters=taps.SecurityParameters.disabled(),
+        )
+        if inherited:
+            pre.set_property("msgReliable", True)
+        connection = await pre.initiate(timeout=2)
+        try:
+            invalid = None if inherited else taps.MessageContext(reliable=True)
+            rejected_id = await connection.send(b"must-not-arrive", invalid)
+            sent_id = await connection.send(b"valid", taps.MessageContext(reliable=False))
+            assert await asyncio.wait_for(asyncio.get_running_loop().sock_recv(peer, 128), 2) == b"valid"
+            events = [
+                (event["name"], event["details"]["message_id"])
+                for event in connection.get_event_history()
+                if event["name"] in {"send_error", "sent", "expired"}
+            ]
+            assert events == [("send_error", rejected_id), ("sent", sent_id)]
+        finally:
+            connection.close()
+            await connection.wait_closed(timeout=2)
+
+
 def test_explicit_false_message_property_overrides_preconnection_default():
     loop = asyncio.new_event_loop()
     preconnection = taps.Preconnection(
@@ -172,8 +203,6 @@ def test_tcp_may_treat_unordered_message_as_no_op():
 @pytest.mark.parametrize(
     ("property_name", "value", "error_text"),
     [
-        ("maxSendRate", 1000, "application-rate shaping"),
-        ("maxRecvRate", 1000, "application-rate shaping"),
         ("tcp.userTimeoutValue", 30, "RFC 5482"),
         ("tcp.userTimeoutEnabled", True, "RFC 5482"),
         ("tcp.userTimeoutChangeable", False, "RFC 5482"),
@@ -208,6 +237,49 @@ def test_quic_rejects_unsupported_active_multipath_policy_transactionally():
     loop.close()
 
 
+@pytest.mark.parametrize("prop", ["maxSendRate", "maxRecvRate"])
+def test_finite_rate_rejects_unsupported_group_member(prop):
+    loop, tcp = _established_connection("tcp")
+    try:
+        other = taps.Connection(tcp._originating_preconnection)
+        other.protocol = "quic"
+        other.transport_properties.set_property("_pytaps.quicTransportMode", "Datagram")
+        other.framers = [taps.Framer()]
+        tcp.connection_group.add_connection(other)
+        with pytest.raises(NotImplementedError, match="custom Framer"):
+            tcp.set_property(prop, 800)
+        assert all(c.get_property(prop) == "Unlimited" for c in (tcp, other))
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("protocol", ["tcp", "tls-tcp", "udp", "quic", "quic-datagram"])
+@pytest.mark.parametrize("prop", ["maxSendRate", "maxRecvRate"])
+def test_custom_framer_advertises_rate_shaping_only_on_supported_transports(protocol, prop):
+    datagram = protocol == "quic-datagram"
+    loop, conn = _established_connection("quic" if datagram else protocol)
+    try:
+        conn.framers = [taps.Framer()]
+        if not datagram:
+            assert conn.get_property("propertySupport")["connection"][prop] == "enforced"
+            conn.set_property(prop, 800)
+            assert conn.get_property(prop) == 800
+            return
+        conn.transport_properties.set_property("_pytaps.quicTransportMode", "Datagram")
+        assert conn.get_property("propertySupport")["connection"][prop] == "unsupported-with-framer"
+        with pytest.raises(NotImplementedError, match="custom Framer"):
+            conn.set_property(prop, 800)
+        assert conn.get_property(prop) == "Unlimited"
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf")])
+def test_max_send_rate_must_be_finite_or_unlimited(rate):
+    with pytest.raises(ValueError):
+        taps.TransportProperties().set_property("maxSendRate", rate)
+
+
 def test_preestablishment_configuration_rejects_unsupported_backend_effects():
     properties = taps.TransportProperties()
     properties.set_property("connTimeout", 2)
@@ -225,6 +297,49 @@ def test_preestablishment_configuration_rejects_unsupported_backend_effects():
 
     connection._validate_connection_configuration("tcp")
     loop.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listen", [False, True])
+@pytest.mark.parametrize("prop", ["maxSendRate", "maxRecvRate"])
+@pytest.mark.parametrize("framed", [False, True])
+async def test_multicast_rate_caps_require_matching_direction(listen, prop, framed):
+    ep = (taps.LocalEndpoint().with_any_source_multicast_group_ip("ff12::1") if listen else
+          taps.RemoteEndpoint().with_multicast_group_ip("ff12::1"))
+    props = taps.TransportProperties().unreliable_datagram().set_property(prop, 8000)
+    pre = taps.Preconnection(**{"local_endpoint" if listen else "remote_endpoint": ep.with_protocol("udp")},
+                             transport_properties=props, security_parameters=taps.SecurityParameters.disabled())
+    if framed:
+        pre.add_framer(taps.Framer())
+    if prop == ("maxRecvRate" if listen else "maxSendRate"):
+        assert "udp" in pre._available_protocols(listener=listen)
+    else:
+        assert "udp" not in pre._available_protocols(listener=listen)
+        with pytest.raises(taps.UnsatisfiableTransportProperties):
+            await (pre.listen(timeout=1) if listen else pre.initiate(timeout=1))
+
+    unicast = (taps.LocalEndpoint() if listen else taps.RemoteEndpoint()).with_address("::1").with_protocol("udp")
+    (pre.add_local_endpoint if listen else pre.add_remote_endpoint)(unicast)
+    assert "udp" in pre._available_protocols(listener=listen)
+
+
+@pytest.mark.parametrize("prop", ["maxSendRate", "maxRecvRate"])
+def test_native_multicast_publisher_only_advertises_and_accepts_send_cap(prop):
+    loop, conn = _established_connection("udp")
+    try:
+        transports_module.MulticastSendTransport(conn)
+        support = conn.get_property("propertySupport")["connection"][prop]
+        if prop == "maxSendRate":
+            assert support == "enforced"
+            conn.set_property(prop, 8000)
+            assert conn.get_property("propertyEffects")[prop] == "applied:datagram-window"
+        else:
+            assert support == "unsupported-multicast"
+            with pytest.raises(NotImplementedError, match="multicast UDP"):
+                conn.set_property(prop, 8000)
+            assert conn.get_property(prop) == "Unlimited"
+    finally:
+        loop.close()
 
 
 def test_group_property_backend_failure_rolls_back_every_member(monkeypatch):

@@ -1,3 +1,4 @@
+import math
 from enum import Enum
 
 
@@ -317,8 +318,8 @@ CONNECTION_PROPERTY_SUPPORT = {
         "multipathPolicy": "no-op",
         "minSendRate": "advisory",
         "minRecvRate": "advisory",
-        "maxSendRate": "not-implemented",
-        "maxRecvRate": "not-implemented",
+        "maxSendRate": "enforced",
+        "maxRecvRate": "enforced",
         "groupConnLimit": "enforced",
         "isolateSession": "enforced",
         "tcp.userTimeoutValue": "unsupported",
@@ -335,8 +336,8 @@ CONNECTION_PROPERTY_SUPPORT = {
         "multipathPolicy": "no-op",
         "minSendRate": "advisory",
         "minRecvRate": "advisory",
-        "maxSendRate": "not-implemented",
-        "maxRecvRate": "not-implemented",
+        "maxSendRate": "enforced",
+        "maxRecvRate": "enforced",
         "groupConnLimit": "enforced",
         "isolateSession": "enforced",
         "tcp.userTimeoutValue": "unsupported",
@@ -353,8 +354,8 @@ CONNECTION_PROPERTY_SUPPORT = {
         "multipathPolicy": "no-op",
         "minSendRate": "advisory",
         "minRecvRate": "advisory",
-        "maxSendRate": "not-implemented",
-        "maxRecvRate": "not-implemented",
+        "maxSendRate": "enforced",
+        "maxRecvRate": "enforced",
         "groupConnLimit": "enforced",
         "isolateSession": "enforced",
         "tcp.userTimeoutValue": "not-applicable",
@@ -371,8 +372,8 @@ CONNECTION_PROPERTY_SUPPORT = {
         "multipathPolicy": "handover-only",
         "minSendRate": "advisory",
         "minRecvRate": "advisory",
-        "maxSendRate": "not-implemented",
-        "maxRecvRate": "not-implemented",
+        "maxSendRate": "enforced",
+        "maxRecvRate": "enforced",
         "groupConnLimit": "enforced",
         "isolateSession": "enforced",
         "tcp.userTimeoutValue": "not-applicable",
@@ -479,6 +480,11 @@ def get_protocol_capabilities(protocol_name, transport_properties=None):
         if protocol["name"] != protocol_name:
             continue
         capabilities = protocol.copy()
+        if (protocol_name == "udp" and transport_properties is not None
+                and transport_properties.get("recvChecksumLen") == 0
+                and transport_properties.get("fullChecksumRecv") is PreferenceLevel.PROHIBIT):
+            # IPv4 can admit unchecked packets. Resolved IPv6 leaves cannot.
+            capabilities["fullChecksumRecv"] = False
         if (
             protocol_name == "quic"
             and transport_properties is not None
@@ -512,7 +518,11 @@ def get_backend_property_support(protocol_name, transport_properties=None):
     ).copy()
     if protocol_name == "udp":
         message_support["safelyReplayable"] = "required-for-send"
+        message_support["msgCapacityProfile"] = "platform-dependent:dscp"
+        message_support["noFragmentation"] = "platform-dependent"
+        message_support["noSegmentation"] = "platform-dependent"
     elif protocol_name == "quic":
+        message_support["noSegmentation"] = "unsupported-for-stream"
         message_support["safelyReplayable"] = "enforced-for-0rtt"
         if (
             transport_properties is not None
@@ -520,6 +530,9 @@ def get_backend_property_support(protocol_name, transport_properties=None):
             == "Datagram"
         ):
             connection_support["connTimeout"] = "not-applicable"
+            message_support["noSegmentation"] = "datagram-size-limit"
+    elif protocol_name in {"tcp", "tls-tcp"}:
+        message_support["noSegmentation"] = "unsupported-for-stream"
     return {
         "connection": connection_support,
         "message": message_support,
@@ -647,6 +660,7 @@ class TransportProperties:
             if value != "Unlimited" and (
                 not isinstance(value, (int, float))
                 or isinstance(value, bool)
+                or (isinstance(value, float) and not math.isfinite(value))
                 or value <= 0
             ):
                 raise ValueError(f"{prop} must be positive or Unlimited")
@@ -751,6 +765,10 @@ class TransportProperties:
     def no_preference(self, prop):
         """RFC 9622 Appendix B.1 spelling of :meth:`ignore`."""
         return self._set_preference(prop, PreferenceLevel.IGNORE)
+
+    def allow_unchecked_receive(self):
+        """Permit, but do not require, receiving IPv4 UDP without a checksum."""
+        return self.ignore("fullChecksumRecv").set_property("recvChecksumLen", 0)
 
     def avoid(self, prop):
         return self._set_preference(prop, PreferenceLevel.AVOID)

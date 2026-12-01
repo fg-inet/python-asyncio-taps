@@ -35,6 +35,7 @@ As of right now, PyTAPS supports the following features:
    api
    design
    rfc-gap-analysis
+   deployment-validation
    reference
    license
 

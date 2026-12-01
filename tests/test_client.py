@@ -94,7 +94,7 @@ class ClientHarness:
             if local_identity:
                 sp.add_identity(str(TESTS_DIR / local_identity))
         else:
-            sp = None
+            sp = taps.SecurityParameters.disabled()
 
         if self.yangfile:
             self.preconnection = taps.\

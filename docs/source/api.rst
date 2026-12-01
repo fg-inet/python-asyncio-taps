@@ -42,8 +42,31 @@ intents::
 	message_properties = taps.TransportProperties().reliable_message()
 	datagram_properties = taps.TransportProperties().unreliable_datagram()
 
-To use **TLS, add SecurityParameters** to the Preconnection.
-The default SecurityParameters result in the client using the default certificate trust store of the system to validate the peer's certificate, while not setting its own identity.
+Omitting ``security_parameters`` is equivalent to ``taps.SecurityParameters()``:
+only secure stacks may establish, and the client verifies the peer with
+the system trust store by default. Secure listeners need a local identity.
+Use ``SecurityParameters.disabled()`` for plain TCP/UDP, or explicitly choose
+``SecurityParameters.opportunistic()`` to prefer encryption without requiring
+peer authentication and allow plaintext. A transport profile or port number
+does not implicitly authorize a downgrade.
+
+``security.set_allowed_security_protocols(["TLS1.2"])`` pins TLS/TCP to
+TLS 1.2 and excludes QUIC. The supported allowlist entries are TLS 1.2
+and TLS 1.3; an unsupported entry is an error, not a fallback. An empty
+list keeps the platform's secure defaults. This policy belongs to the
+Preconnection, not to its shared session cache.
+
+Use ``security.set_cipher_suites(["TLS_AES_128_GCM_SHA256"])`` to require
+that exact suite. ``SecurityParameters.supported_cipher_suites()`` lists
+recognized names; not every transport can enforce every list. For example,
+if Python's TLS provider cannot narrow its TLS 1.3 suites to this one,
+TLS/TCP is ineligible, but QUIC can still negotiate it. An explicit list
+never permits a plaintext fallback. Pass ``None`` to restore the defaults.
+An explicit TLS version list, required peer authentication, a certificate
+pin or a trust veto likewise excludes opportunistic plaintext. Generic
+algorithm lists, external PSKs and external signing handles can be represented
+but cannot currently be used to establish or listen. PyTAPS reports a
+configuration error rather than using a different credential.
 
 To specify a Certificate Authority to trust or to set a certificate as the local identity, set SecurityParameters as follows::
 
@@ -51,9 +74,10 @@ To specify a Certificate Authority to trust or to set a certificate as the local
 	security.add_trust_ca(args.trust_ca)
 	security.add_identity(args.local_identity)
 
-To request an **unreliable datagram** service, use the RFC 9622 profile::
+For plain UDP, opt out of transport security and use the datagram profile::
 
 	properties = taps.TransportProperties().unreliable_datagram()
+	security = taps.SecurityParameters.disabled()
 
 To **join a multicast group**, configure your Preconnection :ref:`as described here<Joining a multicast group>`.
 
@@ -66,6 +90,15 @@ After all the prerequisite and optional objects have been configured, the precon
 		security_parameters=security,
 	)
 
+Hard interface and provisioning-domain (PvD) requirements constrain the
+local source addresses used for establishment. A wildcard is expanded to
+known, eligible addresses rather than bound as an unrestricted socket.
+PvD membership comes from interface policy. A temporary IPv6 address must
+be marked on the individual address (for example,
+``{"address": "2001:db8::2", "temporary": True}`` in a policy snapshot).
+An interface's ability to support temporary addresses is not proof that a
+particular address is temporary. Unknown IPv6 address status cannot satisfy
+a hard temporary/stable request.
 
 Initiating a Connection
 -----------------------
@@ -129,6 +162,11 @@ decremented after each delivery and can be reset to ``"Infinite"``::
 	listener = await preconnection.listen()
 	listener.set_new_connection_limit(100)
 
+Applications can also await the next peer with ``await listener.accept()``.
+Calling ``accept()`` returns a cancellable asyncio Future. Accepted UDP peers
+share the bound socket. Each peer can be closed independently, and a stopped
+Listener releases the socket when the last delivered peer closes.
+
 Rendezvous
 ----------
 
@@ -145,6 +183,40 @@ connectionless candidate does not complete until its first Message arrives::
 		await connection.send(data)
 
 	preconnection.on_rendezvous_done(handle_rendezvous_done)
+
+For plain UDP with a STUN Local Endpoint, call ``resolve()``, signal the
+returned public address and port, then add the signaled peer on the **same**
+Preconnection. Its next Rendezvous uses the original bound socket; a
+Connection is delivered only after an application datagram from a configured
+peer, not after a STUN response. By default PyTAPS sends no UDP check: the
+peer must send first. Successful discovery does not guarantee reachability.
+Call ``release_resolved_bindings()`` if signaling is abandoned. Resolving
+again invalidates the previous reservation; cloning does not copy it.
+
+If both peers agree to STUN connectivity checks through their signaling
+channel, opt in **for that Remote Endpoint only** before calling Rendezvous::
+
+    peer = (RemoteEndpoint().with_address(peer_ip).with_port(peer_port)
+            .with_protocol("udp").with_rendezvous_check(username, shared_secret))
+    preconnection.add_remote_endpoint(peer)
+    connection = await preconnection.rendezvous(timeout=5)
+    first = await connection.receive()
+
+Use fresh short-term peer credentials exchanged over trusted signaling (for
+example, a random secret from ``secrets.token_urlsafe(32)``). Do not reuse the
+discovery server password. This PyTAPS extension agrees on full-length
+STUN MESSAGE-INTEGRITY-SHA256. The retained socket sends a Binding request
+to each opted-in, family-compatible unicast address and port while listening,
+with at most two retries. An authenticated success from the matching tuple
+and transaction stops retries; an application datagram need not wait for it.
+A UDP Listener configured with the reciprocal Remote Endpoint and credentials
+can answer checks without initiating any. For an opted-in tuple, STUN-shaped
+packets are reserved for control, including late or invalid replies.
+
+Checks are not application Messages or application-data authentication.
+The peer still needs to send the first application Message: two applications
+that both wait for UDP Rendezvous to finish before sending data will not be
+unblocked by control traffic alone. There is no ICE nomination or TURN relay.
 
 QUIC streams and datagrams
 --------------------------
@@ -436,6 +508,10 @@ bounded, expires tickets, consumes each ticket at most once, and keys client
 tickets by peer and security policy. ``isolateSession`` creates a context that
 does not inherit those tickets.
 
+A client with a trust verification callback performs a fresh QUIC handshake
+for each association. The callback receives the peer's DER certificate chain
+and must return its decision synchronously. These associations use 1-RTT data.
+
 When a ticket is available, ``InitiateWithSend`` can send its Message in
 genuine QUIC 0-RTT if the Message Context marks it as safely replayable::
 
@@ -502,6 +578,7 @@ profile supplies this default automatically::
 	preconnection = taps.Preconnection(
 		remote_endpoint=remote,
 		transport_properties=properties,
+		security_parameters=taps.SecurityParameters.disabled(),
 	)
 
 For a broader profile that should retain UDP as a candidate, set the Message
@@ -514,18 +591,227 @@ Connection produces ``SendError``. Explicit values in a ``MessageContext``
 override inherited defaults even when the explicit value equals the RFC
 default.
 
+On a plain TCP or QUIC stream, send a partial Final Message using the
+same MessageContext for every part::
+
+	last = taps.MessageContext(final=True)
+	await connection.send(b"good", last, end_of_message=False)
+	await connection.send(b"bye", last, end_of_message=True)
+
+The stream FIN follows the last part. A Send using a different context
+cannot start another Message after the Final has begun. On a bidirectional
+stream, the peer can still reply; only the sending direction is finished.
+
+On ordinary UDP, either ``noFragmentation=True`` or ``noSegmentation=True``
+requests a single datagram without source fragmentation. UDP itself does not
+segment Messages. PyTAPS sets IPv4 DF (or IPv6's do-not-fragment option) for
+that send only, including on a Listener's shared socket. Exceeding a known
+size limit, a local kernel rejection, or an unavailable control produces
+``SendError`` for that Message; the Connection remains usable. A successful
+local write does not guarantee downstream delivery. The native multicast publisher does not expose
+this control. Connected UDP sockets on Linux report a payload limit derived
+from the kernel path MTU; without an estimate, ordinary UDP reports
+``singularTransmissionMsgMaxLen=0`` and the kernel checks the actual write.
+
+On ordinary unicast UDP Connections, ``message.get("ecn")`` on a received
+Message returns the ECN codepoint from that datagram's IPv4 or IPv6 header:
+``0`` (Not-ECT), ``1`` (ECT(1)), ``2`` (ECT(0)), or ``3`` (CE). If the
+platform or backend does not supply per-packet metadata, the value is
+``None``. Test with ``is None`` rather than a truthiness check: zero is a
+reported value. This also applies to the first datagram accepted by a
+Listener. The native multicast receiver does not expose ECN.
+
+UDP receive checksums are required by default, including for the first
+datagram that creates a Listener Connection. Native IPv6 UDP meets this
+requirement. On Linux, ordinary IPv4 UDP sockets filter out packets that
+omit the checksum before bind; the kernel validates packets that include
+one. Ordinary macOS IPv4 UDP and the native IPv4 multicast receiver cannot
+guarantee this, so PyTAPS excludes these candidates instead. Send-only IPv4
+Connections do not need a receive filter.
+
+If the application can safely consume unchecked datagrams, opt in before
+establishment with
+``TransportProperties().unreliable_datagram().allow_unchecked_receive()``.
+This sets ``fullChecksumRecv`` to No Preference and ``recvChecksumLen`` to
+zero; it does not switch off outgoing checksums. A positive minimum can be
+satisfied by full coverage, but never by an absent checksum. A socket that
+may already contain unchecked input cannot be upgraded in place.
+
+On ordinary UDP, ``msgCapacityProfile`` overrides the connection's DSCP
+for that datagram only, including on a shared Listener socket. The marking
+is observable by the receiver on loopback; a network may change or ignore it.
+
+TCP, TLS/TCP and QUIC streams without custom Framers enforce ``maxSendRate`` before
+handing payload to the transport. For example,
+``connection.set_property("maxSendRate", 8192)`` admits at most 1024
+application bytes in any rolling second, including batched Sends. This is
+an upper bound, not a smooth pacing or delivery-time guarantee. Protocol headers,
+encryption overhead, and retransmissions are not application bytes. Clones share
+the setting, but each Connection has its own allowance. Changing the cap
+affects pending writes; ``Unlimited`` removes the rate wait, not socket
+backpressure. A positive cap below 8 bit/s cannot admit even one byte
+until the cap changes. A Message waiting to start can expire; once a prefix
+is written, the stream finishes it in order rather than silently truncating it.
+On QUIC, this limit is per stream, not per association. Removing a cap does
+not override QUIC flow control or group scheduling. A capped
+``InitiateWithSend`` can resume a session but defers payload until after the
+handshake so replay cannot bypass the stream's budget.
+
+With a custom Framer on TCP, TLS/TCP or a QUIC stream, ``maxSendRate`` counts the original
+application bytes, not the length of the encoded frame. At 8000 bit/s,
+two 500-byte Sends fit in one rolling second even if each gets a four-byte
+length prefix. PyTAPS admits each Send as a whole; it cannot safely split
+an arbitrary Framer's input. A Send larger than one second's budget gets
+SendError without calling the Framer. Use smaller Sends if the application
+protocol supports them, or raise the cap. A finite cap requires a byte
+payload (strings are UTF-8 encoded).
+
+Waiting for allowance does not write a header. After framing, PyTAPS checks
+expiry, backpressure and the live rate again before writing the frame and
+charging the original size. Out-of-band Framer control writes, such as a
+handshake preface, obey transport backpressure but do not spend the application
+budget. The cap does not guarantee receiver timing if a Framer buffers
+several partial Sends before emitting a frame.
+
+On QUIC the charge is made once, when aioquic accepts the first bytes of
+the encoded Send (or accepts an empty encoding). The rest of the frame
+still obeys stream and association write limits. A later cap change or
+Message expiry cannot truncate an already started frame. This measures
+admission to the provider, not packet timing or peer arrival.
+
+On framed TCP, TLS/TCP and QUIC streams, ``maxRecvRate`` counts decoded bytes when
+``Receive`` delivers them. Frame headers and control traffic consumed by the
+Framer cost no allowance. A whole frame that fits in one second's budget
+waits until that much allowance is available. If it can never fit,
+the Receive raises ``ValueError`` and **leaves the frame queued**. Use
+``await connection.receive(min_incomplete_length=1, max_length=512)``
+to read it in parts, or raise the cap. Parts retain their MessageContext;
+only the last part of a complete frame has ``end_of_message`` set.
+Cancelling a waiting Receive does not dequeue data or spend its allowance.
+A non-byte decoded object cannot be measured under a finite cap; remove
+the cap to receive it.
+
+While capped, PyTAPS pauses TCP input or the individual QUIC stream reader
+when decoded data is waiting for the application. QUIC siblings keep
+their own readers and allowances; aioquic may still buffer incoming bytes.
+An incomplete frame can continue reading until
+it produces output. A single Framer callback can deliver multiple items:
+adding more than 1 MiB of unread decoded bytes or 1024 queued items fails
+the Connection rather than silently dropping reliable data. These are
+limits on the delivery queue, not on memory a custom decoder allocates
+while constructing a frame.
+
+On framed **UDP**, ``maxSendRate`` counts application bytes before
+encoding, but the UDP size limit applies to the encoded datagram. The
+unicast no-fragmentation limit also applies after encoding; multicast
+publishers do not support that option. At 8000 bit/s, two 500-byte payloads fit in a fresh window even
+if each has a four-byte frame header. An expired Send or a frame too large
+to transmit does not spend the allowance. A multicast publisher charges a
+payload only once the native publication accepts it. A busy publication
+rechecks the live cap and expiry on each retry without re-encoding.
+
+``maxRecvRate`` counts decoded bytes at delivery. As with framed TCP,
+cancellation leaves the data and allowance intact. A whole frame too large
+for one window raises ``ValueError`` and stays queued for a partial Receive
+or a higher cap. Each UDP peer has its own decoder; a waiting decoder does
+not pause a shared Listener socket. Encoded input, retained Framer cursor
+data, and queued decoded output are each bounded at 1 MiB and 1024 items
+per peer. ``udpReceiveQueueDrops`` counts incoming datagrams and newly
+decoded items dropped at these bounds, not network loss. If a callback
+itself leaves too much cursor data, only that Connection fails. The bounds
+do not cover private storage allocated by application Framers.
+
+Unframed UDP (including multicast publishers) and QUIC DATAGRAM channels enforce ``maxSendRate``
+on whole datagrams. At 8000 bit/s, two 600-byte payloads cannot
+be sent in the same rolling second. A 1001-byte Message cannot fit at all:
+it produces SendError without sending any part or spending the budget.
+These rules apply after assembling partial Sends. If a waiting Message
+expires, each outstanding Send gets Expired; no prefix is transmitted. A
+smaller independent datagram may use the remaining budget in the meantime.
+On UDP the cap measures application payload at socket handoff. A multicast
+publisher charges only successful writes. If its socket is busy, the next
+attempt checks the current cap and Message lifetime again. On QUIC the
+channel admits at most one unsent capped frame to aioquic and starts its
+window when that frame is packetized, so a provider stall cannot accumulate
+a burst. Neither cap guarantees downstream arrival times. A QUIC stream
+and DATAGRAM channel in the same group share the setting, not the allowance.
+A finite DATAGRAM send cap also defers replay-safe ``InitiateWithSend``
+payload until after the handshake; session resumption is still available.
+
+On unframed UDP (including multicast receivers) and QUIC DATAGRAMs,
+``connection.set_property("maxRecvRate", 8000)``
+allows Receive to deliver up to 1000 payload bytes per rolling second.
+It does not slow the sender or limit arrival at the socket. Two 600-byte
+datagrams can already be queued while the second complete Receive waits.
+If a complete datagram (or the minimum requested portion) cannot fit even
+in a fresh window, PyTAPS discards that datagram's remaining bytes, reports
+ReceiveError and raises ``ValueError`` for that call. The next Receive can
+read the next datagram. To read a larger Message in parts, use, for example,
+``await connection.receive(min_incomplete_length=1, max_length=512)``
+and check ``end_of_message``. Parts retain the same MessageContext.
+A timed-out or cancelled wait does not consume data or spend the allowance.
+
+Set ``maxRecvRate`` on a multicast Listener's Transport Properties to give
+each accepted source address and port its own delivery allowance. With a
+Framer, each source also has its own decoder and bounded queues. Changing
+one accepted Connection's limit or waiting in its decoder does not delay a
+different source.
+
+Each unframed UDP receiver or QUIC DATAGRAM channel, including
+those accepted by a Listener, queues at most 1 MiB of unread payload and 1024 datagrams. These
+bounds also apply at ``Unlimited``. When either bound would be exceeded,
+the new datagram is dropped and older datagrams keep their order. The
+read-only ``udpReceiveQueueDrops`` and ``quicDatagramReceiveQueueDrops``
+properties count drops at their respective Connection queues only, not
+network loss, pre-channel drops, or ReceiveErrors.
+
+On unframed TCP, TLS/TCP and QUIC streams, ``maxRecvRate`` bounds plaintext bytes
+admitted to outstanding Receive actions per rolling second. Unadmitted
+input pauses the TCP socket reader or the individual QUIC stream reader,
+not the entire QUIC association. The underlying provider may still buffer
+data: this is not a cap on packets arriving at the socket. Use
+``receive(min_incomplete_length=1)`` to observe incremental delivery. A
+Receive that requests a larger minimum or the entire Message can return
+more than one second's allowance at once, after assembling it across
+windows. Timing out or cancelling a Receive does not discard or double-charge its prefix.
+Clones share the configured rate, not a common byte allowance.
+
+On an established UDP or QUIC DATAGRAM Connection, use the same MessageContext
+for each part of a datagram. The receiver of this example gets one datagram
+containing ``hello``, not two::
+
+    ctx = connection.new_message_context(safelyReplayable=True)
+    await connection.send(b"hel", ctx, end_of_message=False)
+    await connection.send(b"lo", ctx)
+
+No prefix goes on the wire. Each Send still gets its own completion; do not
+wait for a Sent event before submitting the next part. The negotiated or
+protocol size limit applies to the whole datagram. In addition, while assembling
+datagrams on a Connection, PyTAPS buffers at most 1 MiB and 1024 parts across
+all incomplete Messages. Exceeding a limit fails the affected Message, not the
+Connection. Expiry applies to all outstanding parts; Close and Abort discard
+unfinished datagrams. After a failure, finish the series or use a new context
+for the next Message. InitiateWithSend still requires a complete Message.
+
 Changing an unsupported property on an established Connection raises
 ``ValueError`` or ``NotImplementedError`` without closing the Connection or
-partially changing an entangled Connection Group. This includes finite
-application rate limits, non-default Connection schedulers, RFC 5482 TCP User
+partially changing an entangled Connection Group. This includes
+finite rate caps on framed QUIC DATAGRAM channels, a receive cap on a multicast publisher,
+a send cap on a multicast receiver, RFC 5482 TCP User
 Timeout advertisement, QUIC stream Connection timeouts, and concurrent
 multipath policies. Handover is the currently supported active multipath
 policy.
 
+Group scheduling orders queued Messages at a group flush. For competing
+QUIC stream Sends, Fair Capacity and Weighted Fair Queueing also divide
+the available send window; WFQ uses weights of ``1 / (1 + connPriority)``.
+This regulates admission of new stream bytes, not retransmissions or
+already-buffered bytes, and is not an end-to-end minimum-rate guarantee.
+
 TCP keepalive and local reliable-delivery timeout requests use operating-system
 socket options where available. Capacity profiles map to the RFC-recommended
-DSCP classes on ordinary TCP and UDP sockets. Priority, minimum-rate, partial
-checksum, fragmentation, segmentation, and ECN requests remain advisory where
+DSCP classes on ordinary TCP and UDP sockets. Priority, minimum-rate, sender
+checksum length, fragmentation, and segmentation requests remain advisory where
 the selected backend cannot enforce them. The read-only ``propertySupport``
 and ``propertyEffects`` values distinguish enforced, advisory,
 platform-dependent, unsupported, and inapplicable behavior.
@@ -656,8 +942,9 @@ To achieve a preconnection that is configured the same as the one created in the
 Joining a multicast group
 -------------------------
 
-PyTAPS currently supports Source-Specific Multicast (SSM) through the optional
-`mcrx-core-py` Python bindings.
+PyTAPS supports source-specific and any-source multicast through the optional
+``mcrx-core-py`` Python bindings. For any-source subscriptions, use
+``with_any_source_multicast_group_ip(group)`` instead of specifying a source.
 
 Use the explicit RFC 9622 multicast Endpoint identifiers rather than
 overloading ordinary IP-address fields::
@@ -676,6 +963,7 @@ overloading ordinary IP-address fields::
 	preconnection = taps.Preconnection(
 		local_endpoints=[local_endpoint],
 		transport_properties=properties,
+		security_parameters=taps.SecurityParameters.disabled(),
 	)
 	listener = await preconnection.listen()
 	await listener.wait_listening()
@@ -690,3 +978,6 @@ same port.
 To test against a live multicast source, start the multicast receiver example
 with the desired group, source, port, and interface-address values, then send
 traffic with the multicast sender example or another multicast-capable sender.
+Add ``--max-recv-rate 8000`` to the receiver command to limit delivery to
+1000 payload bytes per second per source without slowing down the sender.
+To pace the publisher instead, add ``--max-send-rate 8000`` to the sender command.

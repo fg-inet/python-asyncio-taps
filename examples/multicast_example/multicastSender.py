@@ -24,6 +24,13 @@ class MulticastSender:
             connection.remote_endpoint.port,
         )
 
+    async def handle_sent(self, context, connection):
+        logger.info("Sent multicast message %s to %s:%s.", context.message_id,
+                    connection.remote_endpoint.multicast_group, connection.remote_endpoint.port)
+
+    async def handle_send_error(self, context, reason, connection):
+        logger.error("Multicast message %s was not sent: %s", context.message_id, reason)
+
     async def main(self, args):
         local = None
         if args.source:
@@ -40,8 +47,11 @@ class MulticastSender:
         props = taps.TransportProperties().unreliable_datagram()
         props.prohibit("reliability")
         props.set_property("direction", "Unidirectional Send")
+        if args.max_send_rate is not None:
+            props.set_property("maxSendRate", args.max_send_rate)
 
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[local] if local is not None else [],
             remote_endpoints=[remote],
             transport_properties=props,
@@ -52,6 +62,8 @@ class MulticastSender:
 
         self.connection = await preconnection.initiate()
         await self.connection.wait_ready()
+        self.connection.on_sent(self.handle_sent)
+        self.connection.on_send_error(self.handle_send_error)
 
         payload = args.payload.encode("utf-8")
         for idx in range(args.count):
@@ -60,13 +72,6 @@ class MulticastSender:
                 final=False,
             )
             await self.connection.send(payload, context)
-            logger.info(
-                "Sent multicast packet %s/%s to %s:%s.",
-                idx + 1,
-                args.count,
-                args.group,
-                args.port,
-            )
             if idx + 1 < args.count:
                 await asyncio.sleep(args.interval_ms / 1000.0)
 
@@ -76,6 +81,8 @@ class MulticastSender:
 
 def parse_args():
     parser = argparse.ArgumentParser(description="PyTAPS multicast sender example.")
+    parser.add_argument("--max-send-rate", type=int, metavar="BIT/S",
+                        help="cap published payload bytes using this rate in bits per second")
     parser.add_argument(
         "--group",
         default="232.1.1.1",

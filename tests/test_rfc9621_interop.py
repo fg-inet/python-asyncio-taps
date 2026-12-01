@@ -85,6 +85,7 @@ async def test_section_3_4_pytaps_client_talks_to_a_raw_socket_server():
     server = RawTcpEchoServer()
     try:
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             remote_endpoint=(
                 taps.RemoteEndpoint().with_address("127.0.0.1").with_port(server.port)
             ),
@@ -113,6 +114,7 @@ async def test_section_3_4_raw_socket_client_talks_to_a_pytaps_listener():
         if not received.done():
             received.set_result(bytes(data))
             await conn.send(b"taps-echo:" + bytes(data))
+            await conn.close()
 
     async def on_connection(connection):
         async def on_received(data, context, conn):
@@ -127,6 +129,7 @@ async def test_section_3_4_raw_socket_client_talks_to_a_pytaps_listener():
         await connection.receive(min_incomplete_length=1)
 
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=taps.LocalEndpoint().with_address("127.0.0.1").with_port(0),
         transport_properties=_stream_properties(),
     )
@@ -161,10 +164,11 @@ async def test_section_3_4_pytaps_datagram_client_talks_to_a_raw_udp_server():
     task = asyncio.get_running_loop().run_in_executor(None, raw_udp_server)
     try:
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             remote_endpoint=(
                 taps.RemoteEndpoint().with_address("127.0.0.1").with_port(port)
             ),
-            transport_properties=_datagram_properties(),
+            transport_properties=_datagram_properties().allow_unchecked_receive(),
         )
         connection = await preconnection.initiate(timeout=5)
         assert connection.protocol == "udp"
@@ -176,7 +180,7 @@ async def test_section_3_4_pytaps_datagram_client_talks_to_a_raw_udp_server():
 
         assert bytes(message.data) == b"raw-udp:ping"
         assert await asyncio.wait_for(task, timeout=5) == b"ping"
-        connection.close()
+        await connection.close()
     finally:
         server.close()
 

@@ -37,9 +37,6 @@ class ConnectionGroup:
         return len(self.connections)
 
     def add_connection(self, connection, *, from_peer=False):
-        current_group = getattr(connection, "connection_group", None)
-        if current_group is not None and current_group is not self:
-            current_group.remove_connection(connection)
         if self.connection_context is None:
             self.connection_context = connection.connection_context
             self.connection_context.attach_group()
@@ -56,6 +53,21 @@ class ConnectionGroup:
             and len(self._peer_connections) >= limit
         ):
             raise RuntimeError("ConnectionGroup limit reached")
+        if self.connections:
+            changes = {
+                prop: self.shared_connection_properties[prop]
+                for prop in ("maxSendRate", "maxRecvRate", "recvChecksumLen")
+                if connection.transport_properties.get(prop) != self.shared_connection_properties[prop]
+            }
+            for prop in ("maxSendRate", "maxRecvRate", "recvChecksumLen"):
+                value = self.shared_connection_properties[prop]
+                if prop in changes or (prop != "recvChecksumLen" and value != "Unlimited"):
+                    connection._validate_connection_property(prop, value)
+            for prop, value in changes.items():
+                connection._set_local_connection_property(prop, value, explicit=value != CONNECTION_PROPERTY_DEFAULTS[prop])
+        current_group = getattr(connection, "connection_group", None)
+        if current_group is not None and current_group is not self:
+            current_group.remove_connection(connection)
         if connection not in self.connections:
             self.connections.append(connection)
         if from_peer:
@@ -222,6 +234,19 @@ class ConnectionGroup:
         if not isinstance(priority, (int, float)) or priority < 0:
             priority = CONNECTION_PROPERTY_DEFAULTS["connPriority"]
         return 1.0 / (1.0 + priority)
+
+    def _capacity_budget(self, connection, contenders, window, stream_limit):
+        """Share a byte window, subject to each stream's memory limit."""
+        scheduler = self._scheduler()
+        if len(contenders) < 2:
+            return stream_limit
+        if scheduler == "Fair Capacity":
+            return max(1, min(stream_limit, window // len(contenders)))
+        if scheduler != "Weighted Fair Queueing":
+            return stream_limit
+        weights = {member: self._connection_weight(member) for member in contenders}
+        scale = min(window / sum(weights.values()), stream_limit / max(weights.values()))
+        return max(1, int(scale * weights[connection]))
 
     @staticmethod
     def _packet_bytes(connection):

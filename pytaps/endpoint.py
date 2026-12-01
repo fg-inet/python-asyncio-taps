@@ -1,14 +1,14 @@
 import ipaddress
 import socket
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class StunServer:
     address: str
     port: int
-    credentials: object = None
+    credentials: object = field(default=None, repr=False)
 
 
 class Endpoint:
@@ -143,6 +143,22 @@ class Endpoint:
     def is_multicast(self):
         return self.multicast_group is not None
 
+    @property
+    def has_multicast_address(self):
+        address = self.effective_address()
+        if address is None:
+            return False
+        ip = ipaddress.ip_address(address)
+        return (getattr(ip, "ipv4_mapped", None) or ip).is_multicast
+
+    def _identifiers(self):
+        """Compare configured identifiers, not object identity or resolver metadata."""
+        return (
+            self.host_name.casefold() if self.host_name else None,
+            self.address, self.port, self.service, self.interface, self.protocol,
+            self.multicast_group, self.multicast_source, self.hop_limit, self.stun_server,
+        )
+
     def clone(self):
         new_endpoint = self.__class__()
         new_endpoint.interface = self.interface
@@ -208,6 +224,22 @@ class LocalEndpoint(Endpoint):
 
 class RemoteEndpoint(Endpoint):
     """A remote Endpoint to resolve or contact."""
+
+    _rendezvous_check = None
+
+    def with_rendezvous_check(self, username, password):
+        """Agree to short-term SHA-256 STUN checks with this UDP peer only."""
+        for value, minimum, maximum in ((username, 1, 508), (password, 16, 256)):
+            if (not isinstance(value, str) or not minimum <= len(value) <= maximum
+                    or not value.isascii() or not all("!" <= ch <= "~" for ch in value)):
+                raise ValueError("Use a printable ASCII check username and a 16-256 character secret")
+        self._rendezvous_check = (username.encode("ascii"), password.encode("ascii"))
+        return self
+
+    def clone(self):
+        cloned = super().clone()
+        cloned._rendezvous_check = self._rendezvous_check
+        return cloned
 
     def with_multicast_group_ip(self, group_address):
         self.multicast_group = _normalize_multicast_address(group_address)

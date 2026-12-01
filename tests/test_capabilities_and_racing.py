@@ -203,6 +203,7 @@ async def test_performance_history_orders_equivalent_endpoints_and_paths():
     )
     path_connection = taps.Connection(
         taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[
                 (
                     taps.LocalEndpoint()
@@ -472,6 +473,7 @@ async def test_resolution_cache_is_scoped_to_each_path(monkeypatch):
         ),
     ]
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoints=local_endpoints,
         remote_endpoint=remote,
         connection_context=context,
@@ -526,7 +528,9 @@ async def test_candidate_resolution_cancellation_reaps_branch_tasks(monkeypatch)
         .with_port(443)
         .with_protocol("tcp")
     )
-    connection = taps.Connection(taps.Preconnection(remote_endpoint=remote))
+    connection = taps.Connection(taps.Preconnection(
+        remote_endpoint=remote, security_parameters=taps.SecurityParameters.disabled()
+    ))
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -749,6 +753,7 @@ async def test_late_transport_cannot_overwrite_candidate_winner():
             self.closed = True
 
     udp_remote = _remote("192.0.2.50", 443, "udp")
+    connection.active = True
     tcp_remote = _remote("198.51.100.50", 443, "tcp")
     udp = UdpTransport(connection, remote_endpoint=udp_remote)
     tcp = TcpTransport(connection, remote_endpoint=tcp_remote)
@@ -764,6 +769,9 @@ async def test_late_transport_cannot_overwrite_candidate_winner():
     assert connection.remote_endpoint.address == "192.0.2.50"
     assert connection.transports[0] is udp
     assert tcp.transport.closed is True
+    tcp.error_received(ConnectionRefusedError())
+    tcp.connection_lost(None)
+    assert connection.state is taps.ConnectionState.ESTABLISHED
 
     connection._mark_closed()
 

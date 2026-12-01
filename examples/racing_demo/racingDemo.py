@@ -91,6 +91,7 @@ async def measure_failover(args, *, accelerate):
         properties.apply_profile("reliable-inorder-stream")
 
         listener_preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoint=(
                 taps.LocalEndpoint().with_address("127.0.0.1").with_port(0)
             ),
@@ -113,6 +114,7 @@ async def measure_failover(args, *, accelerate):
         )
 
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             remote_endpoints=endpoints,
             transport_properties=properties,
         )

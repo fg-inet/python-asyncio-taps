@@ -111,6 +111,7 @@ Transport Properties
 		.. automethod:: reliable_inorder_stream
 		.. automethod:: reliable_message
 		.. automethod:: unreliable_datagram
+		.. automethod:: allow_unchecked_receive
 
 Security Parameters
 -------------------
@@ -131,6 +132,7 @@ Security Parameters
 		.. automethod:: disable_peer_authentication
 		.. automethod:: enable_peer_authentication
 		.. automethod:: set_cipher_suites
+		.. automethod:: supported_cipher_suites
 
 Preconnection
 -------------

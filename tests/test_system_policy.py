@@ -1154,6 +1154,7 @@ async def test_route_scoped_performance_history_orders_future_candidate_paths():
     )
     connection = taps.Connection(
         taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[
                 (
                     taps.LocalEndpoint()
@@ -1258,7 +1259,7 @@ async def test_multicast_rejoin_retries_without_leaving_old_subscription(
         )
     )
     properties = taps.TransportProperties().unreliable_datagram()
-    properties.set_property("direction", "Unidirectional Receive")
+    properties.allow_unchecked_receive().set_property("direction", "Unidirectional Receive")
     properties.prohibit("reliability")
     endpoint = (
         taps.LocalEndpoint()
@@ -1327,6 +1328,7 @@ async def test_multicast_rejoin_retries_without_leaving_old_subscription(
     )
 
     listener = await taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=endpoint,
         transport_properties=properties,
         connection_context=context,
@@ -1535,6 +1537,7 @@ async def test_listener_reconciles_interface_addresses_and_closes_resources(
         datagram,
         "datagram",
         0,
+        handler=types.SimpleNamespace(stop_accepting=datagram.close),
     )
     await listener.stop()
 

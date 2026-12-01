@@ -57,6 +57,7 @@ async def main(args):
         .with_port(args.port)
     )
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=local,
         transport_properties=tcp_properties(),
     ).add_framer(framer)

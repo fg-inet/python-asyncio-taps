@@ -1,7 +1,9 @@
 """RFC 9622 Section 6.3.8: Connection establishment callbacks."""
 import asyncio
+import socket
 import ssl
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,15 @@ def test_section_6_3_8_trust_verification_without_a_callback_accepts():
     assert taps.SecurityParameters().run_trust_verification([b"cert"]) is True
 
 
+def test_trust_callback_requires_a_synchronous_decision():
+    async def verify(chain):
+        return False
+
+    security = taps.SecurityParameters().set_trust_verification_callback(verify)
+    with pytest.raises(ssl.SSLCertVerificationError, match="synchronous"):
+        security.run_trust_verification([b"cert"])
+
+
 def test_section_6_3_8_trust_verification_receives_the_peer_chain():
     seen = []
     security = taps.SecurityParameters()
@@ -177,10 +188,76 @@ async def test_section_6_3_8_trust_callback_can_veto_an_otherwise_valid_peer():
         security_parameters=security,
     )
 
-    with pytest.raises(ssl.SSLCertVerificationError, match="rejected"):
-        await preconnection.initiate(timeout=2)
+    try:
+        with pytest.raises(ssl.SSLCertVerificationError, match="rejected"):
+            await preconnection.initiate(timeout=2)
+    finally:
+        await listener.stop()
 
-    await listener.stop()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
+async def test_tls_trust_veto_closes_locally_before_peer_shutdown(version):
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.minimum_version = server_context.maximum_version = version
+    server_context.load_cert_chain(SERVER_CERTIFICATE)
+    read_allowed = threading.Event()
+    observed = []
+    rejected = []
+    failed = asyncio.get_running_loop().create_future()
+
+    def peer():
+        raw, _ = server.accept()
+        raw.settimeout(5)
+        try:
+            with raw, server_context.wrap_socket(raw, server_side=True) as tls:
+                if not read_allowed.wait(5):
+                    raise TimeoutError("client did not finish rejecting the peer")
+                return tls.recv(1024)
+        except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+            # The veto may arrive before the server finishes its TLS handshake.
+            return b""
+
+    def veto(chain):
+        observed.append("verify")
+        rejected.append(connection.transports[0])
+        return False
+
+    async def ready(_connection):
+        observed.append("ready")
+
+    async def error(reason, _connection):
+        observed.append("error")
+        failed.set_result(reason)
+
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(5)
+        security = taps.SecurityParameters()
+        security.add_trust_ca(str(ROOT_CERTIFICATE))
+        security.set_trust_verification_callback(veto)
+        pre = taps.Preconnection(
+            remote_endpoint=taps.RemoteEndpoint().with_hostname("localhost")
+            .with_address("127.0.0.1").with_port(server.getsockname()[1]).with_protocol("tls-tcp"),
+            transport_properties=_tls_properties(), security_parameters=security,
+        )
+        pre.on_ready(ready)
+        pre.on_establishment_error(error)
+        peer_task = asyncio.get_running_loop().run_in_executor(None, peer)
+        try:
+            connection = await pre.initiate_with_send(b"must not reach rejected peer")
+            with pytest.raises(ssl.SSLCertVerificationError, match="rejected") as caught:
+                await connection.wait_ready(timeout=2)
+            assert await asyncio.wait_for(failed, 2) is caught.value
+            assert observed == ["verify", "error"]
+            assert [e["name"] for e in connection.get_event_history()] == ["establishment_error"]
+            assert not connection.transports and not connection.pending
+            await asyncio.wait_for(rejected[0]._wait_for_raw_close(), 1)
+        finally:
+            read_allowed.set()
+            peer_data = await asyncio.wait_for(peer_task, 6)
+        assert peer_data == b""
 
 
 # --- Identity challenge ---

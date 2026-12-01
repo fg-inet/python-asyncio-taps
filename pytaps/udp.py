@@ -1,0 +1,231 @@
+"""Per-message controls and receive metadata for ordinary unicast UDP sockets."""
+import ipaddress
+import errno
+import socket
+import struct
+import sys
+from contextlib import ExitStack
+
+from .transportProperties import PreferenceLevel
+
+
+def checksum_mode(address, properties, *, native_multicast=False, listener=False):
+    """Decide on a resolved UDP address, not just an AF_INET6 socket family."""
+    ip = ipaddress.ip_address(address)
+    if ip.version == 6 and ip.ipv4_mapped is None:
+        if properties.get("fullChecksumRecv") is PreferenceLevel.PROHIBIT:
+            raise OSError(errno.ENOTSUP, "Ordinary IPv6 UDP always requires checksum coverage")
+        return "native-ipv6"
+    if not listener and properties.get("direction") == "Unidirectional Send":
+        return "send-only"
+    if (properties.get("fullChecksumRecv") is not PreferenceLevel.REQUIRE
+            and properties.get("recvChecksumLen") == 0):
+        return "unchecked-permitted"
+    if sys.platform == "linux" and not native_multicast:
+        return "kernel-filter"
+    raise OSError(errno.ENOTSUP, "Cannot guarantee IPv4 UDP receive checksum coverage on this backend")
+
+
+def _require_udp_checksum(sock):
+    """Linux filters UDP sockets after checksum validation, before pulling the UDP header."""
+    import ctypes
+
+    # struct sock_filter / sock_fprog (linux/filter.h). A zero wire
+    # checksum means omitted. Nonzero fields are validated by the UDP stack.
+    instructions = ctypes.create_string_buffer(b"".join(
+        struct.pack("=HBBI", *insn) for insn in (
+            (0x28, 0, 0, 6),           # load halfword at UDP checksum offset
+            (0x15, 0, 1, 0),           # zero -> discard; nonzero -> accept
+            (0x06, 0, 0, 0),
+            (0x06, 0, 0, 0xffffffff),
+        )
+    ))
+    program = struct.pack("@HP", 4, ctypes.addressof(instructions))
+    option = getattr(socket, "SO_ATTACH_FILTER", None)
+    if option is None:
+        # asm-generic/socket.h; architectures with a different socket ABI
+        # must export the option rather than guessing its number.
+        if socket.SOL_SOCKET != 1:
+            raise OSError(errno.ENOTSUP, "SO_ATTACH_FILTER unavailable")
+        option = 26
+    sock.setsockopt(socket.SOL_SOCKET, option, program)
+
+
+async def open_udp_endpoint(loop, factory, mode, *, local_addr=None, remote_addr=None):
+    """Install ingress policy before bind: even already-queued packets matter."""
+    host = (remote_addr or local_addr)[0]
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)
+        if mode == "kernel-filter":
+            _require_udp_checksum(sock)
+        elif mode == "native-ipv6":
+            # Do not inherit a platform dual-stack default on wildcard binds.
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if local_addr is not None:
+            if local_addr[0] is None:
+                local_addr = ("::" if family == socket.AF_INET6 else "0.0.0.0", local_addr[1])
+            sock.bind(local_addr)
+        if remote_addr is not None:
+            await loop.sock_connect(sock, remote_addr)
+        return await loop.create_datagram_endpoint(factory, sock=sock)
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _enable_receive_ecn(sock):
+    if sock.family == socket.AF_INET:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+    elif sock.family == socket.AF_INET6:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVTCLASS, 1)
+        # A dual-stack listener may also receive IPv4 control messages.
+        try:
+            if not sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY):
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+        except (AttributeError, OSError):
+            pass
+    else:
+        raise NotImplementedError
+
+
+def _received_ecn(ancillary, flags):
+    if flags & socket.MSG_CTRUNC:
+        return None
+    for level, kind, value in ancillary:
+        if level == socket.IPPROTO_IP and kind in (
+            socket.IP_TOS, getattr(socket, "IP_RECVTOS", None)
+        ):
+            # Linux labels the byte IP_TOS; Darwin labels it IP_RECVTOS.
+            if len(value) == 1:
+                return value[0] & 3
+        elif level == socket.IPPROTO_IPV6 and kind == getattr(socket, "IPV6_TCLASS", None):
+            if len(value) == struct.calcsize("i"):
+                return struct.unpack("i", value)[0] & 3
+    return None
+
+
+def set_udp_reading(transport, *, paused):
+    try:
+        if paused:
+            transport.pause_reading()
+        else:
+            transport.resume_reading()
+    except NotImplementedError:
+        # Older CPython selector datagram transports inherit the abstract
+        # methods. Their fd is owned by asyncio, so public add/remove_reader
+        # cannot change its registration. Do not assume this on other loops.
+        from asyncio.selector_events import _SelectorDatagramTransport
+
+        if not isinstance(transport, _SelectorDatagramTransport):
+            raise
+        if transport.is_closing():
+            return
+        if paused:
+            transport._loop._remove_reader(transport._sock_fd)
+        else:
+            transport._add_reader(transport._sock_fd, transport._read_ready)
+
+
+def start_ecn_reader(loop, transport, protocol):
+    """Replace asyncio's recvfrom reader, or leave it unchanged if unsupported."""
+    if not hasattr(socket.socket, "recvmsg") or not hasattr(transport, "pause_reading"):
+        return None
+    sock = transport.get_extra_info("socket")
+    if sock is None or not hasattr(sock, "dup"):
+        return None
+    with ExitStack() as cleanup:
+        try:
+            # asyncio owns writes, and its fd cannot be passed to add_reader.
+            # Pause recvfrom so exactly one reader consumes each datagram.
+            reader = cleanup.enter_context(sock.dup())
+            _enable_receive_ecn(reader)
+            control_size = 2 * socket.CMSG_SPACE(struct.calcsize("i"))
+
+            def read_ready():
+                if transport.is_closing():
+                    return
+                try:
+                    data, ancillary, flags, addr = reader.recvmsg(65535, control_size)
+                except (BlockingIOError, InterruptedError):
+                    return
+                except OSError as error:
+                    protocol.error_received(error)
+                    return
+                protocol.datagram_received(data, addr, ecn=_received_ecn(ancillary, flags))
+
+            loop.add_reader(reader.fileno(), read_ready)
+            cleanup.callback(loop.remove_reader, reader.fileno())
+            set_udp_reading(transport, paused=True)
+        except (AttributeError, NotImplementedError, OSError):
+            return None
+        return cleanup.pop_all().close
+
+
+def _df_option(family):
+    if family == socket.AF_INET:
+        if sys.platform == "linux":
+            # Linux UAPI <linux/in.h>; not exported by all Python versions.
+            return (socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10),
+                    getattr(socket, "IP_PMTUDISC_DO", 2))
+        # Darwin <netinet/in.h> defines IP_DONTFRAG even when Python does not.
+        name = getattr(socket, "IP_DONTFRAG", 28 if sys.platform == "darwin" else None)
+        if name is not None:
+            return socket.IPPROTO_IP, name, 1
+    if family == socket.AF_INET6 and hasattr(socket, "IPV6_DONTFRAG"):
+        return socket.IPPROTO_IPV6, socket.IPV6_DONTFRAG, 1
+    raise NotImplementedError("No UDP source-fragmentation control on this platform")
+
+
+def _packet_family(sock, destination=None):
+    family = getattr(sock, "family", None)
+    if family == socket.AF_INET6:
+        host = (destination or sock.getpeername())[0]
+        if ipaddress.IPv6Address(host).ipv4_mapped is not None:
+            return socket.AF_INET
+    return family
+
+
+def send_with_controls(transport, data, destination=None, *, unfragmented=False, dscp=None):
+    sock = transport.get_extra_info("socket")
+    if sock is None or not hasattr(sock, "dup"):
+        raise NotImplementedError("This UDP transport cannot apply per-datagram socket controls")
+    # The duplicate shares the socket options, source port and route. Keep
+    # set/send/restore synchronous on its owning event loop, including for
+    # listener peers. DatagramTransport.sendto may buffer or swallow EMSGSIZE.
+    with sock.dup() as sender, ExitStack() as restore:
+        family = _packet_family(sender, destination)
+
+        def set_option(level, name, value):
+            previous = sender.getsockopt(level, name)
+            sender.setsockopt(level, name, value)
+            restore.callback(sender.setsockopt, level, name, previous)
+
+        if unfragmented:
+            set_option(*_df_option(family))
+        if dscp is not None:
+            level, name = ((socket.IPPROTO_IP, socket.IP_TOS) if family == socket.AF_INET
+                           else (socket.IPPROTO_IPV6, socket.IPV6_TCLASS))
+            set_option(level, name, (dscp << 2) | (sender.getsockopt(level, name) & 3))
+        if destination is None:
+            sender.send(data)
+        else:
+            sender.sendto(data, destination)
+
+
+def unfragmented_payload_limit(sock):
+    """Linux exposes PMTU on connected UDP sockets; 0 means no estimate."""
+    if sys.platform == "linux" and sock is not None:
+        try:
+            family = _packet_family(sock)
+            if family == socket.AF_INET:
+                mtu = sock.getsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU", 14))
+                options = sock.getsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, 40)
+                return max(0, min(65535, mtu) - 28 - len(options))
+            if family == socket.AF_INET6:
+                mtu = sock.getsockopt(socket.IPPROTO_IPV6, getattr(socket, "IPV6_MTU", 24))
+                return max(0, min(65507, mtu - 48))
+        except OSError:
+            pass
+    return 0

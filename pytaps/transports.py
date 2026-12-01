@@ -2,12 +2,16 @@ import asyncio
 import ipaddress
 import socket
 import ssl
-from contextlib import asynccontextmanager
+import time
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
 from .message import MessageContext
+from .rate_limit import PayloadRateWindow
+from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
     get_protocol_capabilities,
@@ -31,9 +35,11 @@ try:
         DatagramFrameReceived,
         HandshakeCompleted,
         StopSendingReceived,
+        StreamDataReceived,
         StreamReset,
     )
     from aioquic.quic.packet import pull_quic_header
+    from .quic_probes import send_standby_responses
 except ImportError:
     Buffer = None
     aioquic_serve = None
@@ -45,6 +51,7 @@ except ImportError:
     DatagramFrameReceived = None
     HandshakeCompleted = None
     StopSendingReceived = None
+    StreamDataReceived = None
     StreamReset = None
     pull_quic_header = None
 
@@ -94,12 +101,6 @@ def _address_for_socket_family(address, family):
     return (host, address[1])
 
 
-def _address_for_aioquic(address, family):
-    if address is None or family != socket.AF_INET:
-        return address
-    return (f"::ffff:{address[0]}", address[1], 0, 0)
-
-
 class QuicStreamError(ConnectionError):
     def __init__(self, stream_id, error_code, operation):
         self.stream_id = stream_id
@@ -146,21 +147,17 @@ class _QuicMigrationTransport:
 
 
 class _QuicMigrationProtocol(asyncio.DatagramProtocol):
-    def __init__(self, association, token, family):
+    def __init__(self, association, token):
         self.association = association
         self.token = token
-        self.family = family
         self.transport = None
 
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data, addr):
-        self.association.migration_datagram_received(
-            self.token,
-            data,
-            _address_for_aioquic(addr, self.family),
-        )
+        # Use the same native sockaddr as the family-specific initial socket.
+        self.association.migration_datagram_received(self.token, data, addr)
 
     def error_received(self, error):
         self.association.migration_transport_error(self.token, error)
@@ -213,6 +210,8 @@ def _load_quic_identity(configuration, certificate, private_key=None):
 def _build_quic_configuration(owner, *, is_client):
     _require_aioquic()
     security_parameters = getattr(owner, "security_parameters", None)
+    if security_parameters and "quic" not in security_parameters.eligible_protocols(quic_available=True):
+        raise ValueError("Security Parameters do not permit QUIC with TLS 1.3")
     configuration = QuicConfiguration(
         is_client=is_client,
         alpn_protocols=(
@@ -224,6 +223,13 @@ def _build_quic_configuration(owner, *, is_client):
     )
 
     if security_parameters:
+        if security_parameters.cipher_suites is not None:
+            from aioquic.tls import CipherSuite
+
+            configuration.cipher_suites = [
+                CipherSuite[name.removeprefix("TLS_")]
+                for name in security_parameters.quic_cipher_names()
+            ]
         if security_parameters.identity:
             _load_quic_identity(
                 configuration,
@@ -253,17 +259,9 @@ def _build_quic_configuration(owner, *, is_client):
         configuration._pytaps_pinned_server_certificates = list(
             security_parameters.pinned_server_certificates
         )
-        configuration._pytaps_security_algorithms = list(
-            security_parameters.security_algorithms
-        )
         configuration._pytaps_allowed_security_protocols = list(
             security_parameters.allowed_security_protocols
         )
-        configuration._pytaps_pre_shared_key = security_parameters.pre_shared_key
-        configuration._pytaps_private_key_callback_handle = (
-            security_parameters.private_key_callback_handle
-        )
-        configuration._pytaps_cipher_suites = security_parameters.cipher_suites
         configuration._pytaps_session_cache_capacity = (
             security_parameters.session_cache_capacity
         )
@@ -333,6 +331,18 @@ class PytapsQuicProtocol(
             received_on=transport_token,
         )
 
+    def transmit(self):
+        if not self._quic._is_client and len(self._quic._network_paths) > 1:
+            send_standby_responses(self._quic, self._transport, self._loop.time())
+        pending = self._quic._datagrams_pending
+        queued = len(pending)
+        super().transmit()
+        if queued and len(pending) < queued:
+            channel = self.association.datagram_transport
+            if channel is not None and not pending:
+                channel._datagram_queue_drained()
+            self.association._wake_transport_waiters()
+
     def connection_lost(self, exc):
         super().connection_lost(exc)
         if exc is not None:
@@ -340,6 +350,10 @@ class PytapsQuicProtocol(
 
     def quic_event_received(self, event):
         super().quic_event_received(event)
+        if StreamDataReceived is not None and isinstance(event, StreamDataReceived) and event.end_stream:
+            # aioquic also feeds EOF on association teardown, even without
+            # STREAM FIN. Remember only real FIN, including before Accept.
+            self._stream_readers[event.stream_id]._pytaps_received_fin = True
         if (
             DatagramFrameReceived is not None
             and isinstance(event, DatagramFrameReceived)
@@ -514,12 +528,15 @@ class QuicAssociationManager:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def transport_state_changed(self):
+        self._wake_transport_waiters()
+        self._record_quic_performance()
+
+    def _wake_transport_waiters(self):
         waiters = tuple(self._transport_state_waiters)
         self._transport_state_waiters.clear()
         for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
-        self._record_quic_performance()
 
     def _new_transport_state_waiter(self):
         waiter = self.loop.create_future()
@@ -1124,7 +1141,6 @@ class QuicAssociationManager:
                 migration_protocol = _QuicMigrationProtocol(
                     self,
                     token,
-                    family,
                 )
                 raw_transport, _ = await self.loop.create_datagram_endpoint(
                     lambda: migration_protocol,
@@ -1292,6 +1308,10 @@ class QuicAssociationManager:
         allowed_security_protocols = ()
         cipher_suites = None
         if security_parameters is not None:
+            # Resumed handshakes do not carry the certificate chain needed
+            # for a fresh application trust decision.
+            if security_parameters.trust_verification_callback is not None:
+                return None
             pinned_certificates = tuple(
                 sorted(
                     digest.hex()
@@ -1579,7 +1599,30 @@ class QuicAssociationManager:
             for stream_id in self.streams_by_id
         )
 
-    async def write_stream_data(self, transport, data):
+    def _stream_write_limit(self, transport):
+        limit = self.stream_write_buffer_high_water
+        group = transport.connection.connection_group
+        if group is None or len(self.stream_transports) < 2:
+            return limit
+        quic = self.protocol._quic
+        contenders = [transport.connection]
+        for other in self.stream_transports:
+            if (other is transport or other.connection.connection_group is not group
+                    or other.raw_closed or not other._send_tasks):
+                continue
+            stream = quic._streams.get(other.stream_id)
+            if (stream is not None and not stream.is_blocked
+                    and stream.sender.highest_offset < stream.max_stream_data_remote):
+                contenders.append(other.connection)
+        if len(contenders) == 1:
+            return limit
+        # aioquic rotates already-buffered streams at packetization. Bound
+        # their unacknowledged bytes against the *same* congestion window so
+        # group weights survive that rotation. No cap for an idle sibling.
+        window = min(quic._loss.congestion_window, self.association_write_buffer_high_water)
+        return group._capacity_budget(transport.connection, contenders, window, limit)
+
+    async def write_stream_data(self, transport, data, message_context=None, *, payload_size=None):
         if (
             self.stream_write_buffer_high_water <= 0
             or self.association_write_buffer_high_water <= 0
@@ -1589,20 +1632,23 @@ class QuicAssociationManager:
             )
         data = memoryview(bytes(data))
         offset = 0
-        while offset < len(data):
-            queued = False
-            waiter = None
+        while True:
             async with self._write_budget_lock:
                 self._ensure_operational()
-                if transport.raw_closed:
+                if transport.raw_closed or transport.connection._is_terminal():
                     raise ConnectionError("The QUIC stream is closed")
+                # Once any prefix has been committed, finish the message in
+                # order even if its lifetime expires between rate windows.
+                lifetime = transport._remaining_lifetime(message_context) if not offset else None
+                if lifetime is not None and lifetime <= 0:
+                    return False
                 stream_buffered = self._stream_buffered_bytes(
                     transport.stream_id
                 )
                 association_buffered = self._association_buffered_bytes()
                 stream_budget = max(
                     0,
-                    self.stream_write_buffer_high_water - stream_buffered,
+                    self._stream_write_limit(transport) - stream_buffered,
                 )
                 association_budget = max(
                     0,
@@ -1611,18 +1657,25 @@ class QuicAssociationManager:
                         - association_buffered
                     ),
                 )
-                chunk_length = min(
-                    len(data) - offset,
-                    stream_budget,
-                    association_budget,
-                )
-                if chunk_length:
+                now = self.loop.time()
+                if transport.framer_stack is None:
+                    allowance, delay = transport._send_window.allowance(now, len(data) - offset)
+                else:
+                    # Admit the original Send once, before its first encoded byte. Subsequent
+                    # chunks and out-of-band Framer writes obey QUIC credit, not a second rate cap.
+                    delay = transport._framed_send_delay(payload_size) if not offset and message_context is not None else 0
+                    allowance = 0 if delay else len(data) - offset
+                chunk_length = min(allowance, stream_budget, association_budget)
+                if chunk_length or (not data and (transport.framer_stack is None or not delay)):
                     transport.writer.write(
                         data[offset : offset + chunk_length]
                     )
+                    if transport.framer_stack is None:
+                        transport._send_window.record(now, chunk_length)
+                    elif not offset and message_context is not None:
+                        transport._send_window.record(now, payload_size or 0)
                     self.protocol.transmit()
                     offset += chunk_length
-                    queued = True
                     stream_buffered = self._stream_buffered_bytes(
                         transport.stream_id
                     )
@@ -1637,14 +1690,19 @@ class QuicAssociationManager:
                         self.max_observed_association_buffered_bytes,
                         association_buffered,
                     )
+                    if offset == len(data):
+                        return True
+                    continue
+                if allowance:
+                    wait = self._wait_for_transport_state_change(self._new_transport_state_waiter())
                 else:
-                    waiter = self._new_transport_state_waiter()
-            if not queued:
-                await self._wait_for_transport_state_change(waiter)
-
-        if not data:
-            self._ensure_operational()
-            transport.writer.write(b"")
+                    wait = transport._rate_changed.wait()
+            if lifetime is not None:
+                delay = lifetime if delay is None else min(delay, lifetime)
+            try:
+                await asyncio.wait_for(wait, delay)
+            except asyncio.TimeoutError:
+                pass  # Recompute credit, the current rate, and the message deadline.
 
     def _attach_connection(self, connection, *, from_peer=False):
         if self.anchor_connection is None:
@@ -1813,7 +1871,7 @@ class QuicAssociationManager:
                 else None
             )
             session_ticket = None
-            if use_session_ticket:
+            if use_session_ticket and self._session_ticket_key is not None:
                 session_ticket = (
                     connection.connection_context
                     .take_quic_client_session_ticket(
@@ -1963,9 +2021,9 @@ class QuicAssociationManager:
         transport,
         entry,
     ):
-        context = connection._apply_message_defaults(
-            deepcopy(entry["context"])
-        )
+        # Validate 0-RTT against this candidate before it becomes the selected stack.
+        details = get_protocol_capabilities("quic", connection.transport_properties)
+        context = connection._apply_message_defaults(deepcopy(entry["context"]), protocol_details=details)
         context = transport._coerce_message_context(
             context,
             end_of_message=entry["end_of_message"],
@@ -1973,19 +2031,24 @@ class QuicAssociationManager:
         validation_error = connection._validate_message_context(
             entry["data"],
             context,
+            protocol_details=details,
         )
         if validation_error is not None:
             return False
         context.is_early_data = True
         await transport._start_framers()
+        # A group property can change while the early-capable candidate is
+        # opening. Defer the Send to its committed (rate-limited) channel.
+        if connection.transport_properties.get("maxSendRate") != "Unlimited":
+            return False
         self.early_data_attempted = True
         self._current_early_data_attempted = True
-        await transport.write_before_ready(
+        result = await transport.write_before_ready(
             entry["data"],
             context,
             entry["end_of_message"],
         )
-        return True
+        return result is not False
 
     def _complete_replayable_early_message(
         self,
@@ -2097,6 +2160,9 @@ class QuicAssociationManager:
             connection,
             local_endpoint=local_endpoint,
             remote_endpoint=remote_endpoint,
+            # A rejected early stream may have to be replayed on another
+            # association. Start capped payloads only on the committed stream.
+            allow_early_data=connection.transport_properties.get("maxSendRate") == "Unlimited",
         )
         local_endpoint, remote_endpoint = self._resolved_endpoints_from_protocol(
             local_endpoint,
@@ -2338,6 +2404,7 @@ class QuicAssociationManager:
             connection,
             local_endpoint=local_endpoint,
             remote_endpoint=remote_endpoint,
+            allow_early_data=connection.transport_properties.get("maxSendRate") == "Unlimited",
         )
         if early_data_available and not self.supports_datagrams:
             await self.complete_handshake(connection)
@@ -2477,7 +2544,7 @@ class QuicAssociationManager:
             ),
         )
 
-    async def send_datagram(self, data):
+    async def send_datagram(self, transport, data, context):
         self._ensure_operational()
         if not self.supports_datagrams:
             raise RuntimeError(
@@ -2493,13 +2560,38 @@ class QuicAssociationManager:
             waiter = None
             async with self._write_budget_lock:
                 self._ensure_operational()
+                if transport.raw_closed:
+                    raise ConnectionError("The QUIC datagram channel is closed")
+                if context is not None and context.is_expired():
+                    return False
+                delay = transport._send_window.whole_payload_delay(self.loop.time(), len(data))
                 pending = self.protocol._quic._datagrams_pending
-                if len(pending) < QUIC_DATAGRAM_QUEUE_LIMIT:
+                if delay:
+                    wait = transport._rate_changed.wait()
+                elif len(pending) < QUIC_DATAGRAM_QUEUE_LIMIT and (
+                    transport._send_window.byte_limit is None or not pending
+                ):
+                    # A capped channel allows only one unsent provider frame.
+                    # Start its window at packetization, not before a possible
+                    # congestion wait that could otherwise release a burst.
                     self.protocol._quic.send_datagram_frame(data)
+                    if transport._send_window.byte_limit is not None:
+                        transport._pending_rate_charge = len(data)
                     self.protocol.transmit()
-                    return
-                waiter = self._new_transport_state_waiter()
-            await self._wait_for_transport_state_change(waiter)
+                    return True
+                else:
+                    wait = waiter = self._new_transport_state_waiter()
+                    delay = None
+            if context is not None and context.lifetime is not None:
+                remaining = context.created_at + context.lifetime - time.monotonic()
+                delay = remaining if delay is None else min(delay, remaining)
+            try:
+                await asyncio.wait_for(wait, delay)
+            except asyncio.TimeoutError:
+                pass  # Recheck the live rate, provider capacity and message lifetime.
+            finally:
+                if waiter is not None:
+                    self._transport_state_waiters.discard(waiter)
 
     def datagram_received(self, data, *, is_early_data=False):
         if self._terminated or self._closing:
@@ -2810,6 +2902,7 @@ class TransportLayer(asyncio.Protocol):
         self.at_eof = False
 
         self.framer_buffer = []
+        self._framer_eof_task = None
         self.framer_stack = (
             FramerStack(connection, connection.framers, self)
             if connection.framers
@@ -2821,6 +2914,7 @@ class TransportLayer(asyncio.Protocol):
         self.current_message_context = None
         self._current_message_was_partial = False
         self._open_task = None
+        self._open_error = None
         self._send_tasks = set()
 
     def _new_message_context(self, *, end_of_message=True):
@@ -2883,6 +2977,26 @@ class TransportLayer(asyncio.Protocol):
                 waiter.set_result(None)
                 return
 
+    def _decoded_queue_full(self):
+        return False
+
+    def _enqueue_decoded(self, data, context, end_of_message):
+        self.framer_buffer.append((data, context, end_of_message))
+        self._wake_receive_waiter()
+
+    async def receive_for_waiter(self, minimum, maximum, waiter):
+        # Charge and deliver in the caller's task: cancellation cannot leave
+        # a separately scheduled reader consuming the next caller's data.
+        async with self._receive_lock:
+            try:
+                await self.read(minimum, maximum, waiter=waiter)
+            except Exception as error:
+                if not waiter.done():
+                    context = self.framer_buffer[0][1] if self.framer_buffer else self.current_message_context
+                    self.connection._report_receive_error(context, error)
+                    raise
+            return waiter.result()
+
     async def _feed_framer(self, data, context, end_of_message):
         try:
             await self.framer_stack.feed_received(
@@ -2921,12 +3035,11 @@ class TransportLayer(asyncio.Protocol):
 
     async def wait_open(self):
         while self._open_task is None:
+            if self._open_error is not None:
+                await self._wait_for_raw_close()
+                raise self._open_error
             await asyncio.sleep(0)
         return await self._open_task
-
-    def _set_open_error(self, error):
-        self._open_task = self.loop.create_future()
-        self._open_task.set_exception(error)
 
     async def _stop_framers(self):
         if self.framer_stack is not None:
@@ -3085,6 +3198,12 @@ class TransportLayer(asyncio.Protocol):
         if max_length == -1:
             max_length = float("inf")
         while not self.framer_buffer:
+            if self._framer_eof_task is not None:
+                await asyncio.shield(self._framer_eof_task)
+                if not self.framer_buffer:
+                    self.connection._received_final_message = True
+                    raise EOFError("The framed stream has reached EOF")
+                break
             await self.await_data()
 
         data, context, end_of_message = self.framer_buffer.pop(0)
@@ -3182,12 +3301,22 @@ class TransportLayer(asyncio.Protocol):
             )
             return
         try:
-            await self.write(
+            write = self.write(
                 data,
                 message_context,
                 end_of_message,
                 send_call_id=send_call_id,
             )
+            if getattr(message_context, "_pytaps_partial_datagram", False) and message_context.lifetime is not None:
+                remaining = message_context.created_at + message_context.lifetime - time.monotonic()
+                try:
+                    await asyncio.wait_for(write, max(0, remaining))
+                except asyncio.TimeoutError:
+                    if not message_context.is_expired():
+                        raise
+                    self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
+            else:
+                await write
         except Exception as exc:
             self.connection._queue_send_event(
                 "send_error",
@@ -3210,12 +3339,19 @@ class TransportLayer(asyncio.Protocol):
                    max_length):
         pass
 
+    def _admit_stream_prefix(self, wanted):
+        return wanted, None
+
+    def _consume_stream_prefix(self, size):
+        pass
+
     async def _read_stream_buffer(self, min_incomplete_length, max_length):
         if max_length == -1:
             max_length = float("inf")
         while True:
-            available = len(self.recv_buffer) if self.recv_buffer is not None else 0
-            if self.at_eof:
+            buffered = len(self.recv_buffer) if self.recv_buffer is not None else 0
+            available, delay = self._admit_stream_prefix(min(buffered, max_length))
+            if self.at_eof and available == buffered:
                 if available == 0:
                     if (
                         self.current_message_context is not None
@@ -3228,27 +3364,33 @@ class TransportLayer(asyncio.Protocol):
                             b"",
                             context,
                         )
-                        self.connection._received_final_message = True
                         self.current_message_context = None
                         self._current_message_was_partial = False
                         return
+                    self.connection._received_final_message = True
                     raise EOFError("The stream has reached EOF")
                 break
-            if (
+            if available and (
                 min_incomplete_length != float("inf")
                 and available >= min_incomplete_length
             ):
                 break
             if max_length != float("inf") and available >= max_length:
                 break
-            await self.await_data()
+            timer = None if delay is None else self.loop.call_later(delay, self._wake_receive_waiter)
+            try:
+                await self.await_data()
+            finally:
+                if timer is not None:
+                    timer.cancel()
 
-        if max_length == float("inf") or available <= max_length:
+        self._consume_stream_prefix(available)
+        if available == buffered:
             data = self.recv_buffer
             self.recv_buffer = None
         else:
-            data = self.recv_buffer[:max_length]
-            self.recv_buffer = self.recv_buffer[max_length:]
+            data = self.recv_buffer[:available]
+            self.recv_buffer = self.recv_buffer[available:]
 
         if self.current_message_context is None:
             self.current_message_context = self._new_message_context(
@@ -3264,7 +3406,6 @@ class TransportLayer(asyncio.Protocol):
                 self.connection._deliver_received_partial(data, context)
             else:
                 self.connection._deliver_received(data, context)
-            self.connection._received_final_message = True
             self.current_message_context = None
             self._current_message_was_partial = False
             return
@@ -3273,7 +3414,11 @@ class TransportLayer(asyncio.Protocol):
         self.connection._deliver_received_partial(data, context)
 
     async def close(self):
-        pass
+        logger.info("Closing connection.")
+        await self._stop_framers()
+        await self._close_raw()
+        await self._wait_for_raw_close()
+        self.connection._report_closed()
 
     """ ASYNCIO function that gets called when EOF is received
     """
@@ -3288,7 +3433,7 @@ class TransportLayer(asyncio.Protocol):
         else:
             self.current_message_context.end_of_message = True
         if self.framer_stack is not None:
-            self.loop.create_task(self.framer_stack.mark_end_of_stream())
+            self._framer_eof_task = self.loop.create_task(self.framer_stack.mark_end_of_stream())
         for waiter in self.waiters:
             if not waiter.done():
                 waiter.set_result(None)
@@ -3299,22 +3444,25 @@ class TransportLayer(asyncio.Protocol):
     """
 
     def error_received(self, err):
-        if type(err) is ConnectionRefusedError:
+        if isinstance(err, ConnectionRefusedError) and self._owns_connection_events():
             logger.warning("Connection Error occurred.")
             self.connection._report_connection_error(err)
+            if self.transport is not None:
+                self.transport.close()
             return
 
-    """ ASYNCIO function that gets called when the connection
-        is lost
-    """
+    def _owns_connection_events(self):
+        if not self.connection.active:
+            return True
+        return (
+            self.connection.state is not ConnectionState.ESTABLISHING
+            and self.connection.transports[:1] == [self]
+        )
 
     def connection_lost(self, exc):
         if not self._raw_close_waiter.done():
             self._raw_close_waiter.set_result(None)
-        if (
-            self.connection.active
-            and self.connection.state is ConnectionState.ESTABLISHING
-        ):
+        if not self._owns_connection_events():
             return
         receive_reason = exc or ConnectionError(
             "Receive terminated before the current message completed"
@@ -3354,7 +3502,7 @@ class TransportLayer(asyncio.Protocol):
             return
         self._report_connection_lost(exc)
 
-    async def passive_open(self, transport):
+    async def passive_open(self, transport, listener=None):
         self.transport = transport
         get_extra_info = getattr(transport, "get_extra_info", None)
         peername = (
@@ -3381,16 +3529,241 @@ class TransportLayer(asyncio.Protocol):
                 remote_port=self.remote_endpoint.port,
             )
         await self._start_framers()
-        self._select_transport()
-        self._commit_candidate()
-        if hasattr(self.connection._originating_preconnection, "_deliver_connection"):
-            self.connection._originating_preconnection._deliver_connection(self.connection)
+        if not self.finish_passive_open(listener):
+            await self._stop_framers()
+            await self._close_raw()
+
+    def finish_passive_open(self, listener):
+        try:
+            self._select_transport()
+            self._commit_candidate()
+        except Exception as error:
+            if listener is None:
+                raise
+            self.connection._report_connection_error(error)
+            return False
+        if listener is not None:
+            return listener._deliver_connection(self.connection)
+        self.connection._mark_passive_ready()
+        return True
+
+
+class DatagramSendTransport(TransportLayer):
+    """Whole-payload send window, owned by a single Connection."""
+    def __init__(self, connection, local_endpoint=None, remote_endpoint=None):
+        super().__init__(connection, local_endpoint, remote_endpoint)
+        self._send_window = PayloadRateWindow()
+        self._rate_changed = asyncio.Event()
+
+    def _wake_datagram_writers(self):
+        self._rate_changed.set()
+        self._rate_changed = asyncio.Event()
+
+    def _apply_datagram_send_rate(self):
+        rate = self.connection.transport_properties.get("maxSendRate")
+        if self._send_window.configure(rate):
+            self._wake_datagram_writers()
+        self._record_property_effect("maxSendRate", "disabled" if rate == "Unlimited" else "applied:datagram-window")
+
+    async def _wait_for_send_change(self, delay, context):
+        if context.lifetime is not None:
+            delay = min(delay, context.created_at + context.lifetime - time.monotonic())
+        try:
+            await asyncio.wait_for(self._rate_changed.wait(), delay)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _wait_for_send_budget(self, size, context):
+        while True:
+            if self.connection._is_terminal() or self._raw_close_waiter.done():
+                raise ConnectionError("Datagram connection closed before write completed")
+            if context.is_expired():
+                return False
+            if size is None and self._send_window.byte_limit is not None:
+                raise TypeError("maxSendRate requires a byte payload for a framed Send")
+            delay = self._send_window.whole_payload_delay(self.loop.time(), size or 0)
+            if not delay:
+                return True
+            await self._wait_for_send_change(delay, context)
+
+    async def _prepare_udp_send(self, data, context, end_of_message):
+        if isinstance(data, str):
+            data = data.encode()
+        if self.framer_stack is not None:
+            if isinstance(data, (bytearray, memoryview)):
+                data = bytes(data)
+            size = len(data) if isinstance(data, bytes) else None
+            if not await self._wait_for_send_budget(size, context):
+                return None
+            data = await self._frame_outbound(data, context, end_of_message)
+            if isinstance(data, str):
+                data = data.encode()
+        if not isinstance(data, bytes):
+            data = bytes(memoryview(data))
+        if len(data) > 65507:
+            raise ValueError("UDP Message exceeds sendMsgMaxLen")
+        return data, size if self.framer_stack is not None else len(data)
+
+
+class DatagramTransport(DatagramSendTransport):
+    """Whole-message budgets and bounded, cancellation-safe unframed delivery."""
+
+    RECEIVE_QUEUE_BYTES = 1024 * 1024
+    RECEIVE_QUEUE_DATAGRAMS = 1024
+
+    def __init__(self, connection, local_endpoint=None, remote_endpoint=None):
+        super().__init__(connection, local_endpoint, remote_endpoint)
+        self._recv_window = PayloadRateWindow()
+        self._queued_receive_bytes = 0
+        self.receive_queue_drops = 0 if self.framer_stack is None else None
+
+    def _apply_datagram_rates(self):
+        self._apply_datagram_send_rate()
+        recv_rate = self.connection.transport_properties.get("maxRecvRate")
+        if self._recv_window.configure(recv_rate):
+            self._wake_receive_waiter()
+        self._record_property_effect("maxRecvRate", "disabled" if recv_rate == "Unlimited" else "applied:delivery-window")
+
+    def _receive_queue_full(self, size):
+        if self.receive_queue_drops is not None and (
+            self._queued_receive_bytes + size > self.RECEIVE_QUEUE_BYTES
+            or (self.recv_buffer is not None and len(self.recv_buffer) >= self.RECEIVE_QUEUE_DATAGRAMS)
+        ):
+            self.receive_queue_drops += 1
+            return True
+        return False
+
+    def _enqueue_datagram(self, data, context):
+        if self.recv_buffer is None:
+            self.recv_buffer = deque()
+            self._wake_receive_waiter()
+        self.recv_buffer.append((data, context))
+        self._queued_receive_bytes += len(data)
+
+    def _clear_datagrams(self):
+        self.recv_buffer = None
+        self._queued_receive_bytes = 0
+        self._wake_receive_waiter()
+
+    def _pop_datagram(self):
+        data, _ = self.recv_buffer.popleft()
+        self._queued_receive_bytes -= len(data)
+        if not self.recv_buffer:
+            self.recv_buffer = None
+
+    async def read(self, min_incomplete_length, max_length, *, waiter=None):
+        if max_length == -1:
+            max_length = float("inf")
+        if self.framer_stack is not None:
+            await self._read_framed_message(
+                min_incomplete_length,
+                max_length,
+            )
+            return
+        while True:
+            if waiter is not None and waiter.done():
+                return
+            if self.connection._is_terminal() or self._raw_close_waiter.done():
+                raise ConnectionError("Datagram channel closed before Receive completed")
+            if self.recv_buffer is None:
+                await self.await_data()
+                continue
+            data, context = self.recv_buffer[0]
+            now = self.loop.time()
+            try:
+                size, delay = self._recv_window.message_delivery(now, len(data), min_incomplete_length, max_length)
+            except ValueError:
+                self._pop_datagram()
+                self.current_message_context = context
+                raise
+            if not delay:
+                break
+            timer = self.loop.call_later(delay, self._wake_receive_waiter)
+            try:
+                await self.await_data()
+            finally:
+                timer.cancel()
+
+        # No await between charging, consuming bytes, and completing the Receive.
+        self._recv_window.record(now, size)
+        was_partial = getattr(context, "_pytaps_partial_delivery", False)
+        if size < len(data):
+            delivered = data[:size]
+            self.recv_buffer[0] = (data[size:], context)
+            self._queued_receive_bytes -= size
+            context.end_of_message = False
+            setattr(context, "_pytaps_partial_delivery", True)
+            self.connection._deliver_received_partial(delivered, context)
+            return
+        self._pop_datagram()
+        context.end_of_message = True
+        if was_partial:
+            self.connection._deliver_received_partial(data, context)
         else:
-            self.connection._mark_passive_ready()
-        return
+            self.connection._deliver_received(data, context)
 
 
-class UdpTransport(TransportLayer):
+class FramedPayloadReceiver:
+    """Deliver decoded payload using the caller's receive window, not encoded sizes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._decoded_bytes = 0
+        self._partial_frame = False
+
+    async def _read_decoded(self, minimum, maximum, waiter, *, at_eof=None, on_consume=None):
+        if maximum == -1:
+            maximum = float("inf")
+        while waiter is None or not waiter.done():
+            if self.connection._is_terminal():
+                raise ConnectionError("Connection closed before framed Receive completed")
+            if not self.framer_buffer:
+                if at_eof is not None and at_eof():
+                    self.connection._received_final_message = True
+                    raise EOFError("The framed stream has reached EOF")
+                await self.await_data()
+                continue
+            data, context, eom = self.framer_buffer[0]
+            now = self.loop.time()
+            if self._recv_window.byte_limit is not None:
+                if not isinstance(data, (bytes, memoryview)):
+                    raise TypeError("maxRecvRate requires a decoded byte payload")
+                size, delay = self._recv_window.message_delivery(now, len(data), minimum, maximum)
+                if delay:
+                    timer = self.loop.call_later(delay, self._wake_receive_waiter)
+                    try:
+                        await self.await_data()
+                    finally:
+                        timer.cancel()
+                    continue
+            else:
+                size = min(len(data), maximum) if hasattr(data, "__getitem__") and hasattr(data, "__len__") else None
+
+            # No suspension between budget charge, dequeue and delivery to this caller.
+            if isinstance(data, (bytes, memoryview)):
+                self._recv_window.record(now, size)
+                self._decoded_bytes -= size
+            partial = self._partial_frame
+            if size is not None and size < len(data):
+                tail = memoryview(data)[size:] if isinstance(data, bytes) else data[size:]
+                self.framer_buffer[0] = (tail, context, eom)
+                data, eom = data[:size], False
+            else:
+                self.framer_buffer.pop(0)
+            self._partial_frame = not eom
+            if isinstance(data, memoryview):
+                data = bytes(data)
+            context.end_of_message = eom
+            if on_consume is not None:
+                on_consume()
+            if not eom or partial:
+                self.connection._deliver_received_partial(data, context)
+            else:
+                self.connection._deliver_received(data, context)
+            return
+
+
+class UdpTransport(FramedPayloadReceiver, DatagramTransport):
     def __init__(
         self,
         connection,
@@ -3401,9 +3774,78 @@ class UdpTransport(TransportLayer):
     ):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self.protocol_name = protocol_name
+        self._stop_ecn_reader = None
+        self.checksum_mode = None
+        self._wire_queue = deque()
+        self._wire_bytes = 0
+        self._decoder = None
+        self._input_closed = False
+        self.receive_queue_drops = 0
+
+    def _enqueue_decoded(self, data, context, end_of_message):
+        if self._input_closed or self.connection._is_terminal():
+            return
+        is_bytes = isinstance(data, (bytes, bytearray, memoryview))
+        size = memoryview(data).nbytes if is_bytes else 0
+        if (self._decoded_bytes + size > self.RECEIVE_QUEUE_BYTES
+                or len(self.framer_buffer) >= self.RECEIVE_QUEUE_DATAGRAMS):
+            self.receive_queue_drops += 1
+            return
+        self._decoded_bytes += size
+        super()._enqueue_decoded(bytes(data) if is_bytes else data, context, end_of_message)
+
+    async def read(self, min_incomplete_length, max_length, *, waiter=None):
+        if self.framer_stack is not None:
+            await self._read_decoded(min_incomplete_length, max_length, waiter)
+        else:
+            await super().read(min_incomplete_length, max_length, waiter=waiter)
+
+    async def _decode_datagrams(self):
+        try:
+            while self._wire_queue:
+                data, context = self._wire_queue[0]  # include the in-flight callback in the bound
+                limits = self.RECEIVE_QUEUE_BYTES, self.RECEIVE_QUEUE_DATAGRAMS
+                if self.framer_stack.input_exceeds_limits(*limits, extra_bytes=len(data), extra_items=1):
+                    self.receive_queue_drops += 1
+                else:
+                    await self._feed_framer(data, context, True)
+                    if self.framer_stack.input_exceeds_limits(*limits):
+                        await self._fail_from_framer(FramerFailed(BufferError("UDP Framer input limit exceeded")))
+                if self._input_closed:
+                    return
+                self._wire_queue.popleft()
+                self._wire_bytes -= len(data)
+        finally:
+            self._decoder = None
+
+    def _stop_decoder(self):
+        if self.framer_stack is None:
+            return
+        self._input_closed = True
+        if self._decoder is not None and self._decoder is not current_task_or_none():
+            self._decoder.cancel()
+        self._decoder = None
+        self._wire_queue.clear()
+        self._wire_bytes = 0
+        self.framer_stack.discard_input()
+        self.framer_buffer.clear()
+        self._decoded_bytes = 0
 
     def apply_connection_properties(self, *, strict_property=None):
+        self._apply_datagram_rates()
+        if self.checksum_mode is not None:
+            self.connection._protocol_capabilities["fullChecksumRecv"] = (
+                self.checksum_mode in {"native-ipv6", "kernel-filter"}
+            )
+            self._record_property_effect("recvChecksumLen", self.checksum_mode)
         self._apply_capacity_profile()
+
+    def message_size_limits(self):
+        return {
+            "singularTransmissionMsgMaxLen": unfragmented_payload_limit(self._transport_socket()),
+            "sendMsgMaxLen": 65507,
+            "recvMsgMaxLen": 65507,
+        }
 
     async def active_open(self, transport):
         self.transport = transport
@@ -3425,21 +3867,35 @@ class UdpTransport(TransportLayer):
         return
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
-        """ Sends udp data
-        """
+        """Send one whole UDP datagram."""
         logger.info("Writing UDP data to " +
                     str(self.remote_endpoint.address) +
                     ":" + str(self.remote_endpoint.port) +
                     ".")
-        if isinstance(data, str):
-            data = data.encode()
         try:
-            data = await self._frame_outbound(
-                data,
-                message_context,
-                end_of_message,
+            prepared = await self._prepare_udp_send(data, message_context, end_of_message)
+            if prepared is None:
+                self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
+                return
+            data, payload_size = prepared
+            unfragmented = message_context.no_fragmentation or message_context.no_segmentation
+            if self.framer_stack is not None and unfragmented:
+                limit = self.message_size_limits()["singularTransmissionMsgMaxLen"]
+                if limit and len(data) > limit:
+                    raise ValueError("Framed UDP Message exceeds singularTransmissionMsgMaxLen")
+            default = self.connection.transport_properties.get("connCapacityProfile")
+            profile = message_context.capacity_profile or default
+            # An initiating socket has its own default. Listener peers share
+            # one socket, so apply their non-default profile per datagram.
+            baseline = default if self.connection.active else "Default"
+            if not await self._wait_for_send_budget(payload_size, message_context):
+                self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
+                return
+            await self._write_raw(
+                data, unfragmented=unfragmented,
+                dscp=CAPACITY_PROFILE_DSCP[profile] if profile != baseline else None,
             )
-            await self._write_raw(data)
+            self._send_window.record(self.loop.time(), payload_size or 0)
         except InterruptedError:
             logger.warning("SendError occurred.")
             self.connection._queue_send_event(
@@ -3457,10 +3913,20 @@ class UdpTransport(TransportLayer):
         )
         return
 
-    async def _write_raw(self, data):
+    async def _write_raw(self, data, *, unfragmented=False, dscp=None):
         if isinstance(data, str):
             data = data.encode()
-        if self.connection.active:
+        # UDP has no transport segmentation. Either property needs one
+        # unfragmented datagram, including any bytes added by Framers.
+        # Some asyncio versions silently discard an empty sendto().
+        # Paced writes must not enter an asyncio write buffer and later burst
+        # together. The socket send is synchronous with budget admission/charge.
+        if self._send_window.byte_limit is not None or unfragmented or dscp is not None or not data:
+            if self.connection.active:
+                send_with_controls(self.transport, data, unfragmented=unfragmented, dscp=dscp)
+            else:
+                self.transport.send_with_controls(data, unfragmented=unfragmented, dscp=dscp)
+        elif self.connection.active:
             self.transport.sendto(data)
         else:
             self.transport.sendto(
@@ -3468,47 +3934,23 @@ class UdpTransport(TransportLayer):
                 (self.remote_endpoint.address, self.remote_endpoint.port),
             )
 
+    async def close(self):
+        self._stop_decoder()
+        await super().close()
+
     async def _close_raw(self):
+        self._stop_decoder()
+        self._clear_datagrams()
         if self.transport is not None:
             self.transport.close()
 
-    async def close(self):
-        logger.info("Closing connection.")
-        await self._stop_framers()
-        await self._close_raw()
-        await self._wait_for_raw_close()
-        self.connection._report_closed()
-
-    async def read(self, min_incomplete_length, max_length):
-        if max_length == -1:
-            max_length = float("inf")
-        if self.framer_stack is not None:
-            await self._read_framed_message(
-                min_incomplete_length,
-                max_length,
-            )
-            return
-        if self.recv_buffer is None:
-            await self.await_data()
-        data, context = self.recv_buffer[0]
-        was_partial = getattr(context, "_pytaps_partial_delivery", False)
-        if max_length != float("inf") and len(data) > max_length:
-            delivered = data[:max_length]
-            remaining = data[max_length:]
-            self.recv_buffer[0] = (remaining, context)
-            context.end_of_message = False
-            setattr(context, "_pytaps_partial_delivery", True)
-            self.connection._deliver_received_partial(delivered, context)
-            return
-        if len(self.recv_buffer) == 1:
-            self.recv_buffer = None
-        else:
-            self.recv_buffer.pop(0)
-        context.end_of_message = True
-        if was_partial:
-            self.connection._deliver_received_partial(data, context)
-        else:
-            self.connection._deliver_received(data, context)
+    def abort(self, reason):
+        self._stop_decoder()
+        self._clear_datagrams()
+        self._rate_changed.set()  # Listener peers do not get their own connection_lost callback.
+        if self.transport is None:
+            return self.close()
+        return getattr(self.transport, "abort", self.transport.close)()
 
     # Asyncio Callbacks
 
@@ -3522,45 +3964,59 @@ class UdpTransport(TransportLayer):
             self._open_task = self.loop.create_task(asyncio.sleep(0))
             return
 
+        self.transport = transport
         # Check if its an incoming or outgoing connection
         if self.connection.active:
+            # Python 3.11 registers recvfrom immediately AFTER connection_made.
+            # Replace it on the following turn, before publishing Ready.
+            self.loop.call_soon(self._start_udp_reader, transport)
             self._open_task = self.loop.create_task(self.active_open(transport))
         else:
             self._open_task = self.loop.create_task(self.passive_open(transport))
-            # Stub code for forcefully killing connection tasks
-            # Before establishment to the peer has been completed
-            """
-            for t in self.connection.transports:
-                if t != self:
-                    self.connection.transports.remove(t)
 
-            for t in self.connection.pending.keys():
-                if self.connection.pending[t] != self:
-                    print(self.connection.pending[t])
-                    print(t)
-                    t.cancel()"""
+    def _start_udp_reader(self, transport):
+        if self.transport is transport and not transport.is_closing():
+            self._stop_ecn_reader = start_ecn_reader(self.loop, transport, self)
 
     """ ASYNCIO function that gets called when a new datagram
         is received. It stores the datagram in the recv_buffer
     """
 
-    def datagram_received(self, data, addr):
+    def datagram_received(self, data, addr, *, ecn=None):
+        if self._input_closed or self.checksum_mode == "send-only" or self.connection._is_terminal():
+            return
+        if self.framer_stack is not None:
+            if (self._wire_bytes + len(data) > self.RECEIVE_QUEUE_BYTES
+                    or len(self._wire_queue) >= self.RECEIVE_QUEUE_DATAGRAMS):
+                self.receive_queue_drops += 1
+                return
+        elif self._receive_queue_full(len(data)):
+            return
         self.connection._mark_first_message()
         context = self._new_message_context(end_of_message=True)
         context.addr = addr
+        context.ecn = ecn
+        context.received_at = self.loop.time()
         self.current_message_context = context
         if self.framer_stack is not None:
-            self.loop.create_task(
-                self._feed_framer(data, context, True)
-            )
+            self._wire_queue.append((data, context))
+            self._wire_bytes += len(data)
+            if self._decoder is None:
+                self._decoder = self.loop.create_task(self._decode_datagrams())
             return
-        if self.recv_buffer is None:
-            self.recv_buffer = list()
-        self.recv_buffer.append((data, context))
-        self._wake_receive_waiter()
+        self._enqueue_datagram(data, context)
+
+    def connection_lost(self, exc):
+        self._stop_decoder()
+        self._rate_changed.set()
+        if self._stop_ecn_reader is not None:
+            self._stop_ecn_reader()
+            self._stop_ecn_reader = None
+        super().connection_lost(exc)
+        self._clear_datagrams()
 
 
-class MulticastSendTransport(TransportLayer):
+class MulticastSendTransport(DatagramSendTransport):
     def __init__(self, connection, local_endpoint=None, remote_endpoint=None):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self.protocol_name = "udp"
@@ -3568,6 +4024,9 @@ class MulticastSendTransport(TransportLayer):
         self.mctx_context = None
         self.publication = None
         self.async_publication = None
+
+    def apply_connection_properties(self, *, strict_property=None):
+        self._apply_datagram_send_rate()
 
     async def active_open(self, transport):
         _require_mctx_core()
@@ -3635,15 +4094,28 @@ class MulticastSendTransport(TransportLayer):
         self.connection._mark_ready()
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
-        if isinstance(data, str):
-            data = data.encode()
+        if message_context.no_fragmentation or message_context.no_segmentation:
+            raise NotImplementedError("The multicast publisher cannot disable source fragmentation")
         try:
-            data = await self._frame_outbound(
-                data,
-                message_context,
-                end_of_message,
-            )
-            report = await self._write_raw(data)
+            prepared = await self._prepare_udp_send(data, message_context, end_of_message)
+            if prepared is None:
+                self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
+                return
+            data, payload_size = prepared
+            retry_delay = 0.001
+            while await self._wait_for_send_budget(payload_size, message_context):
+                try:
+                    # Check the live cap, publish and charge with no intervening await.
+                    report = self.publication.send(data)
+                except BlockingIOError:
+                    await self._wait_for_send_change(retry_delay, message_context)
+                    retry_delay = min(0.05, 2 * retry_delay)
+                    continue
+                self._send_window.record(self.loop.time(), payload_size or 0)
+                break
+            else:
+                self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
+                return
         except InterruptedError:
             logger.warning("SendError occurred.")
             self.connection._queue_send_event(
@@ -3672,6 +4144,9 @@ class MulticastSendTransport(TransportLayer):
         return await self.async_publication.send(data)
 
     async def _close_raw(self):
+        if not self._raw_close_waiter.done():
+            self._raw_close_waiter.set_result(None)
+        self._wake_datagram_writers()
         if self.publication is not None:
             self.publication.remove()
         self.publication = None
@@ -3688,7 +4163,91 @@ class MulticastSendTransport(TransportLayer):
         raise RuntimeError("Multicast sender transports do not support receive().")
 
 
-class QuicTransport(TransportLayer):
+class StreamTransport(TransportLayer):
+    """Application-byte budgets belong to each stream, not its ConnectionGroup."""
+
+    def __init__(self, connection, local_endpoint=None, remote_endpoint=None):
+        super().__init__(connection, local_endpoint, remote_endpoint)
+        self._send_window = PayloadRateWindow()
+        self._recv_window = PayloadRateWindow()
+        self._recv_admitted = 0
+
+    def _apply_stream_rates(self):
+        properties = self.connection.transport_properties
+        rate = properties.get("maxSendRate")
+        if self._send_window.configure(rate):
+            self._wake_next_writer()
+        self._record_property_effect("maxSendRate", "disabled" if rate == "Unlimited" else "applied:payload-window")
+        recv_rate = properties.get("maxRecvRate")
+        if self._recv_window.configure(recv_rate):
+            if recv_rate == "Unlimited":
+                self._recv_admitted = 0
+            self._update_read_flow()
+            self._wake_receive_waiter()
+        effect = "applied:delivery-window" if self.framer_stack is not None else "applied:payload-window"
+        self._record_property_effect("maxRecvRate", "disabled" if recv_rate == "Unlimited" else effect)
+
+    def _admit_stream_prefix(self, wanted):
+        if self._recv_window.byte_limit is None:
+            return wanted, None
+        # A cancelled Receive must neither lose its prefix nor charge it
+        # twice. Only consumption removes bytes from the admitted prefix.
+        now = self.loop.time()
+        need = max(0, wanted - self._recv_admitted)
+        size, delay = self._recv_window.allowance(now, need) if need else (0, None)
+        self._recv_window.record(now, size)
+        self._recv_admitted += size
+        if size and size < need:
+            _, delay = self._recv_window.allowance(now, need - size)
+        self._update_read_flow()
+        return min(wanted, self._recv_admitted), delay
+
+    def _consume_stream_prefix(self, size):
+        self._recv_admitted = max(0, self._recv_admitted - size)
+
+
+class FramedStreamTransport(FramedPayloadReceiver, StreamTransport):
+    FRAMED_QUEUE_BYTES = 1024 * 1024
+    FRAMED_QUEUE_MESSAGES = 1024
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._discard_framed_input = False
+
+    def _decoded_queue_full(self):
+        return self._recv_window.byte_limit is not None and bool(self.framer_buffer)
+
+    def _enqueue_decoded(self, data, context, end_of_message):
+        if self._discard_framed_input or self.connection._is_terminal():
+            return
+        is_bytes = isinstance(data, (bytes, bytearray, memoryview))
+        size = memoryview(data).nbytes if is_bytes else 0
+        if self._recv_window.byte_limit is not None and (
+            self._decoded_bytes + size > self.FRAMED_QUEUE_BYTES
+            or len(self.framer_buffer) >= self.FRAMED_QUEUE_MESSAGES
+        ):
+            raise FramerFailed(BufferError(f"Framer exceeded the capped {self.protocol_name.upper()} decoded queue limit"))
+        if is_bytes and not isinstance(data, bytes):
+            data = bytes(data)
+        self._decoded_bytes += size
+        super()._enqueue_decoded(data, context, end_of_message)
+        self._update_read_flow()
+
+    async def read(self, min_incomplete_length, max_length, *, waiter=None):
+        if self.framer_stack is not None:
+            await self._read_decoded(min_incomplete_length, max_length, waiter,
+                                     at_eof=self._decoded_eof, on_consume=self._update_read_flow)
+            return
+        await self._read_stream_buffer(min_incomplete_length, max_length)
+
+    def _discard_decoded(self):
+        self._discard_framed_input = True
+        self.framer_buffer.clear()
+        self._decoded_bytes = 0
+        self._wake_receive_waiter()
+
+
+class QuicTransport(FramedStreamTransport):
     def __init__(
         self,
         connection,
@@ -3714,18 +4273,29 @@ class QuicTransport(TransportLayer):
         self.stream_id = stream_id
         self.can_send = can_send
         self.can_receive = can_receive
+        self._sender = None
         self._initial_data_is_early = initial_data_is_early
         self._reader_task = None
-        self._write_lock = asyncio.Lock()
+        self._write_turns = deque()
+        self._framed_wire_lock = asyncio.Lock()
+        self._rate_changed = asyncio.Event()
+        self._read_allowed = asyncio.Event()
+        self._read_allowed.set()
         self._raw_close_lock = asyncio.Lock()
         self._raw_closed = False
         self._peer_event_task = None
+        self._peer_error = None
+        self._draining_receives = False
+        if self.framer_stack is not None:
+            # A passive Framer may decode peer input before the stream is committed.
+            self._recv_window.configure(connection.transport_properties.get("maxRecvRate"))
 
     @property
     def raw_closed(self):
         return self._raw_closed
 
     def apply_connection_properties(self, *, strict_property=None):
+        self._apply_stream_rates()
         policy = self.connection.transport_properties.get(
             "multipathPolicy"
         )
@@ -3738,7 +4308,20 @@ class QuicTransport(TransportLayer):
             effect = "unsupported-concurrent-policy"
         self.connection._backend_property_effects["multipathPolicy"] = effect
 
-    def _buffer_received(self, data):
+    def _wake_next_writer(self):
+        self._rate_changed.set()
+        self._rate_changed = asyncio.Event()
+        self.association._wake_transport_waiters()
+
+    def _update_read_flow(self):
+        paused = (self._decoded_queue_full() if self.framer_stack is not None else
+                  self._recv_window.byte_limit is not None and len(self.recv_buffer or b"") > self._recv_admitted)
+        if paused:
+            self._read_allowed.clear()
+        else:
+            self._read_allowed.set()
+
+    async def _buffer_received(self, data):
         if self.current_message_context is None:
             self.current_message_context = self._new_message_context(
                 end_of_message=False
@@ -3750,38 +4333,61 @@ class QuicTransport(TransportLayer):
         else:
             self.current_message_context.end_of_message = False
         if self.framer_stack is not None:
-            self.loop.create_task(
-                self._feed_framer(
-                    data,
-                    self.current_message_context,
-                    False,
-                )
-            )
+            await self.framer_stack.feed_received(data, self.current_message_context, False)
+            self.current_message_context = None
             return
         if self.recv_buffer is None:
             self.recv_buffer = data
         else:
             self.recv_buffer = self.recv_buffer + data
+        self._update_read_flow()
         self._wake_receive_waiter()
 
     async def _pump_reader(self):
         try:
             while True:
+                # Never pause the association's UDP socket or a sibling reader.
+                await self._read_allowed.wait()
+                if self.framer_stack is not None and self.framer_stack.delivery_deferred:
+                    await self.framer_stack.drain_pending()
+                    continue
                 data = await self.reader.read(65536)
                 if data == b"":
-                    self.eof_received()
+                    if self.framer_stack is None:
+                        self.eof_received()
+                    else:
+                        await self.framer_stack.mark_end_of_stream()
+                        while self.framer_stack.delivery_deferred:
+                            await self._read_allowed.wait()
+                            await self.framer_stack.drain_pending()
+                        self.at_eof = True
+                        self._wake_receive_waiter()
                     return
-                self._buffer_received(data)
+                await self._buffer_received(data)
         except asyncio.CancelledError:
             return
         except Exception as exc:
             await self._terminate_from_stream_error(exc)
 
+    def _decoded_eof(self):
+        return self.at_eof
+
+    def _discard_frame_reader(self):
+        if self.framer_stack is None:
+            return
+        if self._reader_task is not None and self._reader_task is not current_task_or_none():
+            self._reader_task.cancel()
+        self._discard_decoded()
+        self.framer_stack.discard_input()
+
     async def active_open_stream(self):
+        if self.can_receive and self.framer_stack is not None:
+            # A Framer can defer readiness until it parses peer setup bytes.
+            self._reader_task = self.loop.create_task(self._pump_reader())
         if not await self._activate_candidate():
             return False
         self.connection.quic_association = self.association
-        if self.can_receive:
+        if self.can_receive and self._reader_task is None:
             self._reader_task = self.loop.create_task(self._pump_reader())
         if self.local_endpoint and self.remote_endpoint and self.remote_endpoint.address:
             self.connection.note_path_change(
@@ -3810,7 +4416,7 @@ class QuicTransport(TransportLayer):
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         logger.info("Writing QUIC stream data.")
         try:
-            await self.write_before_ready(
+            written = await self.write_before_ready(
                 data,
                 message_context,
                 end_of_message,
@@ -3824,12 +4430,17 @@ class QuicTransport(TransportLayer):
                 send_call_id=send_call_id,
             )
             return
-        logger.info("QUIC stream data written successfully.")
         self.connection._queue_send_event(
-            "sent",
+            "sent" if written else "expired",
             message_context,
             send_call_id=send_call_id,
         )
+
+    @staticmethod
+    def _remaining_lifetime(context):
+        if context is not None and context.created_at is not None and context.lifetime is not None:
+            return context.created_at + context.lifetime - time.monotonic()
+        return None
 
     async def write_before_ready(
         self,
@@ -3837,38 +4448,75 @@ class QuicTransport(TransportLayer):
         message_context,
         end_of_message,
     ):
-        async with self._write_lock:
+        remaining = self._remaining_lifetime(message_context)
+        if remaining is not None and remaining <= 0:
+            return False
+        # Enqueue synchronously: an expiring write must not overtake, or be
+        # overtaken by, an unlimited-lifetime write on this reliable stream.
+        turn = self.loop.create_future()
+        self._write_turns.append(turn)
+        try:
+            if self._write_turns[0] is not turn:
+                try:
+                    await asyncio.wait_for(turn, remaining)
+                except asyncio.TimeoutError:
+                    return False
             if self._raw_closed:
                 raise ConnectionError("The QUIC stream is closed")
             if not self.can_send:
                 raise RuntimeError("The QUIC stream is receive-only")
             if isinstance(data, str):
                 data = data.encode()
-            data = await self._frame_outbound(
-                data,
-                message_context,
-                end_of_message,
-            )
-            await self._write_raw(data)
-            if message_context.final:
+            size = None
+            if self.framer_stack is not None:
+                if isinstance(data, (bytearray, memoryview)):
+                    data = bytes(data)
+                size = len(data) if isinstance(data, bytes) else None
+                while True:
+                    if self._raw_closed or self.connection._is_terminal():
+                        raise ConnectionError("The QUIC stream is closed")
+                    remaining = self._remaining_lifetime(message_context)
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    delay = self._framed_send_delay(size)
+                    if not delay:
+                        break
+                    try:
+                        await asyncio.wait_for(self._rate_changed.wait(), min(delay, remaining)
+                                               if remaining is not None else delay)
+                    except asyncio.TimeoutError:
+                        pass
+                data = await self._frame_outbound(data, message_context, end_of_message)
+            if not await self._write_raw(data, message_context, payload_size=size):
+                return False
+            if message_context.final and end_of_message:
                 self.writer.write_eof()
                 if self.association.protocol is not None:
                     self.association.protocol.transmit()
+            return True
+        finally:
+            was_first = self._write_turns[0] is turn
+            self._write_turns.remove(turn)
+            if was_first and self._write_turns and not self._write_turns[0].done():
+                self._write_turns[0].set_result(None)
 
-    async def read(self, min_incomplete_length, max_length):
-        if self.framer_stack is not None:
-            await self._read_framed_message(
-                min_incomplete_length,
-                max_length,
-            )
-            return
+    def _framed_send_delay(self, size):
+        if size is None and self._send_window.byte_limit is not None:
+            raise TypeError("maxSendRate requires a byte payload for a framed QUIC Send")
+        return self._send_window.whole_payload_delay(self.loop.time(), size or 0)
 
-        await self._read_stream_buffer(min_incomplete_length, max_length)
-
-    async def _write_raw(self, data):
+    async def _write_raw(self, data, message_context=None, *, payload_size=None):
         if isinstance(data, str):
             data = data.encode()
-        await self.association.write_stream_data(self, data)
+        if self._sender is None:
+            # Retain the delivery state from the first write: aioquic may
+            # retire the stream before Close after an acknowledged Final Send.
+            self._sender = self.association.protocol._quic._streams[self.stream_id].sender
+        if self.framer_stack is not None:
+            # A control write must not interleave with a partially admitted frame.
+            async with self._framed_wire_lock:
+                return await self.association.write_stream_data(self, data, message_context, payload_size=payload_size)
+        return await self.association.write_stream_data(self, data, message_context)
 
     def _mark_writer_adapter_closed(self):
         stream_adapter = getattr(
@@ -3945,14 +4593,14 @@ class QuicTransport(TransportLayer):
             )
             self._mark_writer_adapter_closed()
             await self._cancel_send_tasks()
-            if self._reader_task is not None:
+            if (self._reader_task is not None and self._reader_task is not current_task_or_none()
+                    and not self._draining_receives):
                 self._reader_task.cancel()
-                if self._reader_task is not current_task_or_none():
-                    await asyncio.gather(
-                        self._reader_task,
-                        return_exceptions=True,
-                    )
+                await asyncio.gather(self._reader_task, return_exceptions=True)
+            if not self._draining_receives:
+                self._discard_frame_reader()
             self.association.remove_stream(self)
+            self._sender = None
             if (
                 self.association._should_close_if_unused()
                 and not self.association._terminated
@@ -3966,9 +4614,31 @@ class QuicTransport(TransportLayer):
 
     async def close(self):
         logger.info("Closing QUIC stream.")
+        self._discard_frame_reader()
         await self._stop_framers()
+        if self._draining_receives:
+            self.connection._report_closed()
+            return
+        if self._sender is not None and not self._raw_closed and self._peer_event_task is None:
+            self.writer.write_eof()
+            self.association.protocol.transmit()
+            # Sent only hands data to aioquic. Keep the stream registered so
+            # it can retransmit until the contiguous data and FIN are ACKed.
+            while self._delivery_pending() and not self._raw_closed and self._peer_event_task is None:
+                waiter = self.association._new_transport_state_waiter()
+                await self.association._wait_for_transport_state_change(waiter)
+        if self._raw_closed or self._peer_event_task is not None:
+            await self.connection.wait_closed()
+            return
         await self._close_raw()
         self.connection._report_closed()
+
+    def _delivery_pending(self):
+        sender = self._sender
+        return sender is not None and (
+            sender._buffer_start < sender._buffer_stop
+            or (sender._buffer_fin is not None and not sender._acked_fin)
+        )
 
     async def abort(self, reason="QUIC stream aborted"):
         await self._close_raw(
@@ -3981,31 +4651,63 @@ class QuicTransport(TransportLayer):
     def peer_stream_event(self, error_code, operation):
         if self._raw_closed or self._peer_event_task is not None:
             return
+        if error_code or self._delivery_pending():
+            self._peer_error = QuicStreamError(self.stream_id, error_code, operation)
         self._peer_event_task = self.association.create_background_task(
             self._handle_peer_stream_event(error_code, operation)
         )
 
-    async def _handle_peer_stream_event(self, error_code, operation):
+    async def _stop_peer_framers(self):
         try:
             await self._stop_framers()
         except Exception:
             logger.exception("Failed to stop Framer after a QUIC stream event")
+
+    async def _handle_peer_stream_event(self, error_code, operation):
+        drain = self._peer_error is None and self._drain_receives_after_fin()
+        if not drain:
+            self._discard_frame_reader()
+            await self._stop_peer_framers()
         await self._close_raw(
             abort=bool(error_code),
             error_code=error_code,
             peer_operation=operation,
         )
-        if error_code == 0:
-            self.connection._report_closed()
-        else:
+        if self._peer_error is not None:
             self.connection._report_connection_error(
-                QuicStreamError(
-                    self.stream_id,
-                    error_code,
-                    operation,
-                ),
+                self._peer_error,
                 suggest_reestablishment=False,
             )
+        elif not drain:
+            self.connection._report_closed()
+
+    def _drain_receives_after_fin(self):
+        if self._draining_receives:
+            return True
+        if (self._recv_window.byte_limit is None or self.connection._close_requested
+                or not getattr(self.reader, "_pytaps_received_fin", False)):
+            return False
+        pending = tuple(w for w in self.connection._receive_waiters if not w.done())
+        if not pending:
+            return False
+        # All stream bytes are already local. Release QUIC resources now,
+        # but let the outstanding Receives finish admission (or be cancelled).
+        self._draining_receives = True
+        self.can_send = False
+
+        def drained(_):
+            if self._draining_receives and all(w.done() for w in pending):
+                self._draining_receives = False
+                if self._reader_task is not None:
+                    self._reader_task.cancel()
+                self._discard_frame_reader()
+                if self.framer_stack is not None:
+                    self.loop.create_task(self._stop_peer_framers())
+                self.connection._report_closed()
+
+        for waiter in pending:
+            waiter.add_done_callback(drained)
+        return True
 
     async def _terminate_from_stream_error(self, error):
         await self._close_raw(
@@ -4018,24 +4720,33 @@ class QuicTransport(TransportLayer):
         )
 
     def association_terminated(self, error):
-        if self._raw_closed:
+        if self._raw_closed and self.connection._is_terminal():
             return
+        # Association termination can cancel a concurrent stream cleanup
+        # before it has published its terminal event.
+        error = error or self._peer_error
+        if error is None and self._delivery_pending():
+            error = ConnectionError("QUIC association closed before stream delivery was acknowledged")
         self._raw_closed = True
+        self._sender = None
         self._mark_writer_adapter_closed()
-        if self._reader_task is not None:
+        drain = error is None and self._drain_receives_after_fin()
+        if not drain and self._reader_task is not None:
             self._reader_task.cancel()
+        if not drain:
+            self._discard_frame_reader()
         for task in list(self._send_tasks):
             task.cancel()
-        if error is None:
-            self.connection._report_closed()
-        else:
+        if error is not None:
             self.connection._report_connection_error(
                 error,
                 suggest_reestablishment=False,
             )
+        elif not drain:
+            self.connection._report_closed()
 
 
-class QuicDatagramTransport(TransportLayer):
+class QuicDatagramTransport(DatagramTransport):
     def __init__(
         self,
         connection,
@@ -4052,12 +4763,14 @@ class QuicDatagramTransport(TransportLayer):
         self.listener = listener
         self._raw_close_lock = asyncio.Lock()
         self._raw_closed = False
+        self._pending_rate_charge = 0
 
     @property
     def raw_closed(self):
         return self._raw_closed
 
     def apply_connection_properties(self, *, strict_property=None):
+        self._apply_datagram_rates()
         policy = self.connection.transport_properties.get(
             "multipathPolicy"
         )
@@ -4069,6 +4782,18 @@ class QuicDatagramTransport(TransportLayer):
         else:
             effect = "unsupported-concurrent-policy"
         self.connection._backend_property_effects["multipathPolicy"] = effect
+
+    def _wake_datagram_writers(self):
+        super()._wake_datagram_writers()
+        if self._send_window.byte_limit is None:
+            self._pending_rate_charge = 0
+        # A writer blocked on provider capacity may now exceed a lowered cap.
+        self.association._wake_transport_waiters()
+
+    def _datagram_queue_drained(self):
+        if self._pending_rate_charge:
+            self._send_window.record(self.loop.time(), self._pending_rate_charge)
+            self._pending_rate_charge = 0
 
     def message_size_limits(self):
         maximum = self.association.max_datagram_payload
@@ -4104,13 +4829,13 @@ class QuicDatagramTransport(TransportLayer):
         end_of_message,
         send_call_id=None,
     ):
-        await self.write_before_ready(
+        admitted = await self.write_before_ready(
             data,
             message_context,
             end_of_message,
         )
         self.connection._queue_send_event(
-            "sent",
+            "sent" if admitted else "expired",
             message_context,
             send_call_id=send_call_id,
         )
@@ -4134,13 +4859,13 @@ class QuicDatagramTransport(TransportLayer):
             message_context,
             end_of_message,
         )
-        await self._write_raw(data)
+        return await self._write_raw(data, message_context)
 
-    async def _write_raw(self, data):
-        await self.association.send_datagram(data)
+    async def _write_raw(self, data, message_context=None):
+        return await self.association.send_datagram(self, data, message_context)
 
     def datagram_received(self, data, *, is_early_data=False):
-        if self._raw_closed:
+        if self._raw_closed or self._receive_queue_full(len(data)):
             return
         self.connection._mark_first_message()
         context = self._new_message_context(end_of_message=True)
@@ -4152,45 +4877,7 @@ class QuicDatagramTransport(TransportLayer):
                 self._feed_framer(data, context, True)
             )
             return
-        if self.recv_buffer is None:
-            self.recv_buffer = []
-        self.recv_buffer.append((bytes(data), context))
-        self._wake_receive_waiter()
-
-    async def read(self, min_incomplete_length, max_length):
-        if max_length == -1:
-            max_length = float("inf")
-        if self.framer_stack is not None:
-            await self._read_framed_message(
-                min_incomplete_length,
-                max_length,
-            )
-            return
-        if self.recv_buffer is None:
-            await self.await_data()
-        data, context = self.recv_buffer[0]
-        was_partial = getattr(
-            context,
-            "_pytaps_partial_delivery",
-            False,
-        )
-        if max_length != float("inf") and len(data) > max_length:
-            delivered = data[:max_length]
-            remaining = data[max_length:]
-            self.recv_buffer[0] = (remaining, context)
-            context.end_of_message = False
-            setattr(context, "_pytaps_partial_delivery", True)
-            self.connection._deliver_received_partial(delivered, context)
-            return
-        if len(self.recv_buffer) == 1:
-            self.recv_buffer = None
-        else:
-            self.recv_buffer.pop(0)
-        context.end_of_message = True
-        if was_partial:
-            self.connection._deliver_received_partial(data, context)
-        else:
-            self.connection._deliver_received(data, context)
+        self._enqueue_datagram(bytes(data), context)
 
     async def _close_raw(
         self,
@@ -4203,6 +4890,7 @@ class QuicDatagramTransport(TransportLayer):
             if self._raw_closed:
                 return
             self._raw_closed = True
+            self._clear_datagrams()
             await self._cancel_send_tasks()
             self.association.remove_datagram(self)
             if (
@@ -4233,6 +4921,7 @@ class QuicDatagramTransport(TransportLayer):
         if self._raw_closed:
             return
         self._raw_closed = True
+        self._clear_datagrams()
         for task in list(self._send_tasks):
             task.cancel()
         if error is None:
@@ -4244,7 +4933,7 @@ class QuicDatagramTransport(TransportLayer):
             )
 
 
-class TcpTransport(TransportLayer):
+class TcpTransport(FramedStreamTransport):
     def __init__(
         self,
         connection,
@@ -4255,6 +4944,49 @@ class TcpTransport(TransportLayer):
     ):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self.protocol_name = protocol_name
+        self._write_paused = False
+        self._write_waiters = deque()
+        self._rate_paused_reading = False
+        self._framer_feeds = 0
+
+    def _schedule_framer_feed(self, data=None, context=None):
+        self._framer_feeds += 1
+
+        async def feed():
+            try:
+                if not self._discard_framed_input and not self.connection._is_terminal():
+                    if data is None:
+                        await self.framer_stack.drain_pending()
+                    else:
+                        await self.framer_stack.feed_received(data, context, False)
+            except FramerFailed as error:
+                await self._fail_from_framer(error)
+            finally:
+                self._framer_feeds -= 1
+                self._update_read_flow()
+                self._wake_receive_waiter()
+
+        self.loop.create_task(feed())
+
+    def _update_read_flow(self):
+        # Keep unadmitted input in TCP's flow-controlled socket rather than
+        # accumulating an unlimited queue of asyncio data_received callbacks.
+        pause = (self._recv_window.byte_limit is not None
+                 and len(self.recv_buffer or b"") > self._recv_admitted)
+        if self.framer_stack is not None:
+            if self._discard_framed_input or self.connection._is_terminal():
+                return
+            if self.framer_stack.delivery_deferred and not self._decoded_queue_full() and not self._framer_feeds:
+                self.framer_stack.delivery_deferred = False
+                self._schedule_framer_feed()
+            pause = self._recv_window.byte_limit is not None and (self._decoded_queue_full() or self._framer_feeds > 0)
+        if (pause != self._rate_paused_reading and self.transport is not None
+                and not self._raw_close_waiter.done()):
+            if pause:
+                self.transport.pause_reading()
+            else:
+                self.transport.resume_reading()
+            self._rate_paused_reading = pause
 
     async def active_open(self, transport):
         self.transport = transport
@@ -4279,13 +5011,16 @@ class TcpTransport(TransportLayer):
         if isinstance(data, str):
             data = data.encode()
         try:
-            data = await self._frame_outbound(
-                data,
-                message_context,
-                end_of_message,
-            )
-            await self._write_raw(data)
-            if message_context.final:
+            if self.framer_stack is None:
+                written = await self._write_raw(data, message_context)
+            else:
+                written = await self._write_framed(data, message_context, end_of_message)
+            if not written:
+                self.connection._queue_send_event(
+                    "expired", message_context, send_call_id=send_call_id,
+                )
+                return
+            if message_context.final and end_of_message:
                 can_write_eof = getattr(
                     self.transport,
                     "can_write_eof",
@@ -4310,22 +5045,148 @@ class TcpTransport(TransportLayer):
         )
         return
 
-    async def read(self, min_incomplete_length, max_length):
-        if self.framer_stack is not None:
-            await self._read_framed_message(
-                min_incomplete_length,
-                max_length,
-            )
-            return
+    def _decoded_eof(self):
+        eof = self._framer_eof_task
+        if eof is not None and eof.done() and not self._framer_feeds:
+            eof.result()
+            return True
+        return False
 
-        await self._read_stream_buffer(min_incomplete_length, max_length)
+    def pause_writing(self):
+        self._write_paused = True
 
-    async def _write_raw(self, data):
+    def eof_received(self):
+        super().eof_received()
+        if self._framer_eof_task is not None:
+            self._framer_eof_task.add_done_callback(lambda _: self._wake_receive_waiter())
+        # A plain TCP FIN closes only the peer's write half. Returning None
+        # here makes asyncio close our write half too, before we can reply.
+        return self.protocol_name == "tcp" and not self.connection._close_requested
+
+    def resume_writing(self):
+        self._write_paused = False
+        self._wake_next_writer()
+
+    def _wake_next_writer(self):
+        if self._write_waiters and not self._write_paused:
+            self._write_waiters[0].set()
+
+    def connection_lost(self, exc):
+        super().connection_lost(exc)
+        self.resume_writing()
+
+    def _report_connection_lost(self, exc):
+        if (exc is None and self.at_eof and (self.recv_buffer or self.framer_buffer or self._framer_feeds)
+                and self._recv_window.byte_limit is not None and not self.connection._close_requested):
+            pending = tuple(w for w in self.connection._receive_waiters if not w.done())
+            if pending:
+                # TLS close_notify can finish the underlying socket before
+                # an outstanding Receive has admitted its last plaintext.
+                self.can_send = False
+
+                def drained(_):
+                    if all(w.done() for w in pending):
+                        self._discard_decoded()
+                        self.connection._report_closed()
+
+                for waiter in pending:
+                    waiter.add_done_callback(drained)
+                return
+        self._discard_decoded()
+        super()._report_connection_lost(exc)
+
+    @contextmanager
+    def _write_turn(self, *, control=False):
+        turn = asyncio.Event()
+        # A Framer control write holds the Framer stack lock. It must not
+        # queue behind an application Send waiting to enter that same stack.
+        if control:
+            self._write_waiters.appendleft(turn)
+        else:
+            self._write_waiters.append(turn)
+        try:
+            yield turn
+        finally:
+            self._write_waiters.remove(turn)
+            self._wake_next_writer()
+
+    def _can_write_now(self, turn):
+        if self._raw_close_waiter.done() or self.connection._is_terminal():
+            raise ConnectionError("TCP connection closed before write completed")
+        return not self._write_paused and self._write_waiters[0] is turn
+
+    async def _wait_write_wakeup(self, turn, delay, context):
+        if context is not None and context.lifetime is not None:
+            expiry = context.created_at + context.lifetime - time.monotonic()
+            delay = expiry if delay is None else min(delay, expiry)
+        try:
+            await asyncio.wait_for(turn.wait(), delay)
+        except asyncio.TimeoutError:
+            pass  # Recheck the live rate, remaining budget, and lifetime.
+
+    async def _write_framed(self, data, context, end_of_message):
+        if isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        payload_size = len(data) if isinstance(data, bytes) else None
+        frame = None
+        with self._write_turn() as turn:
+            while True:
+                turn.clear()
+                writable = self._can_write_now(turn)
+                if context.is_expired():
+                    return False
+                delay = None
+                if writable:
+                    if self._send_window.byte_limit is not None and payload_size is None:
+                        raise TypeError("maxSendRate requires a byte payload for a framed TCP Send")
+                    delay = self._send_window.whole_payload_delay(self.loop.time(), payload_size or 0)
+                    if not delay:
+                        if frame is None:
+                            frame = await self._frame_outbound(data, context, end_of_message)
+                            if isinstance(frame, str):
+                                frame = frame.encode()
+                            elif not isinstance(frame, bytes):
+                                frame = bytes(memoryview(frame))
+                            # A callback may suspend while the cap, socket or lifetime changes.
+                            continue
+                        self.transport.write(frame)
+                        self._send_window.record(self.loop.time(), payload_size or 0)
+                        return True
+                await self._wait_write_wakeup(turn, delay, context)
+
+    async def _write_raw(self, data, message_context=None):
         if isinstance(data, str):
             data = data.encode()
-        self.transport.write(data)
+        elif isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        offset = 0
+        control = self.framer_stack is not None and message_context is None
+        with self._write_turn(control=control) as turn:
+            while True:
+                turn.clear()
+                writable = self._can_write_now(turn)
+                delay = None
+                # Once a prefix is committed to a reliable stream, finish it
+                # before the next message; expiry must not truncate a message.
+                if not offset and message_context is not None and message_context.is_expired():
+                    return False
+                if writable:
+                    if control:
+                        self.transport.write(data)
+                        return True
+                    size, delay = self._send_window.allowance(self.loop.time(), len(data) - offset)
+                    if size or not data:
+                        chunk = data if size == len(data) else memoryview(data)[offset:offset + size]
+                        self.transport.write(chunk)
+                        self._send_window.record(self.loop.time(), size)
+                        offset += size
+                        if offset == len(data):
+                            return True
+                        continue
+                await self._wait_write_wakeup(turn, delay, None if offset else message_context)
 
     async def _close_raw(self):
+        self._discard_decoded()
         if self.transport is not None:
             self.transport.close()
 
@@ -4333,6 +5194,7 @@ class TcpTransport(TransportLayer):
         if self.transport is None:
             return
         properties = self.connection.transport_properties
+        self._apply_stream_rates()
         self._apply_capacity_profile()
         keep_alive = properties.get("keepAlive")
         keep_alive_timeout = properties.get("keepAliveTimeout")
@@ -4437,13 +5299,6 @@ class TcpTransport(TransportLayer):
                 "unsupported:RFC5482",
             )
 
-    async def close(self):
-        logger.info("Closing connection.")
-        await self._stop_framers()
-        await self._close_raw()
-        await self._wait_for_raw_close()
-        self.connection._report_closed()
-
     # Asyncio Callbacks
 
     """ ASYNCIO function that gets called when a new
@@ -4456,6 +5311,7 @@ class TcpTransport(TransportLayer):
             self._open_task = self.loop.create_task(asyncio.sleep(0))
             return
 
+        self.transport = transport
         # Check if its an incoming or outgoing connection
         if self.connection.active:
             security_parameters = self.connection.security_parameters
@@ -4482,25 +5338,14 @@ class TcpTransport(TransportLayer):
                     # application has decided whether it trusts the peer.
                     security_parameters.run_trust_verification(peer_chain)
                 except (TypeError, ValueError, ssl.SSLError) as exc:
-                    transport.close()
-                    self._set_open_error(exc)
+                    # A rejected candidate has no application data to flush.
+                    # Do not wait on the peer for a TLS close_notify exchange.
+                    self._open_error = exc
+                    transport.abort()
                     return
             self._open_task = self.loop.create_task(self.active_open(transport))
         else:
             self._open_task = self.loop.create_task(self.passive_open(transport))
-
-            # Stub code for forcefully killing connection tasks
-            # Before establishment to the peer has been completed
-            """
-            for t in self.connection.transports:
-                if t != self:
-                    self.connection.transports.remove(t)
-
-            for t in self.connection.pending:
-                if t != asyncio.current_task() and not t.done():
-                    print(t)
-                    print(asyncio.current_task())
-                    t.cancel() """
 
     """ ASYNCIO function that gets called when new data is made available
         by the OS. Stores new data in buffer and triggers the receive waiter
@@ -4516,17 +5361,13 @@ class TcpTransport(TransportLayer):
             self.current_message_context.end_of_message = False
 
         if self.framer_stack is not None:
-            self.loop.create_task(
-                self._feed_framer(
-                    data,
-                    self.current_message_context,
-                    False,
-                )
-            )
+            self._schedule_framer_feed(data, self.current_message_context)
+            self._update_read_flow()
             return
         # See if we already have so data buffered
         if self.recv_buffer is None:
             self.recv_buffer = data
         else:
             self.recv_buffer = self.recv_buffer + data
+        self._update_read_flow()
         self._wake_receive_waiter()

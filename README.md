@@ -1,12 +1,12 @@
 # python-asyncio-taps
 
-This repository contains an early asyncio-based reference implementation of **TAPS (Transport Services)**. It originally tracked an Internet-Draft-era API and now needs to be aligned with the final published specifications:
+This repository contains an asyncio-based reference implementation of **TAPS (Transport Services)**. It originally tracked an Internet-Draft-era API and now targets the published specifications:
 
 - [RFC 9621: Transport Services Architecture](https://www.rfc-editor.org/rfc/rfc9621.html)
 - [RFC 9622: Transport Services API](https://www.rfc-editor.org/rfc/rfc9622.html)
 - [RFC 9623: Implementing Interfaces to Transport Services](https://www.rfc-editor.org/rfc/rfc9623.html)
 
-The full documentation can be found on [readthedocs.io](https://pytaps.readthedocs.io/en/latest/index.html).
+The [core alignment audit](docs/source/rfc-gap-analysis.rst) is closed for the advertised backends, not a claim of full RFC conformance. The next milestone is [deployment validation](docs/source/deployment-validation.rst). The full documentation can be found on [readthedocs.io](https://pytaps.readthedocs.io/en/latest/index.html).
 
 A **transport system** is a novel way to offer transport layer services to the application layer.
 It provides an interface on top of multiple different transport protocols, such as TCP, SCTP, UDP, or QUIC. Instead of having to choose a transport protocol itself, the application only provides abstract requirements (*Transport Properties*), e.g., *Reliable Data Transfer*. The transport system maps then maps these properties to specific transport protocols, possibly trying out multiple different protocols in parallel. Furthermore, it can select between multiple local interfaces and remote IP addresses.
@@ -166,10 +166,9 @@ implemented:
 | `Fair Capacity` | Equal share of *bytes* per Connection, by virtual finish time. |
 | `Weighted Fair Queueing` (default) | Share of bytes proportional to weight, derived from `connPriority`. |
 
-The capacity-aware schedulers account for Message length, not Message count. The
-`connPriority` weight is the reciprocal of the priority value, so a Connection at
-priority 0 receives twice the capacity of one at priority 1, as RFC 8260
-Section 3.6 requires. Weighted Fair Queueing therefore interleaves 2:1 where
+The capacity-aware schedulers account for Message length, not Message count.
+PyTAPS maps `connPriority` to a weight of `1 / (1 + connPriority)`, so priority
+0 has twice the weight of priority 1. Weighted Fair Queueing therefore interleaves 2:1 where
 Priority-Based would starve the lower-priority Connection — both still satisfy
 the Section 9.2.6 first-send rule. A Message marked `final` is sorted last under
 every scheduler (Section 9.1.3.5).
@@ -191,6 +190,31 @@ await connection.end_batch()          # flushes the group via connScheduler
 `Connection.flush_group_messages()` flushes without batching, and
 `Connection.flush_messages()` still flushes just one Connection.
 
+For TCP and TLS/TCP, an asyncio write-buffer pause defers subsequent writes
+on that Connection, not its siblings. A queued Message can expire before
+the socket becomes writable. This is sender-side flow control, not a
+guarantee of bandwidth shares on the network.
+
+To measure **received payload bandwidth** rather than send order:
+
+```sh
+python -m pytest -q -rP --show-capture=stdout tests/test_group_bandwidth.py
+```
+
+The test uses a single rate-limited FIFO on IPv4 loopback, two senders with
+different Message sizes, and an independent receiver. It compares equal
+shares, 2:1 weights, and reversed weights while both members have outstanding
+data, then verifies every byte after drain. It covers queued UDP group sends
+and both queued and ordinary Sends on two streams of one QUIC association.
+For Fair Capacity and WFQ, PyTAPS limits how many unacknowledged stream bytes
+can enter aioquic from each competing writer. Idle and flow-control-blocked
+siblings do not reserve a share. This is not a bandwidth reservation, and
+the measured ratios do not apply to independent TCP sockets or QUIC DATAGRAMs.
+
+For TCP, Linux CI measures two independent sockets at one 8 Mbit/s bottleneck
+with equal paths, added RTT on either member, and packet loss on either
+member. See the [measured shares and reproduction command](docs/source/deployment-validation.rst#tcp-contention-controlled-results).
+
 ## NAT Binding Discovery (STUN)
 
 Section 7.3 of RFC 9622 uses the Resolve action to discover NAT bindings so a
@@ -199,22 +223,32 @@ the RFC 8489 Binding Request exchange for this, including short-term
 credentials when the application supplies them:
 
 ~~~python
-host = taps.LocalEndpoint().with_address("192.0.2.5").with_port(9876)
 reflexive = taps.LocalEndpoint().with_stun_server("stun.example", 3478)
 
-preconnection = taps.Preconnection(local_endpoints=[host, reflexive], remote_endpoints=[])
+preconnection = taps.Preconnection(
+    local_endpoint=reflexive,
+    transport_properties=taps.TransportProperties().unreliable_datagram(),
+    security_parameters=taps.SecurityParameters.disabled(),  # plain UDP
+)
 local_candidates, _ = await preconnection.resolve()
 # Signal local_candidates to the peer, then add what it returns:
 preconnection.add_remote_endpoint(peer_candidate)
-connection = await preconnection.rendezvous()
+connection = await preconnection.rendezvous(timeout=10)
 ~~~
 
 `Resolve` returns concrete addresses — host candidates and discovered
-server-reflexive ones. A reflexive candidate carries `reflexive_local_port`,
-the local port its mapping was learned on, because a NAT binding only describes
-that port. A Local Endpoint whose only identifier is a STUN server resolves to
+server-reflexive ones. Signal the reflexive candidate's `address` and `port`,
+not its diagnostic `reflexive_local_port`. The same Preconnection keeps the
+original UDP socket for its next Rendezvous. If signaling is abandoned, call
+`preconnection.release_resolved_bindings()`; resolving again replaces the
+previous bindings. Clones do not own them. A Local Endpoint whose only identifier is a STUN server resolves to
 its discovered binding rather than to an address-less placeholder, and a STUN
 server that cannot be reached is skipped rather than failing `Resolve`.
+
+The configured peer must send the first application datagram. Keeping a socket
+open does not prevent NAT expiry or establish permissions for a different
+destination. This is not ICE connectivity checking, TURN, or automatic hole
+punching between two waiting peers. See the [two-host UDP check](examples/demo_suite/README.md#checking-a-stun-mapping).
 
 ## Interoperability
 
@@ -223,6 +257,29 @@ implementation. `tests/test_rfc9621_interop.py` holds that line by talking to
 peers built without PyTAPS: raw blocking sockets over TCP and UDP, the
 `openssl s_server` and `s_client` tools, and a server written directly against
 aioquic's own API.
+
+For QUIC interoperability against a different engine, CI builds a pinned
+quic-go peer and runs nine IPv4 loopback cases. Four cover resets in both
+endpoint roles with peer datagram support on or off. Three keep the same
+bidi stream, uni stream, and datagram channel alive across a PyTAPS-initiated
+handover, a Go-initiated probe and switch, or a failed probe that leaves the
+original path usable. The peers compare the actual UDP ports and the Go peer
+checks there was only one TLS handshake. Two further cases resume TLS with
+a valid ticket but reject 0-RTT: Go observes the early packet, decodes no
+payload on the rejected association, and reads the replay-safe message
+exactly once on the fresh 1-RTT connection, as stream data or as a DATAGRAM.
+To run these locally with Go
+1.26 or newer and the PyTAPS test and QUIC extras installed:
+
+```sh
+peer_dir=$(mktemp -d)
+go -C tests/interop/quicgo build -mod=readonly -o "$peer_dir/quic-go-peer" .
+PYTAPS_QUIC_GO_PEER="$peer_dir/quic-go-peer" python -m pytest -q tests/test_interop_quic_go.py
+```
+
+The build may download Go modules. Pytest itself never fetches or builds
+the peer; if the variable is unset it skips these nine cases. Go is
+not a PyTAPS runtime dependency.
 
 `tests/test_interop_network_framework.py` goes further and talks to Apple's
 Network.framework, which Appendix C of RFC 9623 lists as an existing Transport

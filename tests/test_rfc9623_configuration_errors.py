@@ -71,6 +71,7 @@ async def test_section_3_1_unsatisfiable_combination_is_rejected():
     properties.require("reliability")
     properties.require("preserveMsgBoundaries")
     preconnection = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         remote_endpoint=_remote(),
         transport_properties=properties,
     )

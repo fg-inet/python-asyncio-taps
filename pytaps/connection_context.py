@@ -5,9 +5,10 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Mapping
+from copy import deepcopy
 
 from .endpoint import LocalEndpoint
-from .utility import schedule_callback
+from .utility import EVENT_HISTORY_LIMIT, schedule_callback
 
 
 DEFAULT_QUIC_SESSION_CACHE_CAPACITY = 32
@@ -830,8 +831,8 @@ class ConnectionContext:
             "details": dict(details or {}),
         }
         self.recent_events.append(event)
-        if len(self.recent_events) > 50:
-            self.recent_events = self.recent_events[-50:]
+        if len(self.recent_events) > EVENT_HISTORY_LIMIT:
+            self.recent_events = self.recent_events[-EVENT_HISTORY_LIMIT:]
         return event
 
     def set_protocol_policy(
@@ -1860,8 +1861,18 @@ class ConnectionContext:
             "quicSessionCache": self.get_quic_session_cache_snapshot(),
         }
 
+    def isolated(self):
+        """Keep administrative and interface policy, never peer or session history."""
+        isolated = ConnectionContext()
+        for name in (
+            "protocol_policy", "interface_policy", "pvd_policy", "address_family_policy",
+            "system_policy_source", "system_policy_generation", "system_policy_updated_at",
+        ):
+            setattr(isolated, name, deepcopy(getattr(self, name)))
+        return isolated
+
     def clone(self):
-        cloned = ConnectionContext()
+        cloned = self.isolated()
         cloned.created_at = self.created_at
         cloned.protocol_cache = {
             protocol: dict(values)
@@ -1884,22 +1895,6 @@ class ConnectionContext:
         cloned.connection_counts = dict(self.connection_counts)
         cloned.listener_counts = dict(self.listener_counts)
         cloned.connection_groups = self.connection_groups
-        cloned.protocol_policy = {
-            protocol: dict(values)
-            for protocol, values in self.protocol_policy.items()
-        }
-        cloned.interface_policy = {
-            interface_id: dict(values)
-            for interface_id, values in self.interface_policy.items()
-        }
-        cloned.pvd_policy = {
-            pvd_id: dict(values)
-            for pvd_id, values in self.pvd_policy.items()
-        }
-        cloned.address_family_policy = dict(self.address_family_policy)
-        cloned.system_policy_source = self.system_policy_source
-        cloned.system_policy_generation = self.system_policy_generation
-        cloned.system_policy_updated_at = self.system_policy_updated_at
         cloned.alternate_remotes = {
             base_remote: [dict(values) for values in entries]
             for base_remote, entries in self.alternate_remotes.items()

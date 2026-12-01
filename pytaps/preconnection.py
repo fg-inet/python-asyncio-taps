@@ -16,13 +16,17 @@ from .message import (
     is_message_property,
 )
 from .securityParameters import SecurityParameters
-from .stun import StunError, discover_reflexive_address
+from .stun import StunError, discover_reflexive_binding
 from .transportProperties import PreferenceLevel, TransportProperties, normalize_direction
 from . import transports as transport_impl
 from .transports import UdpTransport
+from .udp import checksum_mode
 from .utility import (
     ConnectionState,
+    build_protocol_candidates,
+    constrained_bindings,
     describe_unsatisfiable_properties,
+    has_path_constraints,
     schedule_callback,
     setup_logger,
 )
@@ -110,7 +114,9 @@ class Preconnection:
             if transport_properties is not None
             else TransportProperties()
         )
-        self.security_parameters = deepcopy(security_parameters)
+        self.security_parameters = (
+            deepcopy(security_parameters) if security_parameters is not None else SecurityParameters()
+        )
         self.message_properties = MessageContext()
         for prop, value in self.transport_properties.get_profile_message_properties().items():
             self.message_properties.set_property(prop, value)
@@ -119,6 +125,8 @@ class Preconnection:
             self.connection_context.register_preconnection()
         self._security_role = _security_role
         self._rendezvous_mode = False
+        self._resolved_bindings = {}
+        self._resolve_lock = asyncio.Lock()
         self._reuse_isolated_context = False
         if event_loop is not None:
             self.loop = event_loop
@@ -141,8 +149,7 @@ class Preconnection:
         self.framers = []
         self._framer_configuration_locked = False
 
-        if self.security_parameters:
-            self._apply_security_defaults()
+        self._apply_security_defaults()
         self.security_context = self._build_security_context(
             is_listener=_security_role == "listener"
             if _security_role is not None
@@ -193,43 +200,25 @@ class Preconnection:
         )
 
     def _apply_security_defaults(self):
+        if self.security_parameters.mode == "opportunistic" and (
+            "confidentiality" not in self.transport_properties.get_explicit_selection_properties()
+        ):
+            self.transport_properties.prefer("confidentiality")
+        if self.security_parameters.mode != "required":
+            return
         for prop in (
             "confidentiality",
             "integrity",
             "peerAuthentication",
             "secureKeyExchange",
         ):
+            if prop == "peerAuthentication" and not self.security_parameters.require_peer_authentication:
+                continue
             if prop not in self.transport_properties.get_explicit_selection_properties():
                 self.transport_properties.require(prop)
-        self._apply_security_protocol_policy()
-
-    def _normalized_allowed_security_protocols(self):
-        if not self.security_parameters:
-            return set()
-        return {
-            protocol.lower().replace(".", "").replace("_", "")
-            for protocol in self.security_parameters.allowed_security_protocols
-        }
-
-    def _apply_security_protocol_policy(self):
-        if not self.security_parameters:
-            return
-        allowed_protocols = self._normalized_allowed_security_protocols()
-        if not allowed_protocols:
-            return
-        secure_tls_allowed = any(protocol.startswith("tls") for protocol in allowed_protocols)
-        quic_allowed = "tls13" in allowed_protocols
-        self.connection_context.set_protocol_policy(
-            "tls-tcp",
-            available=secure_tls_allowed,
-        )
-        self.connection_context.set_protocol_policy(
-            "quic",
-            available=quic_allowed,
-        )
 
     def _build_security_context(self, *, is_listener=None):
-        if not self.security_parameters:
+        if "tls-tcp" not in self.security_parameters.eligible_protocols(quic_available=False):
             return None
 
         if is_listener is None:
@@ -238,6 +227,16 @@ class Preconnection:
             security_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         else:
             security_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+        versions = self.security_parameters.tls_versions()
+        if self.security_parameters.cipher_suites is not None:
+            policy = self.security_parameters.tcp_cipher_policy(security_context)
+            if not policy:
+                return None  # An independent QUIC candidate may still be usable.
+            versions = set(policy)
+            if ssl.TLSVersion.TLSv1_2 in policy:
+                security_context.set_ciphers(":".join(policy[ssl.TLSVersion.TLSv1_2]))
+            if ssl.TLSVersion.TLSv1_3 in policy and hasattr(security_context, "set_ciphersuites"):
+                security_context.set_ciphersuites(":".join(policy[ssl.TLSVersion.TLSv1_3]))
         # RFC 9622 Section 6.3.8: a protected local identity needs a private key
         # operation, which is where the identity challenge callback is invoked.
         identity_challenge = self.security_parameters.identity_challenge_callback
@@ -268,20 +267,9 @@ class Preconnection:
             security_context.set_alpn_protocols(
                 self.security_parameters.alpn_protocols
             )
-        allowed_protocols = {
-            protocol.lower().replace(".", "").replace("_", "")
-            for protocol in self.security_parameters.allowed_security_protocols
-        }
-        if allowed_protocols:
-            if hasattr(ssl, "TLSVersion"):
-                if allowed_protocols == {"tls13"}:
-                    security_context.minimum_version = ssl.TLSVersion.TLSv1_3
-                    security_context.maximum_version = ssl.TLSVersion.TLSv1_3
-                elif allowed_protocols == {"tls12"}:
-                    security_context.minimum_version = ssl.TLSVersion.TLSv1_2
-                    security_context.maximum_version = ssl.TLSVersion.TLSv1_2
-        if self.security_parameters.cipher_suites:
-            security_context.set_ciphers(self.security_parameters.cipher_suites)
+        if versions:
+            security_context.minimum_version = min(versions)
+            security_context.maximum_version = max(versions)
         if is_listener:
             security_context.check_hostname = False
             if (
@@ -300,15 +288,8 @@ class Preconnection:
         security_context._pytaps_pinned_server_certificates = list(
             self.security_parameters.pinned_server_certificates
         )
-        security_context._pytaps_security_algorithms = list(
-            self.security_parameters.security_algorithms
-        )
         security_context._pytaps_allowed_security_protocols = list(
             self.security_parameters.allowed_security_protocols
-        )
-        security_context._pytaps_pre_shared_key = self.security_parameters.pre_shared_key
-        security_context._pytaps_private_key_callback_handle = (
-            self.security_parameters.private_key_callback_handle
         )
         security_context._pytaps_server_name = self.security_parameters.server_name
         security_context._pytaps_cipher_suites = self.security_parameters.cipher_suites
@@ -476,18 +457,34 @@ class Preconnection:
         self.remote_endpoints = remote_endpoints
         self.local_endpoints = local_endpoints
         self.transport_properties = tp
-        self.security_parameters = sp
-        if self.security_parameters:
-            self._apply_security_defaults()
+        self.security_parameters = sp if sp is not None else self.security_parameters
+        self._apply_security_defaults()
         self.security_context = self._build_security_context()
         return self
 
-    def _available_protocols(self):
-        available = {"tcp", "udp"}
-        if self.security_context is not None:
-            available.add("tls-tcp")
-        if transport_impl.aioquic_connect is not None:
-            available.add("quic")
+    def _available_protocols(self, *, listener=False):
+        backend = transport_impl.aioquic_serve if listener else transport_impl.aioquic_connect
+        security = self.security_parameters
+        available = security.eligible_protocols(quic_available=backend is not None)
+        send_cap = self.transport_properties.get("maxSendRate") != "Unlimited"
+        recv_cap = self.transport_properties.get("maxRecvRate") != "Unlimited"
+        if send_cap or recv_cap:
+            supported = {"tcp", "tls-tcp", "quic"}
+            endpoints = self.local_endpoints if listener else self.remote_endpoints
+            wrong_multicast_direction = send_cap if listener else recv_cap
+            if (not endpoints or any(not ep.has_multicast_address for ep in endpoints)
+                    or not wrong_multicast_direction):
+                supported.add("udp")
+            if self.framers and self.transport_properties.get("_pytaps.quicTransportMode") == "Datagram":
+                supported.discard("quic")
+            available.intersection_update(supported)
+        if (
+            not security.require_peer_authentication
+            and self.transport_properties.get("peerAuthentication") is PreferenceLevel.REQUIRE
+        ):
+            return set()
+        if listener and not (security.identity or security.public_key):
+            available.difference_update(("tls-tcp", "quic"))
         return available
 
     def _check_configuration(self, action):
@@ -498,10 +495,15 @@ class Preconnection:
         RFC 9622 sanctions reporting them synchronously, as an exception raised
         when the application tries to establish a Connection.
         """
+        unsupported = self.security_parameters.unsupported_handshake_parameters()
+        if unsupported:
+            raise UnsatisfiableTransportProperties(
+                "No backend can enforce Security Parameters: " + ", ".join(unsupported)
+            )
         reason = describe_unsatisfiable_properties(
             self.transport_properties.for_action(action),
             connection_context=self.connection_context,
-            available_protocols=self._available_protocols(),
+            available_protocols=self._available_protocols(listener=action == "listen"),
         )
         if reason is not None:
             raise UnsatisfiableTransportProperties(
@@ -730,25 +732,30 @@ class Preconnection:
             snapshot.transport_properties.get("isolateSession")
             and not self._reuse_isolated_context
         ):
-            snapshot.connection_context = ConnectionContext()
+            snapshot.connection_context = self.connection_context.isolated()
             snapshot.connection_context.register_preconnection()
         new_connection = Connection(snapshot)
         # Race the candidate sets
         new_connection.race_task = self.loop.create_task(new_connection.race())
         logger.info("Returning connection object.")
         if timeout is not None:
-            try:
-                await new_connection.wait_ready(timeout=timeout)
-            except BaseException:
-                if new_connection.race_task is not None and not new_connection.race_task.done():
-                    new_connection.race_task.cancel()
-                    await asyncio.gather(
-                        new_connection.race_task,
-                        return_exceptions=True,
-                    )
-                new_connection.abort(reason="Initiate timed out")
-                raise
+            await self._wait_for_initiation(new_connection, timeout)
         return new_connection
+
+    @staticmethod
+    async def _cancel_initiation(connection):
+        task = connection.race_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        connection.abort(reason="Initiation interrupted")
+
+    async def _wait_for_initiation(self, connection, timeout):
+        try:
+            await connection.wait_ready(timeout=timeout)
+        except BaseException:
+            await self._cancel_initiation(connection)
+            raise
 
     async def initiate_with_send(
         self,
@@ -760,13 +767,13 @@ class Preconnection:
         if not end_of_message:
             raise ValueError("InitiateWithSend does not support partial sends")
         connection = await self.initiate()
-        await connection.initiate_with_send(
-            data,
-            message_context,
-            end_of_message,
-        )
+        try:
+            await connection.initiate_with_send(data, message_context, end_of_message)
+        except BaseException:
+            await self._cancel_initiation(connection)
+            raise
         if timeout is not None:
-            await connection.wait_ready(timeout=timeout)
+            await self._wait_for_initiation(connection, timeout)
         return connection
 
     async def listen(self, timeout=None):
@@ -793,6 +800,33 @@ class Preconnection:
         return listener
 
     async def rendezvous(self, timeout=None, retry_interval=0.25):
+        bindings, self._resolved_bindings = self._resolved_bindings, {}
+        try:
+            return await self._rendezvous(timeout, retry_interval, bindings)
+        finally:
+            for _, binding in bindings.values():
+                binding.close()
+
+    def _active_rendezvous_locals(self, mapped):
+        """Only unmapped UDP sources need another candidate socket."""
+        protocols = build_protocol_candidates(
+            self.transport_properties.for_action("rendezvous"),
+            connection_context=self.connection_context,
+            available_protocols=self._available_protocols(),
+        )
+        result = []
+        for index, endpoint in enumerate(self.local_endpoints):
+            if index not in mapped:
+                result.append(endpoint)
+                continue
+            for proto in protocols:
+                if proto == "udp" or endpoint.protocol not in (None, proto):
+                    continue
+                if any(remote.protocol in (None, proto) for remote in self.remote_endpoints):
+                    result.append(endpoint.clone().with_protocol(proto))
+        return result
+
+    async def _rendezvous(self, timeout, retry_interval, bindings):
         if not self.local_endpoints:
             raise Exception("A local endpoint needs to be specified to rendezvous")
         if not self.remote_endpoints:
@@ -804,6 +838,16 @@ class Preconnection:
         connection_preconnection = self.clone()
         listener_preconnection._rendezvous_mode = True
         connection_preconnection._rendezvous_mode = True
+        mapped = {
+            index: binding for index, (template, binding) in bindings.items()
+            if index < len(self.local_endpoints)
+            and self.local_endpoints[index]._identifiers() == template._identifiers()
+        }
+        listener_preconnection._rendezvous_udp_bindings = mapped
+        if mapped:
+            # A mapped UDP candidate already has a bidirectional socket. Do
+            # not race it against a second, unsignaled ephemeral UDP source.
+            connection_preconnection.local_endpoints = connection_preconnection._active_rendezvous_locals(mapped)
 
         listener = await listener_preconnection.listen()
         deadline = self.loop.time() + timeout if timeout is not None else None
@@ -818,35 +862,33 @@ class Preconnection:
 
         async def wait_with_deadline(awaitable):
             remaining = remaining_time()
-            if remaining == 0:
-                raise TimeoutError("Rendezvous timed out")
             if remaining is None:
                 return await awaitable
             return await asyncio.wait_for(awaitable, remaining)
 
         async def establish_active():
-            last_error = None
             while True:
                 connection = await connection_preconnection.initiate()
                 active_attempts.append(connection)
                 try:
-                    await wait_with_deadline(connection._ready_waiter)
+                    await wait_with_deadline(connection.wait_ready())
                     if connection.protocol == "udp":
-                        await wait_with_deadline(connection._first_message_waiter)
+                        await wait_with_deadline(connection.wait_first_message())
                     return connection
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as exc:
-                    last_error = exc
+                except Exception:
                     remaining = remaining_time()
                     if remaining == 0:
-                        raise last_error
+                        raise
                     delay = retry_interval
                     if remaining is not None:
                         delay = min(delay, remaining)
                     await asyncio.sleep(delay)
 
-        active_task = self.loop.create_task(establish_active())
+        active_task = (
+            self.loop.create_task(establish_active())
+            if connection_preconnection.local_endpoints else None
+        )
+        race_tasks = [accept_task] if active_task is None else [accept_task, active_task]
         winner = None
         try:
             await wait_with_deadline(listener.wait_listening())
@@ -867,7 +909,7 @@ class Preconnection:
 
             preferred_task = (
                 active_task
-                if prefer_active is not False
+                if active_task is not None and prefer_active is not False
                 else accept_task
             )
             alternate_task = (
@@ -876,7 +918,7 @@ class Preconnection:
                 else active_task
             )
             done, _pending = await asyncio.wait(
-                {preferred_task, alternate_task},
+                race_tasks,
                 timeout=remaining_time(),
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -924,16 +966,15 @@ class Preconnection:
                 )
             raise
         finally:
-            for task in (active_task, accept_task):
+            for task in race_tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(
-                active_task,
-                accept_task,
+                *race_tasks,
                 return_exceptions=True,
             )
             rendezvous_connections = list(active_attempts)
-            for task in (active_task, accept_task):
+            for task in race_tasks:
                 if task.cancelled():
                     continue
                 try:
@@ -942,26 +983,19 @@ class Preconnection:
                     continue
                 if connection not in rendezvous_connections:
                     rendezvous_connections.append(connection)
-            for connection in getattr(listener, "_accepted_connections", ()):
+            unclaimed = getattr(listener, "_accepted_connections", [])
+            for connection in unclaimed:
                 if connection not in rendezvous_connections:
                     rendezvous_connections.append(connection)
+            unclaimed.clear()
 
-            for connection in active_attempts:
-                if connection is winner:
+            for connection in rendezvous_connections:
+                if connection is winner or connection.state is ConnectionState.CLOSED:
                     continue
-                if connection.state is not ConnectionState.CLOSED:
-                    if ambiguous_direction and winner is not None:
-                        winner._rendezvous_companions.append(connection)
-                    else:
-                        connection.abort("Rendezvous candidate was not selected")
-            if ambiguous_direction and winner is not None:
-                for connection in rendezvous_connections:
-                    if (
-                        connection is not winner
-                        and connection not in winner._rendezvous_companions
-                        and connection.state is not ConnectionState.CLOSED
-                    ):
-                        winner._rendezvous_companions.append(connection)
+                if ambiguous_direction and winner is not None:
+                    winner._rendezvous_companions.append(connection)
+                else:
+                    connection.abort("Rendezvous candidate was not selected")
             await listener.stop()
 
     @staticmethod
@@ -979,6 +1013,11 @@ class Preconnection:
 
     async def resolve(self):
         """Resolve configured Endpoint names into concrete Endpoint lists."""
+        async with self._resolve_lock:
+            self.release_resolved_bindings()
+            return await self._resolve()
+
+    async def _resolve(self):
         async def resolve_endpoints(endpoints):
             resolved = []
             for endpoint in endpoints:
@@ -1018,11 +1057,22 @@ class Preconnection:
                 if not self._is_pure_stun_candidate(endpoint)
             ]
         )
-        resolved_locals.extend(
-            await self._resolve_server_reflexive_endpoints()
-        )
         resolved_remotes = await resolve_endpoints(self.remote_endpoints)
+        bindings = {}
+        try:
+            resolved_locals.extend(await self._resolve_server_reflexive_endpoints(bindings))
+        except BaseException:
+            for _, binding in bindings.values():
+                binding.close()
+            raise
+        self._resolved_bindings = bindings
         return resolved_locals, resolved_remotes
+
+    def release_resolved_bindings(self):
+        """Release UDP sockets when signaling is abandoned before Rendezvous."""
+        for _, binding in self._resolved_bindings.values():
+            binding.close()
+        self._resolved_bindings.clear()
 
     @staticmethod
     def _is_pure_stun_candidate(endpoint):
@@ -1038,7 +1088,7 @@ class Preconnection:
             and endpoint.host_name is None
         )
 
-    async def _resolve_server_reflexive_endpoints(self):
+    async def _resolve_server_reflexive_endpoints(self, bindings):
         """Discover NAT bindings for Local Endpoints that name a STUN server.
 
         Section 7.3 of RFC 9622: when the endpoints are suspected to be behind
@@ -1046,15 +1096,25 @@ class Preconnection:
         reflexive candidates are what the application signals to its peer.
         """
         reflexive = []
-        for endpoint in self.local_endpoints:
+        for index, endpoint in enumerate(self.local_endpoints):
             stun_server = endpoint.stun_server
-            if stun_server is None:
+            if stun_server is None or endpoint.protocol not in (None, "udp") or endpoint.is_multicast:
                 continue
+            source = endpoint
+            if endpoint.interface or has_path_constraints(self.transport_properties):
+                allowed = constrained_bindings(endpoint, self.transport_properties, self.connection_context)
+                if not allowed:
+                    continue
+                source = allowed[0]
+            if source.host_name and not source.address:
+                infos = await self.loop.getaddrinfo(source.host_name, 0)
+                source = source.clone().with_address(infos[0][4][0])
             try:
-                address, port, local_port = await discover_reflexive_address(
+                binding = await discover_reflexive_binding(
                     stun_server,
-                    local_address=endpoint.address,
-                    local_port=endpoint.port or 0,
+                    local_address=source.socket_address(),
+                    local_port=source.effective_port("udp") or 0,
+                    transport_properties=self.transport_properties,
                     loop=self.loop,
                 )
             except (StunError, OSError) as error:
@@ -1067,13 +1127,12 @@ class Preconnection:
                     error,
                 )
                 continue
-            candidate = endpoint.clone()
-            candidate.address = address
-            candidate.port = port
+            bindings[index] = (endpoint.clone(), binding)
+            candidate = endpoint.clone().with_protocol("udp")
+            candidate.address, candidate.port = binding.mapped
             candidate.stun_server = None
-            # The mapping only describes the local port it was learned on, so
-            # record it for the Rendezvous that will bind that port.
-            candidate.reflexive_local_port = local_port
+            # Signaling metadata only; the bound socket stays on this Preconnection.
+            candidate.reflexive_local_port = binding.local[1]
             reflexive.append(candidate)
         return reflexive
 
@@ -1177,14 +1236,20 @@ class Preconnection:
                 new_udp = UdpTransport(conn,
                                        conn.local_endpoint,
                                        conn.remote_endpoint)
+                new_udp.checksum_mode = checksum_mode(source_address, listener.transport_properties,
+                                                      native_multicast=True, listener=True)
+                if new_udp.framer_stack is None:
+                    # The native reader can drain several packets in one callback.
+                    # Commit the receive budget and enqueue the first packet before it returns.
+                    if new_udp.finish_passive_open(listener):
+                        listener.active_ports[remote_key] = conn
+                        new_udp.datagram_received(cb_data, remote_key)
+                    return
                 listener.active_ports[remote_key] = conn
 
-                async def open_and_deliver():
-                    await new_udp.active_open(None)
-                    new_udp.datagram_received(cb_data, (source_address, port))
-
-                listener.loop.create_task(open_and_deliver())
-                listener._deliver_connection(conn)
-                logger.info("Delivered multicast connection to listener.")
+                conn._closed_waiter.add_done_callback(lambda _: listener.active_ports.pop(remote_key, None))
+                listener._start_multicast_source(new_udp)
+                # The native reader may call us again before any task runs.
+                new_udp.datagram_received(cb_data, remote_key)
         except Exception:
             logger.exception("Error while handling multicast datagram.")

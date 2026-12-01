@@ -100,7 +100,9 @@ class TestClient():
         self.loop = asyncio.get_running_loop()
         fname = args.file
         try:
-            self.preconnection = taps.Preconnection().from_yangfile(fname)
+            self.preconnection = taps.Preconnection(
+                security_parameters=taps.SecurityParameters.disabled()
+            ).from_yangfile(fname)
         except ImportError as exc:
             print(exc)
             self.loop.stop()

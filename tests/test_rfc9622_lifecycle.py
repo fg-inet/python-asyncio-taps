@@ -18,6 +18,38 @@ def _connection(*, protocol="tcp"):
     return loop, connection, remote
 
 
+@pytest.mark.asyncio
+async def test_initiate_with_send_timeout_reaps_race(monkeypatch):
+    attempts = []
+
+    async def stalled_race(connection):
+        attempts.append(connection)
+        await asyncio.Future()
+
+    monkeypatch.setattr(taps.Connection, "race", stalled_race)
+    remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(1)
+    pre = taps.Preconnection(remote_endpoint=remote)
+    with pytest.raises(TimeoutError):
+        await pre.initiate_with_send(b"hello", timeout=0.01)
+    connection, = attempts
+    assert connection.race_task.cancelled()
+    assert connection.state is taps.ConnectionState.CLOSED
+
+
+def test_failed_initial_send_preserves_later_send_completion():
+    loop, connection, _ = _connection()
+    try:
+        loop.run_until_complete(connection.initiate_with_send(b"initial"))
+        loop.run_until_complete(connection.send(b"later"))
+        connection._fail_initiate(ConnectionError("establishment failed"))
+        assert [event["name"] for event in connection.get_event_history()] == [
+            "send_error", "establishment_error",
+        ]
+        assert not connection._pending_send_events
+    finally:
+        loop.close()
+
+
 def test_section_9_1_1_send_snapshots_message_context():
     loop, connection, _remote = _connection()
     connection.state = taps.ConnectionState.ESTABLISHED

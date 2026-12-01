@@ -18,6 +18,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: tests/interop/quicgo/go.sum
+
+      - name: Build independent QUIC test peer
+        working-directory: tests/interop/quicgo
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/quic-go-peer" .
+          echo "PYTAPS_QUIC_GO_PEER=$RUNNER_TEMP/quic-go-peer" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -30,3 +41,25 @@ jobs:
       - name: Test
         run: |
           python -m pytest -q -W error
+
+      - name: Verify UDP DF and MTU on an isolated IPv4 loopback
+        if: matrix.python-version == '3.14'
+        run: |
+          if ! command -v tcpdump >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y tcpdump
+          fi
+          capture_dir=$(mktemp -d "$RUNNER_TEMP/pytaps-capture.XXXXXX")
+          install -m 0700 "$(command -v tcpdump)" "$capture_dir/tcpdump"
+          sudo setcap cap_net_raw=ep "$capture_dir/tcpdump"
+          sudo unshare --net sh -ec '
+            ip link set dev lo mtu 1500 up
+            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+              env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
+              "$2" -m pytest -q -W error tests/test_udp_fragmentation.py
+          ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}"
+
+      - name: Measure TCP group contention with symmetric and impaired paths
+        if: matrix.python-version == '3.14'
+        run: |
+          sh tests/interop/tcp_contention.sh "$(command -v python)"

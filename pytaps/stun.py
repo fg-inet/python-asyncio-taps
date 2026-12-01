@@ -13,7 +13,9 @@ import ipaddress
 import os
 import socket
 import struct
+import weakref
 
+from .udp import checksum_mode, open_udp_endpoint, set_udp_reading
 from .utility import setup_logger
 
 logger = setup_logger(__name__, "blue")
@@ -180,12 +182,17 @@ def _error_reason(attributes):
 
 
 class _BindingProtocol(asyncio.DatagramProtocol):
-    def __init__(self, transaction_id, future):
+    def __init__(self, transaction_id, server, future):
         self.transaction_id = transaction_id
+        self.server = server
         self.future = future
+        self.closed = future.get_loop().create_future()
+
+    def connection_made(self, transport):
+        self.transport = transport
 
     def datagram_received(self, data, addr):
-        if self.future.done():
+        if self.future.done() or addr != self.server:
             return
         try:
             message_type, transaction_id, attributes = parse_message(data)
@@ -205,6 +212,8 @@ class _BindingProtocol(asyncio.DatagramProtocol):
             self.future.set_result(
                 reflexive_address(attributes, transaction_id)
             )
+            # Leave subsequent datagrams in the kernel during signaling.
+            set_udp_reading(self.transport, paused=True)
         except StunError as exc:
             self.future.set_exception(exc)
 
@@ -212,23 +221,49 @@ class _BindingProtocol(asyncio.DatagramProtocol):
         if not self.future.done():
             self.future.set_exception(exc)
 
+    def connection_lost(self, exc):
+        if not self.closed.done():
+            self.closed.set_result(None)
 
-async def discover_reflexive_address(
+
+class ReflexiveBinding:
+    """One discovered address and exclusive ownership of its bound socket."""
+
+    def __init__(self, sock, mapped, server, transaction_id, mode):
+        self.sock = sock
+        self.mapped = mapped
+        self.local = sock.getsockname()
+        self.server = server
+        self.transaction_id = transaction_id
+        self.checksum_mode = mode
+        self.close = weakref.finalize(self, sock.close)
+
+    def take_socket(self):
+        if not self.close.detach():
+            raise RuntimeError("STUN binding has already been consumed")
+        return self.sock
+
+    def is_discovery_response(self, data, addr):
+        if addr != self.server or data[8:20] != self.transaction_id:
+            return False
+        try:
+            kind, _, _ = parse_message(data)
+        except StunError:
+            return False
+        return kind in (BINDING_SUCCESS, BINDING_ERROR)
+
+
+async def discover_reflexive_binding(
     stun_server,
     *,
     local_address=None,
     local_port=0,
+    transport_properties=None,
     loop=None,
     attempts=DEFAULT_ATTEMPTS,
     initial_rto=DEFAULT_INITIAL_RTO,
 ):
-    """Discover the server-reflexive transport address of a local port.
-
-    Returns ``(reflexive_address, reflexive_port, local_port)``. The local port
-    is reported so the caller can bind the same port for the Connection the
-    binding was discovered for; a mapping only describes the port it was
-    learned on.
-    """
+    """Discover a UDP mapping without releasing its source socket."""
     loop = loop or asyncio.get_running_loop()
     transaction_id = os.urandom(12)
     request = build_binding_request(
@@ -242,6 +277,8 @@ async def discover_reflexive_address(
         server_address,
         server_port,
         type=socket.SOCK_DGRAM,
+        family=(socket.AF_INET6 if ":" in local_address else socket.AF_INET)
+        if local_address else socket.AF_UNSPEC,
     )
     if not infos:
         raise StunError(f"Could not resolve STUN server {server_address}")
@@ -250,15 +287,23 @@ async def discover_reflexive_address(
     # Always bind explicitly: the caller needs to know which local port the
     # discovered mapping describes, and asyncio would otherwise defer binding
     # until the first send.
-    wildcard = "0.0.0.0" if family == socket.AF_INET else "::"
-    local_addr = (local_address or wildcard, local_port or 0)
+    if not local_address or ipaddress.ip_address(local_address).is_unspecified:
+        # Select a concrete source for this route, without emitting a packet.
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.connect(server_sockaddr)
+            source = probe.getsockname()
+        local_address = source[0]
+        if family == socket.AF_INET6 and source[3]:
+            local_address += f"%{source[3]}"
 
     future = loop.create_future()
-    transport, _protocol = await loop.create_datagram_endpoint(
-        lambda: _BindingProtocol(transaction_id, future),
-        local_addr=local_addr,
-        family=family,
-        reuse_port=True,
+    mode = (checksum_mode(local_address, transport_properties, listener=True)
+            if transport_properties is not None else "unchecked-permitted")
+    transport, protocol = await open_udp_endpoint(
+        loop,
+        lambda: _BindingProtocol(transaction_id, server_sockaddr, future),
+        mode,
+        local_addr=(local_address, local_port or 0),
     )
     try:
         bound_port = transport.get_extra_info("sockname")[1]
@@ -277,7 +322,10 @@ async def discover_reflexive_address(
                     address,
                     port,
                 )
-                return address, port, bound_port
+                return ReflexiveBinding(
+                    transport.get_extra_info("socket").dup(),
+                    (address, port), server_sockaddr, transaction_id, mode,
+                )
             except (asyncio.TimeoutError, TimeoutError) as exc:
                 last_error = exc
                 timeout *= 2  # Section 6.2.1 of RFC 8489.
@@ -288,3 +336,13 @@ async def discover_reflexive_address(
         ) from last_error
     finally:
         transport.close()
+        await protocol.closed
+
+
+async def discover_reflexive_address(stun_server, **kwargs):
+    """One-shot discovery: report the address and port, but do not reserve them."""
+    binding = await discover_reflexive_binding(stun_server, **kwargs)
+    try:
+        return (*binding.mapped, binding.local[1])
+    finally:
+        binding.close()

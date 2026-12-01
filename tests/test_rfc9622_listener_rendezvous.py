@@ -72,6 +72,69 @@ def test_section_7_2_new_connection_limit_decrements_and_can_reset():
     loop.close()
 
 
+@pytest.mark.asyncio
+async def test_cancelled_accept_and_stop_during_startup():
+    local = taps.LocalEndpoint().with_address("127.0.0.1").with_port(0)
+    listener = Listener(taps.Preconnection(local_endpoint=local))
+    waiting = asyncio.create_task(listener.wait_listening())
+    await listener.stop()
+    with pytest.raises(ConnectionAbortedError):
+        await asyncio.wait_for(waiting, 1)
+    with pytest.raises(ConnectionAbortedError):
+        await listener.accept(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [False, True], ids=["close", "abort"])
+async def test_udp_peer_shutdown_and_listener_drain(abort):
+    local = taps.LocalEndpoint().with_address("127.0.0.1").with_port(0).with_protocol("udp")
+    pre = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
+        local_endpoint=local,
+        transport_properties=taps.TransportProperties().unreliable_datagram().allow_unchecked_receive(),
+    )
+    listener = await pre.listen(timeout=2)
+    address = ("127.0.0.1", listener.local_endpoint.port)
+    loop = asyncio.get_running_loop()
+    clients = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+    peers = []
+    try:
+        for client in clients:
+            client.setblocking(False)
+            client.connect(address)
+            await loop.sock_sendall(client, b"first")
+            peer = await listener.accept(timeout=2)
+            peers.append(peer)
+            assert (await peer.receive(timeout=2)).data == b"first"
+            assert peer.local_endpoint.port == address[1]
+            assert isinstance(peer._originating_preconnection, taps.Preconnection)
+
+        first, second = peers
+        if abort:
+            first.abort()
+        else:
+            await asyncio.wait_for(first.close(), 2)
+        cancelled = listener.accept()
+        cancelled.cancel()
+        await loop.sock_sendall(clients[0], b"again")
+        replacement = await listener.accept(timeout=2)
+        peers.append(replacement)
+        assert replacement is not first
+        assert (await replacement.receive(timeout=2)).data == b"again"
+
+        await listener.stop()
+        await loop.sock_sendall(clients[1], b"after stop")
+        assert (await second.receive(timeout=2)).data == b"after stop"
+        await second.send(b"reply")
+        assert await asyncio.wait_for(loop.sock_recv(clients[1], 32), 2) == b"reply"
+    finally:
+        for peer in peers:
+            peer.abort()
+        await listener.stop()
+        for client in clients:
+            client.close()
+
+
 @pytest.mark.parametrize("value", [-1, 1.5, True, [], "unlimited"])
 def test_section_7_2_new_connection_limit_rejects_invalid_values(value):
     loop, listener = _listener()
@@ -250,6 +313,7 @@ def test_section_7_3_two_peers_select_a_usable_connection():
     probe.close()
 
     first = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=(
             taps.LocalEndpoint()
             .with_address("127.0.0.1")
@@ -263,6 +327,7 @@ def test_section_7_3_two_peers_select_a_usable_connection():
         event_loop=loop,
     )
     second = taps.Preconnection(
+        security_parameters=taps.SecurityParameters.disabled(),
         local_endpoint=(
             taps.LocalEndpoint()
             .with_address("127.0.0.1")

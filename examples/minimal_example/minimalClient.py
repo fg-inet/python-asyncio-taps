@@ -17,6 +17,7 @@ class TestClient():
         tp = taps.TransportProperties().unreliable_datagram()
 
         self.preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             remote_endpoints=[ep],
             transport_properties=tp,
         )

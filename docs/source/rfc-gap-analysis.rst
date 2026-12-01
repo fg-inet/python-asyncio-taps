@@ -19,9 +19,11 @@ Informational implementation guide, so its transport mappings and design
 suggestions are engineering targets rather than a strict conformance
 checklist.
 
-This audit was last updated on 2026-07-29. It supersedes the earlier
-draft-era and incremental implementation notes that previously appeared in
-this file.
+This audit was refreshed on 2026-11-30 against the working tree based on
+``5400da6``, including uncommitted changes. It distinguishes reproduced
+behavior, findings from source inspection, missing backend support, and
+untested deployments. Status is by feature and backend, not a percentage
+of RFC clauses implemented.
 
 Status labels
 -------------
@@ -43,12 +45,33 @@ Validation baseline
 
 At the time of this audit:
 
-- ``python -m pytest -q -W error -rs`` reports 303 passed and 6 skipped tests.
-- ``python -m ruff check .`` passes.
-- Five skips concern the optional ``yang_glue`` extension, and one disables
-  an external-network test.
-- ``mcrx-core-py`` and ``mctx-core-py`` are installed in the audit
-  environment.
+- Current full run: ``python -m pytest -q -W error -rs`` on macOS with
+  Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
+  peer: **676 passed, 9 skipped** on 2026-12-01, including negotiated
+  retained-socket UDP Rendezvous checks, native multicast send- and
+  receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
+  receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
+  framed QUIC stream pacing and clone isolation on IPv4 loopback.
+  This includes
+  ``tests/test_cipher_policy.py``, ``tests/test_tcp_final.py``,
+  ``tests/test_udp_checksums.py``, ``tests/test_udp_ecn.py``, ``tests/test_udp_fragmentation.py``,
+  ``tests/test_quic_integration.py``, ``tests/test_udp_send_rate.py``,
+  ``tests/test_udp_recv_rate.py``, ``tests/test_framed_udp_rates.py``, ``tests/test_tcp_send_rate.py``,
+  ``tests/test_group_bandwidth.py`` and the local controls in
+  ``tests/test_udp_mapping_demo.py``.
+- All nine quic-go cases ran. The skips were five optional ``yang_glue``
+  cases, two opt-in external tests, one Linux-specific STUN checksum case,
+  and one Network.framework TLS listener case requiring a keychain identity.
+- Linux/Python 3.11 loopback: **43 passed**, one external case deselected,
+  across the UDP checksum, UDP ECN and STUN suites. This includes the
+  Linux-specific case skipped above; no public UDP service was used.
+- The preceding audit observed an intermittent TLS trust-veto failure. The
+  original test passed 100 consecutive runs before the teardown change.
+  A separate reproducible defect (waiting on the rejected peer's graceful
+  shutdown) was fixed and tested. Its connection to the original failure
+  has not been established.
+- Both multicast bindings (``mcrx-core-py`` and ``mctx-core-py``) are
+  installed at 0.2.1. This audit did not exercise a remote multicast path.
 - ``aioquic`` 1.3.0 is installed in the audit environment. Real loopback
   integration tests exercise TLS identity and pin verification, concurrent
   peers and mixed stream directions, stream-credit and flow-control
@@ -89,9 +112,11 @@ Cross-RFC status
        several real transports exist. Dynamic System Policy snapshots can
        discover and withdraw interface paths, incorporate native default-route
        and link-state data, update Listeners, and notify active Connections.
-       Authoritative cost, metering, and radio feeds, backend enforcement of
-       every advertised property, true concurrent multipath, and persistent
-       and system-wide scoped caches remain incomplete.
+       The default race excludes cleartext and hard path requirements
+       constrain source-address selection. Unsupported explicit security
+       parameters fail before racing; UDP receive-checksum selection is
+       constrained by address family and provider. Broader
+       policy feeds and concurrent multipath are separate engineering work.
    * - RFC 9622
      - ``partial``
      - The core object model and lifecycle now closely follow the final API:
@@ -99,10 +124,13 @@ Cross-RFC status
        Send and Receive completion, graceful Close, Abort, and group
        entanglement are section-tested. Framer stacks and lifecycle behavior
        are also implemented. Replay-safe QUIC early data is covered for
-       streams and DATAGRAMs. Several transport-property effects, advanced
-       security callbacks, and some transport-specific capabilities remain
-       incomplete, so the implementation should not yet be described as
-       fully conformant.
+       streams and DATAGRAMs. Message reliability contradictions and
+       duplicate Endpoint additions have regression tests. Unicast UDP receive
+       ECN, per-datagram DSCP, and send and receive caps on unframed
+       unicast UDP, multicast in its active direction, TCP/TLS, QUIC streams
+       and QUIC DATAGRAMs have receiver-side tests.
+       TCP and QUIC partial Final Sends and directional limits have regression
+       tests. Some transport and advanced security property effects remain incomplete.
    * - RFC 9623
      - ``partial``
      - Candidate gathering and racing, TCP/UDP/TLS mappings, generic cached
@@ -115,6 +143,105 @@ Cross-RFC status
        views, pooling, concurrent multipath, non-QUIC RTT instrumentation,
        throughput estimation, and several optional transport mappings remain
        absent or shallow.
+
+Latest correctness fixes
+------------------------
+
+1. **Explicit ciphersuites.** Candidates now enforce the requested suites
+   or are ineligible. TLS/TCP excludes TLS 1.3 if its provider cannot
+   narrow the enabled suites sufficiently; QUIC sets aioquic's actual TLS
+   allowlist. ``tests/test_cipher_policy.py`` checks negotiated suites and
+   disjoint lists with local non-TAPS peers in both endpoint roles.
+   See `RFC 9622 Section 6.3.5 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.5>`__.
+2. **Partial Final delivery.** A Final message can be continued using its
+   MessageContext. Plain TCP and QUIC stream FIN follow the last part, not
+   the first. A distinct subsequent Send fails. A TCP peer can still reply
+   after receiving FIN. See ``tests/test_tcp_final.py`` and
+   ``test_quic_bidirectional_half_close_allows_peer_reply``.
+3. **Directional read-only properties.** Sending or receiving a completed
+   Final disables the corresponding direction. Read-only maximum Message
+   sizes are zero in unavailable directions, including after Close. These
+   API results are distinct from transport limits for already-queued Sends.
+4. **Rate bounds in both directions.** Unframed TCP, TLS/TCP and QUIC streams enforce
+   separate rolling application-byte budgets. Unframed unicast UDP and QUIC DATAGRAMs enforce
+   a send cap on complete datagrams and a receive cap on payload delivered
+   to the application. UDP tests cover explicit partial delivery, oversized
+   complete Receives, cancellation, bounded per-peer queues and counted drops.
+   Unframed multicast receivers also enforce the receive cap. A native
+   any-source IPv4 loopback test uses two independent socket publishers to verify
+   pacing, burst ordering, queue overflow, cancellation by timeout, and live
+   changes without affecting the other source. A native multicast publisher
+   enforces the send cap on whole payloads. An independent IPv4 loopback
+   socket observes paced datagrams, recovery after an oversized Send, and
+   no payload from expired or aborted Sends. Framed TCP and TLS/TCP enforce
+   the send cap on whole application Sends without charging frame headers.
+   Independent stream peers decode the data; shrinking frames, expiry before
+   framing, control writes, live cap changes and an accepted TCP Connection
+   have regression tests. On receive, framed TCP/TLS caps decoded bytes at
+   application delivery. Independent TCP and TLS peers exercise coalesced
+   frames, partial delivery, cancellation, live changes and graceful TLS
+   shutdown. Listener backpressure and decoded queue bounds have loopback
+   coverage. Framed unicast UDP counts application bytes on Send and decoded
+   bytes on Receive. Independent IPv4 and IPv6 socket peers verify pacing;
+   regressions cover encoded size changes, cancellation, bounded queues and
+   isolation between Listener peers. Independent IPv4 multicast loopback
+   sockets verify framed publisher pacing and recovery after wire-size
+   rejection, and framed listener pacing and cancellation per source.
+   A stalled decoder does not delay a second publisher. A simulated busy
+   publication tests live cap changes and expiry before a real socket retry.
+   Framed QUIC streams charge the original Send once at provider admission
+   and count decoded bytes on delivery. A stock aioquic peer verifies the
+   encoded bytes and pacing across clones; listener tests cover coalesced
+   frames, partial Receives and cancellation. A suspended decoder or an
+   overflowing decoded queue affects only its stream.
+   Rate caps on framed QUIC DATAGRAMs remain unsupported. QUIC DATAGRAM tests
+   also cover whole-frame admission after a provider stall, independent stream
+   progress, cancelled Receives, queue overflow, and capped session resumption.
+   QUIC loopback tests exercise independent clone budgets, live changes,
+   rate-blocked Send expiry and Abort, cancelled Receives, draining an
+   outstanding Receive after peer FIN and graceful close, and session resumption.
+   TCP/TLS Receive tests
+   cover active and accepted sockets, cancellation, EOF, TLS close_notify,
+   independent clone budgets and waking a blocked Receive after a change.
+5. **Per-datagram capacity override.** IPv4 and IPv6 socket peers observe
+   inherited, overridden, explicitly default and restored DSCP values. Tests
+   exercise both socket roles and combine an override with a DF request.
+6. **Unsupported security parameters.** A generic algorithm list, external
+   PSK or external signer handle rules out all current backends. Initiate
+   and Listen fail rather than ignoring the request. Configuration and
+   monitoring snapshots do not disclose the supplied PSK.
+
+Previously fixed findings
+-------------------------
+
+All five findings have regression coverage. The first three are covered by
+``tests/test_security_and_path_selection.py``.
+
+1. **Fixed: implicit plaintext fallback.** Required security is the default.
+   Only explicit disabled or opportunistic mode admits cleartext. A loopback
+   peer test checks the application bytes, not just the candidate names
+   (`RFC 9621 Section 3.3 <https://www.rfc-editor.org/rfc/rfc9621.html#section-3.3>`__).
+2. **Fixed: TLS version allowlist.** The template controls version bounds on
+   TLS/TCP and eligibility of QUIC. Unknown versions fail rather than widening
+   the range. Tests cover shared and isolated contexts and a real version
+   mismatch (`RFC 9622 Section 6.3.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.1>`__).
+3. **Fixed: hard path constraints admitting an unknown path.** Candidate
+   selection and Listener bindings reject unproven interface/PvD constraints.
+   Requiring a temporary source excludes IPv4 and unclassified IPv6 sources.
+   An IPv6 policy provider has to supply per-address metadata for this
+   selection (`RFC 9622 Section 6.2.13 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.2.13>`__).
+4. **Fixed: inherited reliability on an unreliable transport.**
+   Inherited and per-call ``msgReliable`` values are checked against the
+   selected stack, not against application defaults. Loopback tests cover
+   one ``SendError``, no invalid UDP datagram, and a successful subsequent
+   Send. Resumed QUIC connections also check reliability before a 0-RTT
+   write on either a stream or a DATAGRAM channel
+   (`Section 9.1.3.7 <https://www.rfc-editor.org/rfc/rfc9622.html#section-9.1.3.7>`__).
+5. **Fixed: duplicate Endpoint additions.** Both Connection add actions
+   ignore matching identifiers within a call and across calls. Different
+   ports or interface qualifiers remain distinct. New Endpoints are still
+   cloned, and removal uses the same comparison as addition
+   (`Section 7.5 <https://www.rfc-editor.org/rfc/rfc9622.html#section-7.5>`__).
 
 RFC 9621 audit
 --------------
@@ -143,8 +270,8 @@ RFC 9621 audit
        selection. Explicit local endpoints participate in candidate bindings,
        dynamic policy providers can supply current interface addresses, and
        QUIC can validate and hand over a live association to a new local path.
-       Route-aware discovery and true transport-independent or concurrent
-       multipath behavior are absent.
+       Hard interface/PvD constraints reject unproven paths; that does not
+       provide distinct DNS resolver views on each path or concurrent multipath.
    * - Property-driven stack selection
      - ``partial``
      - Candidate filtering and ordering use final RFC names, defaults, and
@@ -152,24 +279,30 @@ RFC 9621 audit
        describe behavior that a selected backend does not fully implement.
    * - Security requirements
      - ``partial``
-     - Secure requirements exclude insecure candidates. TLS/TCP and QUIC
+     - Explicit confidentiality requirements exclude plain TCP and UDP. TLS/TCP and QUIC
        verify the requested peer identity, and certificate pins are checked
-       separately from PKI trust in live local tests. Several advanced
-       security parameters and callbacks remain metadata-only.
+       separately from PKI trust in live local tests. Security modes and
+       version and ciphersuite restrictions constrain candidate eligibility.
+       Group and signature-algorithm configuration remain incomplete.
    * - Peer independence from TAPS
      - ``verified``
      - TCP, UDP, TLS, QUIC, and multicast use ordinary wire protocols and do
-       not require the peer to expose a TAPS API.
+       not require the peer to expose a TAPS API. Tests include plain socket
+       peers, OpenSSL, Apple Network.framework TCP and TLS, a stock
+       aioquic server, and quic-go acting as both client and server.
+       The quic-go peer is independent of both PyTAPS and aioquic.
    * - Monitoring
      - ``partial``
-     - Event history, lifecycle counts, health summaries, policy snapshots,
+     - Bounded Connection and Listener event history, lifetime event counts,
+       health summaries, policy snapshots,
        path advisories, and monitoring subscriptions exist. Dynamic policy
        generations notify subscribers and selected-interface withdrawal gives
        active Connections a non-destructive SoftError and path advisory.
        Default-route and available link-state data are refreshed immediately
        from native Linux netlink and BSD routing-socket invalidations, with
-       burst coalescing and polling fallback. Authoritative cost, battery, and
-       radio feeds are not integrated.
+       burst coalescing and polling fallback. Platform metering is available
+       in some providers; battery and radio feeds are not integrated. There
+       is no requirement here to retain every diagnostic event indefinitely.
    * - Cached state
      - ``partial``
      - ``ConnectionContext`` records protocol and path outcomes and influences
@@ -186,7 +319,8 @@ RFC 9621 audit
        PyTAPS-managed contexts, while clones and members of the same isolated
        group continue to share that group's context. QUIC tickets are not
        copied into a newly isolated context, and neither is performance
-       history.
+       history. Session isolation preserves System Policy and the
+       Preconnection's security constraints.
    * - Multistreaming and multipath
      - ``partial``
      - QUIC clones support bidirectional and unidirectional streams plus
@@ -219,7 +353,8 @@ Endpoint and pre-establishment objects
      - ``Preconnection`` accepts arrays of Local and Remote Endpoints, and add
        operations append distinct cloned Endpoints. Empty Remote Endpoint
        arrays and wildcard Local Endpoints are supported where the action
-       permits them.
+       permits them. Section 7.5 additions to existing Connections ignore
+       already-known Endpoints (finding 5).
    * - Configuration snapshot
      - ``verified``
      - Constructor inputs use call-by-value semantics, and Initiate, Listen,
@@ -232,8 +367,8 @@ Endpoint and pre-establishment objects
        establishment errors exist, and explicit Local IP/interface
        constraints reach socket bindings. Path/protocol/remote branches resolve
        and race independently, with winner-only state commitment and complete
-       sibling cancellation. STUN identifiers and richer derived Endpoint
-       types are not expanded into candidates.
+       sibling cancellation. Richer derived Endpoint types are not
+       generally expanded into candidates.
    * - ``InitiateWithSend``
      - ``verified``
      - The API rejects partial messages, snapshots the Message Context, and
@@ -255,8 +390,18 @@ Endpoint and pre-establishment objects
        Ready and ConnectionReceived for that result, waits for the first
        Message on connectionless transports, and is tested between two live
        loopback peers. The implementation uses dual Listen/Initiate with
-       deterministic collision resolution; it is not a complete same-port
-       TCP simultaneous-open, ICE, STUN, TURN, or NAT-traversal system.
+       deterministic collision resolution. Resolve can use a UDP STUN
+       Binding response to return a server-reflexive address and port.
+       The same Preconnection retains the discovery socket through signaling
+       and uses it for the first peer Message and replies. With per-peer opt-in,
+       it also sends authenticated STUN reachability checks from that socket
+       while listening. A filtering fixture drops peer-first traffic until
+       the retained socket sends to the application path, then verifies one
+       winning Connection and first-Message delivery without control leakage.
+       A separate translated-port fixture tests socket continuity without port preservation; a two-host
+       IPv4 run also verified both directions on a directly routed path
+       with shared and distinct remote UDP ports.
+       There is no ICE negotiation, TURN relay, or same-port TCP simultaneous open.
 
 Properties and groups
 ~~~~~~~~~~~~~~~~~~~~~
@@ -293,30 +438,69 @@ Properties and groups
        values are represented and tested. TCP keepalive and reliable-delivery
        timeout requests are applied to OS socket options where available, and
        capacity profiles apply the recommended DSCP classes to ordinary TCP
-       and UDP sockets. Unsupported finite rate limits, alternative
-       schedulers, RFC 5482 TCP User Timeout advertisement, QUIC stream
+       and UDP sockets. Unframed TCP, TLS/TCP and QUIC streams enforce maximum send and
+       receive rates on application bytes in rolling one-second intervals.
+       The receive measurement is admission into an outstanding Receive, not
+       IP ingress or the size of an indivisible callback. Controlled clock
+       and live tests cover backlog, cancellation and independent clone
+       budgets. Unframed unicast UDP and QUIC DATAGRAMs enforce maximum send rate on whole
+       datagrams and maximum receive rate at application delivery, with
+       independent budgets and bounded queues per Connection.
+       Unframed multicast receivers enforce the same delivery cap per source
+       address and port; unframed multicast publishers enforce the send cap
+       at successful publication, including after a would-block retry.
+       Framed TCP and TLS/TCP bound the original byte payload at write time,
+       not its encoded size; each application Send must fit in one window.
+       On receive the cap counts decoded bytes; oversized frames can be read
+       incrementally without discarding the head. Framed unicast UDP enforces
+       the same payload accounting on complete datagrams, validates encoded
+       size separately and bounds decoder queues per peer. Framed multicast
+       publishers charge original payload only on successful publication;
+       framed receivers pace decoded bytes independently per source.
+       Framed QUIC streams enforce both caps per stream, including when
+       the encoded frame spans multiple provider writes. Framed QUIC
+       DATAGRAM rate caps remain unsupported.
+       Unsupported requests for
+       RFC 5482 TCP User Timeout advertisement, QUIC stream
        Connection timeouts, and concurrent multipath policies are rejected
-       explicitly without closing an established Connection. Checksum,
-       minimum-rate, and some platform-specific effects remain advisory.
+       explicitly without closing an established Connection. UDP receive
+       checksum minima are enforced or the candidate is excluded;
+       minimum-rate and some platform-specific effects remain advisory.
    * - Read-only properties
      - ``partial``
      - State, send/receive capability, endpoints, protocol, Message defaults,
        sequence values, and useful limits are exposed. The selected
        mode-specific capability set, per-property support classification,
        applied OS effects, and actual bound socket Endpoint are also exposed.
-       Some limits and path values remain conservative rather than queried
-       dynamically from every backend.
+       Some limits for usable directions and some path values remain estimates.
    * - ``ConnectionGroup``
      - ``partial``
      - Every Connection Property except ``connPriority`` is entangled;
        Message Properties remain per Connection. Peer-created member limits,
        shared isolated context, group Close, and group Abort are tested.
        Property mutation validates every member before applying an entangled
-       change and rolls the whole group back if a backend rejects it. Generic
-       cross-Connection scheduling policies are not implemented.
+       change and rolls the whole group back if a backend rejects it.
+       Six sender-side schedulers order queued group Messages at group
+       flush or EndBatch (see ``tests/test_rfc9622_group_scheduler.py``).
+       Real TCP tests exercise active and accepted Connections: while one
+       socket is paused, its sibling makes progress; the paused member
+       expires stale sends and resumes in order or aborts. Ordinary
+       unbatched Sends dispatch directly. Independent receiver measurements
+       over a shared, rate-limited loopback FIFO verify equal and proportional
+       payload bandwidth (including reversed weights) for queued UDP and for
+       queued and ordinary Sends on cloned QUIC streams. Stream admission
+       shares the association's congestion window under contention. These are
+       not on-wire share guarantees for independent TCP sockets, mixed
+       stream/DATAGRAM groups, arbitrary RTTs, or lossy paths. The two-socket
+       TCP test records receiver goodput during overlap; the Linux namespace
+       matrix independently delays or drops packets for either member on a
+       shared 8 Mbit/s bottleneck. The mixed QUIC test checks progress on
+       one paced, lossy path, not proportional shares for unreliable data.
    * - ``Clone``
      - ``verified``
-     - Clones preserve group entanglement and isolated context. Live QUIC
+     - Clones preserve group entanglement and isolated context. An active TCP
+       clone uses a new OS-chosen port rather than rebinding the parent's
+       ephemeral port; the live send-rate test exercises both sockets. Live QUIC
        tests mix bidirectional streams, unidirectional streams, and one raw
        datagram Connection on one association, clone a stream from the
        datagram member, and cover duplicate-datagram Clone failure. Concrete
@@ -342,8 +526,9 @@ Data transfer and lifecycle
        also represented. Explicit values override inherited defaults even when
        equal to the RFC default. Candidate filtering and Send enforce UDP
        replay safety, ordered-delivery contradictions, and QUIC 0-RTT replay
-       safety. Reliability, checksum, capacity, fragmentation, segmentation,
-       and ECN requests are not consistently enforceable by every backend.
+       safety. Checksum, capacity, fragmentation, and segmentation effects
+       depend on the backend. Ordinary unicast UDP exposes per-packet ECN
+       for IPv4 and IPv6; Not-ECT (zero) is distinct from missing metadata.
        QUIC reports received ``isEarlyData`` metadata.
    * - ``Send``
      - ``verified``
@@ -354,9 +539,13 @@ Data transfer and lifecycle
    * - Partial ``Send``
      - ``partial``
      - Continuations retain Message identity and context, and invalid
-       context-free partial sends are rejected. Transport-specific partial
-       write reporting and recovery have not been exercised across every
-       backend.
+       context-free partial sends are rejected. Partial Final delivery is
+       tested on TCP and QUIC streams. UDP and QUIC DATAGRAM assemble parts
+       into one datagram with bounded buffering and one outcome per Send.
+       Loopback peers verify the boundary and recovery after exceeding the
+       combined size limit. Tests cover expiry before the last part, expiry
+       while waiting for QUIC send capacity, Close, and Abort. Partial write
+       reporting and recovery have not been exercised across every backend.
    * - ``Receive``
      - ``verified``
      - Awaitable and callback-driven receives, length validation, serialized
@@ -373,7 +562,15 @@ Data transfer and lifecycle
      - ``verified``
      - Graceful Close drains accepted Sends before transport shutdown. Abort
        fails pending Sends before ConnectionError, and both operations are
-       idempotent and available for Connection groups.
+       idempotent and available for Connection groups. On a reliable QUIC
+       stream, local Send completion alone is not delivery: Close keeps the
+       stream registered until its bytes and FIN are acknowledged. A stock
+       aioquic peer receives all 128 KiB and FIN on immediate last-stream
+       Close, including with packet loss. Closing a flow-control-blocked
+       stream does not block a sibling. Premature association shutdown or
+       STOP_SENDING with unacknowledged bytes reports ConnectionError, even
+       when the peer supplies error code zero. This confirms transport
+       delivery, not a read by the remote application or DATAGRAM delivery.
    * - Framers
      - ``verified``
      - Per-candidate Framer stacks implement the RFC ordering in both
@@ -394,10 +591,12 @@ Security and transport-specific behavior
      - Status
      - Evidence and remaining work
    * - TLS security
-     - ``verified``
-     - CA and identity loading, TLS versions, cipher configuration, SNI, ALPN,
+     - ``partial``
+     - CA and identity loading, TLS versions, SNI, ALPN,
        and hostname identity verification are connected to real TLS contexts.
        A live local TLS test verifies matching and mismatching names.
+       Explicit version allowlists survive session isolation. TLS/TCP and
+       QUIC honor supported ciphersuite restrictions without plaintext fallback.
    * - Certificate pinning
      - ``verified``
      - Certificate pins are checked as exact leaf-certificate matches,
@@ -405,11 +604,14 @@ Security and transport-specific behavior
        cover matching and mismatching pins. A live QUIC test covers matching
        and mismatching pins after normal CA and hostname validation.
    * - Security callbacks and advanced parameters
-     - ``surface-only``
-     - PSK, groups, and signature-related fields are partly represented, but
-       peer identity challenges, trust verification callbacks, and several
-       advanced handshake controls do not affect runtime behavior. QUIC
-       session-cache capacity and lifetime do affect the live ticket cache.
+     - ``partial``
+     - A synchronous trust callback receives peer certificate data and can
+       veto client establishment for TLS and QUIC. The TLS identity callback
+       can unlock an encrypted local key. This is not a general private-key
+       signing callback. External-signer handles, external PSKs, and general
+       group/signature algorithm controls are not wired into the handshakes.
+       Explicit requests for these unsupported mechanisms are rejected.
+       QUIC session-cache capacity and lifetime do affect the live ticket cache.
    * - Multicast
      - ``partial``
      - Optional mcrx/mctx bindings provide real sender and receiver paths.
@@ -430,9 +632,9 @@ Security and transport-specific behavior
        covered by live tests. Policy-bound session resumption, replay-safe
        ``InitiateWithSend`` 0-RTT for streams and DATAGRAMs, received
        ``isEarlyData`` metadata, and clean rejection fallback are also covered.
-       Peer-created streams on an association that was opened only through
-       active ``Initiate`` are rejected because RFC 9622 defines no application
-       event through which to deliver them.
+       Peer-created streams on an association opened only through active
+       ``Initiate`` are rejected by this implementation; the standard
+       ``ConnectionReceived`` event is delivered on a Listener.
 
 RFC 9623 audit
 --------------
@@ -452,30 +654,37 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - Explicit path, protocol, and unresolved Remote Endpoint branches resolve
        concurrently and feed independently staggered leaf attempts. A winner
        atomically commits its transport and cancels/reaps sibling attempts,
-       resolver tasks, QUIC associations, and Framer stacks. Service discovery
+       resolver tasks, QUIC associations, and Framer stacks. Known unsatisfiable
+       protocol-property sets fail before allocation (Section 3.1);
+       not all path or security constraints are checked. Service discovery
        and richer nested derivation layers remain absent.
    * - Endpoint gathering
      - ``partial``
      - Hostname resolution, interface addresses, multicast, and alternate
-       remote hints exist. Service discovery, STUN-derived,
-       server-reflexive, relayed, proxy, and richer protocol-specific
-       candidates are missing.
+       remote hints exist. Resolve returns UDP STUN-derived server-reflexive
+       local Endpoints and carries their bound sockets into UDP Rendezvous
+       (see ``tests/test_rfc9622_stun.py``). Discovery alone does not
+       establish reachability through endpoint-dependent filtering. Service
+       discovery beyond system name/service lookup, relays and proxies remain
+       absent.
    * - Per-path DNS and Happy Eyeballs
      - ``partial``
      - Resolution is independently scheduled and cached by path, protocol, and
        address family; resolved leaves can race without waiting for slower
-       branches, and address-family policy controls ordering. Python's system
+       branches, address families interleave, and failure can advance the
+       next attempt before its stagger timer expires. Python's system
        resolver does not expose portable interface-bound DNS views, so distinct
        paths may still query the same underlying resolver configuration.
    * - Protocol gathering and filtering
-     - ``verified``
+     - ``partial``
      - Selection Properties filter mode-specific capability descriptions and
        rank only runtime-available backends. Value-sensitive constraints also
        prevent a send-capable profile from selecting UDP unless all Messages
        default to replay safe. Protocol-specific Properties configure a
        selected protocol but do not force its selection. Read-only
        support/effect maps distinguish enforced, advisory, platform-dependent,
-       unsupported, no-op, and inapplicable properties.
+       unsupported, no-op, and inapplicable properties. Eligibility also
+       depends on the Preconnection's security mode and TLS versions.
    * - Listener implementation
      - ``partial``
      - TCP, UDP, TLS/TCP, optional QUIC, and multicast listener paths exist.
@@ -552,13 +761,29 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - ``partial``
      - Datagram establishment, listening, per-peer Connections, transfer,
        partial delivery, multicast variants, replay-safety enforcement, and
-       capacity-profile DSCP markings exist. Checksum, DF, and ECN controls
-       are incomplete.
+       capacity-profile DSCP markings exist. Ordinary UDP enforces both
+       no-fragmentation and no-segmentation per Message where the OS supports
+       them. IPv4 loopback captures verify DF on initiating and shared Listener
+       sockets, restoration for ordinary sends, and separate tests verify
+       message-local size errors followed by successful delivery. This does not
+       establish DF behavior for the optional multicast binding. Ordinary UDP
+       reports per-datagram ECN when available (RFC 9622 Section 9.3.3.1).
+       IPv4 and IPv6 loopback tests cover all four codepoints on initiators
+       and Listener peers, absent metadata on the same socket, and delivery
+       when ECN reporting is unsupported. The native multicast receiver does
+       not expose ECN. On ordinary Linux IPv4 sockets a pre-bind filter
+       rejects missing checksums; unsupported strict IPv4 candidates are
+       excluded on macOS and for the native multicast receiver. Native IPv6
+       sockets disallow mapped IPv4. See the checksum evidence below.
    * - TLS over TCP
      - ``partial``
      - Real TLS handshakes, hostname identity, and exact certificate pinning
-       are tested. Resumption state, PSK behavior, and the full security
-       callback surface remain incomplete.
+       are tested. TLS 1.2 and 1.3 client trust vetoes abort the rejected
+       candidate without waiting for peer shutdown. Tests cover one
+       EstablishmentError, no Ready, and no queued data received by the peer.
+       The stdlib TLS callback gates TAPS establishment, not OpenSSL's
+       internal handshake. TLS key unlock is implemented.
+       Resumption state, external PSKs and external signers remain incomplete.
    * - QUIC
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
@@ -573,15 +798,28 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        groups. Live RTT and congestion state are exposed, and migration-aware
        RTT plus fresh-association latency and success feed future candidate
        selection without counting cloned streams as new handshakes.
-       Concurrent multipath, throughput estimation, general pooling, and
-       broader peer interoperability remain.
+       Independent quic-go loopback tests cover both endpoint roles, mixed
+       bidi/uni streams and datagrams on one handshake, stream-local resets,
+       and datagram-clone failure without disrupting streams when the peer
+       disables RFC 9221. On IPv4 loopback the same three members survive
+       client-initiated handover in either endpoint role, without a second
+       handshake. A probe alone does not publish PathChange; dropping traffic
+       from the new port preserves the original path and group. This is not
+       evidence of migration between physical interfaces or through a NAT.
+       With a valid ticket, quic-go independently resumes TLS but refuses
+       0-RTT. Its receiver observes an early packet and no decoded payload on
+       that association; it reads exactly one replay-safe Message on the
+       fresh 1-RTT fallback for both streams and DATAGRAMs. This tests the
+       rejection/retry path, not general exactly-once DATAGRAM delivery.
+       Concurrent multipath, throughput estimation, and general pooling remain.
    * - Multicast receive and send
      - ``partial``
      - Optional native bindings provide useful runtime support through final
        Endpoint modeling. Named-interface Listener memberships track dynamic
        System Policy make-before-break, and received flows are separated by
-       source address and port. Portability and broad live integration remain
-       dependent on those bindings.
+       source address and port. A native any-source receiver is tested with
+       two IPv4 loopback publishers and independent application delivery
+       budgets. This does not establish cross-host multicast portability.
    * - MPTCP
      - ``missing``
      - No MPTCP transport mapping is implemented.
@@ -597,31 +835,74 @@ TAPS API nonconformant. Protocol selection must instead advertise and select
 only capabilities that the available transport implementations can actually
 provide.
 
-Remaining high-priority work
-----------------------------
+Audit disposition
+-----------------
 
-The previous core-lifecycle blockers are now covered: pre-Ready Send, exactly
-one Send completion, EOF and UDP partial Receive behavior, graceful Close,
-Listener limits and constraints, one-Connection Rendezvous, group isolation,
-per-association QUIC grouping, truthful backend capability reporting, and
-branch-oriented establishment all have focused tests.
+**Milestone decision (2026-11-30): close core alignment for the current
+backend scope.** All three cross-RFC assessments remain ``partial``. Keep
+the unsupported features below visible; reopen a core item if an advertised
+behavior fails its contract. The next milestone is :doc:`deployment-validation`.
 
-The next priorities are:
+The assessment is complete **for the advertised backends and evidence
+identified above**, not a claim that the implementation is complete. RFC
+9621 Sections 2-4 are assessed as architecture, RFC 9622 Sections 6-11 as
+observable API behavior, and RFC 9623 Sections 2-10 as implementation
+guidance. The security and privacy considerations also apply across these
+areas: adding a candidate, gathering an address, or retrying early data has
+observable side effects. Passing isolation and replay tests does not establish
+DNS privacy, absence of provider-side caches, or exactly-once delivery.
 
-1. Broaden QUIC interoperability beyond the local ``aioquic`` peer, including
-   migration, early data, stream limits, and failure behavior.
-2. Implement the remaining Connection and Message Property effects where
-   backend and platform APIs can honor them, especially application rate
-   shaping, cross-Connection scheduling, checksum, fragmentation,
-   segmentation, and ECN controls. RFC 5482 User Timeout advertisement
-   remains a separate optional TCP feature.
-3. Deepen RFC 9623 behavior with battery, radio-technology, broader
-   operating-system and administrative policy providers, interface-specific
-   resolver views, service discovery, pooling, broader protocol caches, and
-   additional migration-capable transport mappings.
-4. Treat same-port simultaneous open, STUN/ICE/TURN, additional transport
-   mappings, and broader multicast portability as deliberate scope choices
-   rather than prerequisites for the abstract API surface.
+**IPv4 UDP receive checksum finding: resolved for the advertised providers.**
+Linux loopback tests toggle the peer's outgoing checksum on the same socket:
+unchecked input cannot create a Listener Connection or satisfy a strict Receive,
+and the next checked datagram is delivered. A positive minimum is satisfied
+by full coverage. Tests also cover explicit unchecked delivery, STUN socket
+handoff with queued input, group admission, and mapped IPv4 addresses. On
+macOS the strict IPv4 candidate is excluded; opting in permits unchecked
+input. This is delivery evidence, not a packet capture or a UDP-Lite claim.
+See `RFC 9622 Section 6.2.8 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.2.8>`__
+and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`__.
+
+**Remaining implementation priorities:**
+
+1. **Unsupported transfer features (explicit limitations).** Finite send and
+   receive caps work on unframed TCP/TLS, QUIC streams, QUIC DATAGRAMs and
+   unicast UDP. Multicast, with or without a Framer, supports the cap in its active direction:
+   send on publishers, receive on subscribers. Framed TCP, TLS/TCP and QUIC streams support
+   whole-Send pacing and decoded Receive pacing. Framed unicast UDP also
+   supports both caps. Framed QUIC DATAGRAM rate caps remain
+   unsupported. Stream transports cannot promise
+   a single IP packet per Message; a QUIC DATAGRAM size limit is not a DF
+   capture. Per-Message DSCP is verified for ordinary UDP only; neither a
+   socket marking nor a capacity profile guarantees priority at a router.
+2. **Advanced security and implementation breadth.** External PSKs,
+   signing handles and selectable groups/signatures need provider-backed
+   handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
+   TLS/TCP resumption, non-QUIC RTT/throughput estimates, pooling and
+   concurrent multipath are separate projects; ordinary QUIC clone reuse
+   and validated handover are not substitutes for them. Missing MPTCP,
+   UDP-Lite and SCTP are not by themselves abstract-API defects.
+
+**Evidence still needed before deployment claims:**
+
+- **NAT:** on home Wi-Fi the discovery and application hosts saw the same
+  public tuple when the client sent first from its retained STUN socket;
+  the application reply was verified on that socket. The same-host control
+  also passed. The unprimed, distinct-host Rendezvous remains open: no
+  first inbound payload was verified in that run. The new negotiated checks
+  have loopback coverage, not a separate public-host field pass.
+  See :doc:`deployment-validation`.
+- **Contention:** the symmetric, unequal-delay and unequal-loss TCP controls
+  were run twice on Linux; see :doc:`deployment-validation` for both sets
+  of receiver shares and the CI command. They verify progress and payload
+  integrity, not WFQ proportions across independent congestion controllers.
+  Contention across actual network paths and physical-interface handover
+  remain field checks. Mixed QUIC stream/DATAGRAM progress is tested on one
+  lossy link, not under these five TCP profiles.
+- **Portability:** exercise the optional multicast bindings between real
+  hosts and the Network.framework TLS listener with an authorized identity.
+  Do not promote those combinations to verified based on a mocked binding
+  or a different backend's successful handshake.
 
 YANG scope
 ----------

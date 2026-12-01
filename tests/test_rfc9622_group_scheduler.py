@@ -1,5 +1,9 @@
 """RFC 9622 Section 8.1.5 and 9.2.4/9.2.6: Connection Group send scheduling."""
 import asyncio
+import socket
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,6 +13,7 @@ from pytaps.transportProperties import (
     PRIORITY_AWARE_SCHEDULERS,
     normalize_conn_scheduler,
 )
+from pytaps.transports import QuicAssociationManager
 
 
 class RecordingTransport:
@@ -301,6 +306,37 @@ def test_section_8_1_5_weighted_fair_queueing_splits_capacity_by_priority():
     loop.close()
 
 
+def test_quic_capacity_budget_uses_only_writable_competitors_and_current_weights():
+    loop, (a, b), _ = _group(protocol="quic")
+    try:
+        assoc = QuicAssociationManager(loop=loop)
+        assoc.stream_write_buffer_high_water = 9000
+        assoc.association_write_buffer_high_water = 12000
+        sa = Mock(connection=a, stream_id=0, raw_closed=False, _send_tasks={1})
+        sb = Mock(connection=b, stream_id=4, raw_closed=False, _send_tasks=set())
+        assoc.stream_transports.update((sa, sb))
+        streams = {i: SimpleNamespace(is_blocked=False, max_stream_data_remote=1000,
+                                      sender=SimpleNamespace(highest_offset=0)) for i in (0, 4)}
+        recovery = SimpleNamespace(congestion_window=6000)
+        assoc.protocol = SimpleNamespace(_quic=SimpleNamespace(_loss=recovery, _streams=streams))
+        a.set_property("connPriority", 0)
+        b.set_property("connPriority", 1)
+        assert assoc._stream_write_limit(sa) == 9000  # idle sibling
+        sb._send_tasks.add(1)
+        assert [assoc._stream_write_limit(s) for s in (sa, sb)] == [4000, 2000]
+        streams[4].sender.highest_offset = 1000
+        assert assoc._stream_write_limit(sa) == 9000  # sibling has no flow credit
+        streams[4].max_stream_data_remote += 1
+        recovery.congestion_window = 24000
+        assert [assoc._stream_write_limit(s) for s in (sa, sb)] == [8000, 4000]
+        assoc.stream_write_buffer_high_water = 6000
+        assert [assoc._stream_write_limit(s) for s in (sa, sb)] == [6000, 3000]
+        a.set_property("connScheduler", "Fair Capacity")
+        assert [assoc._stream_write_limit(s) for s in (sa, sb)] == [6000, 6000]
+    finally:
+        loop.close()
+
+
 def _labels_for_scheduler(scheduler):
     loop, (first, second), log = _group(labels=("A", "B"))
     first.set_property("connScheduler", scheduler)
@@ -382,6 +418,98 @@ def test_group_flush_drains_every_member_queue_once():
     assert loop.run_until_complete(second.flush_group_messages()) == []
     assert len(log) == 2
     loop.close()
+
+
+@asynccontextmanager
+async def _tcp_senders_and_peers(passive):
+    security = taps.SecurityParameters.disabled()
+    listener = server = sock = None
+    peers = []
+    members = []
+    try:
+        if passive:
+            local = taps.LocalEndpoint().with_address("127.0.0.1").with_port(0).with_protocol("tcp")
+            listener = await taps.Preconnection(local_endpoint=local, security_parameters=security).listen(timeout=2)
+            port = listener.local_endpoint.port
+        else:
+            accepted = asyncio.Queue()
+            sock = socket.socket()
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            server = await asyncio.start_server(lambda r, w: accepted.put_nowait((r, w)), sock=sock)
+            sock = None  # The server owns the socket now.
+            remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(port).with_protocol("tcp")
+            pre = taps.Preconnection(remote_endpoint=remote, security_parameters=security)
+        for _ in range(2):
+            if passive:
+                sock = socket.socket()
+                sock.setblocking(False)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+                await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+                peers.append(await asyncio.open_connection(sock=sock))
+                sock = None
+                members.append(await listener.accept(timeout=2))
+            else:
+                members.append(await pre.initiate(timeout=2))
+                peers.append(await asyncio.wait_for(accepted.get(), 2))
+        yield members, peers
+    finally:
+        if sock is not None:
+            sock.close()
+        for member in members:
+            member.abort()
+        for _, writer in peers:
+            writer.close()
+        await asyncio.gather(*(w.wait_closed() for _, w in peers), return_exceptions=True)
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        if listener is not None:
+            await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passive", [False, True], ids=["active", "passive"])
+@pytest.mark.parametrize("release", ["resume", "abort"])
+async def test_writable_tcp_member_progresses_while_sibling_is_backpressured(release, passive):
+    async with _tcp_senders_and_peers(passive) as ((slow, fast), peers):
+        slow.connection_group.add_connection(fast)
+        slow_reader, slow_writer = peers[0]
+        slow_writer.transport.pause_reading()
+        raw = slow.transports[0].transport
+        raw.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        raw.set_write_buffer_limits(high=4096, low=2048)
+        filler = b"x" * (512 * 1024)
+        await slow.send(filler)
+        await asyncio.wait_for(asyncio.shield(slow._send_drain_waiter), 2)
+        assert raw.get_write_buffer_size() > 4096
+
+        expired = asyncio.Event()
+
+        async def on_expired(*_args):
+            expired.set()
+
+        slow.on_expired(on_expired)
+        slow.enqueue_message(b"stale", taps.MessageContext(lifetime=0.1))
+        slow.enqueue_message(b"1")
+        slow.enqueue_message(b"2")
+        fast.enqueue_message(b"ok")
+        await fast.flush_group_messages()
+        assert await asyncio.wait_for(peers[1][0].readexactly(2), 2) == b"ok"
+        await asyncio.wait_for(expired.wait(), 2)
+        assert [e["name"] for e in slow.get_event_history()].count("sent") == 1
+        if release == "resume":
+            slow_writer.transport.resume_reading()
+            assert await asyncio.wait_for(slow_reader.readexactly(len(filler) + 2), 5) == filler + b"12"
+            await slow.close()
+        else:
+            pending_writes = list(slow.transports[0]._send_tasks)
+            slow.abort()
+            await asyncio.wait_for(asyncio.gather(*pending_writes), 2)
+            assert [e["name"] for e in slow.get_event_history()].count("send_error") == 2
+            await fast.send(b"!")
+            assert await asyncio.wait_for(peers[1][0].readexactly(1), 2) == b"!"
 
 
 def test_flush_group_messages_on_a_lone_connection_flushes_itself():

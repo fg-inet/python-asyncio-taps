@@ -347,6 +347,7 @@ class FramerStack:
         self._started = False
         self._stopped = False
         self._selected = False
+        self.delivery_deferred = False
 
         for framer in framers:
             self._append(framer)
@@ -577,6 +578,22 @@ class FramerStack:
             await self.transport._write_framer_data(framed)
             return framed
 
+    def input_exceeds_limits(self, byte_limit, item_limit, *, extra_bytes=0, extra_items=0):
+        """Check cursor storage retained between callbacks (not a Framer's private state)."""
+        size = extra_bytes + sum(layer.available for layer in self._layers)
+        items = extra_items + sum(len(layer.spans) for layer in self._layers)
+        for binding in self.bindings:
+            items += len(binding.pending_deliveries)
+            size += sum(len(pending.data) for pending in binding.pending_deliveries)
+        return size > byte_limit or items > item_limit
+
+    def discard_input(self):
+        for layer in self._layers:
+            layer.data.clear()
+            layer.spans.clear()
+        for binding in self.bindings:
+            binding.pending_deliveries.clear()
+
     async def feed_received(self, data, context, end_of_message):
         self._raise_if_failed()
         if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -596,19 +613,26 @@ class FramerStack:
     async def _drain_received(self):
         if self._receive_lock.locked():
             return
+        await self.drain_pending()
+
+    async def drain_pending(self):
         async with self._receive_lock:
             await self._drain_received_locked()
 
     async def _drain_received_locked(self):
+        self.delivery_deferred = False
         while True:
             consumed_data = False
             for binding in list(self.bindings):
                 if not binding.started:
                     continue
+                if self._layers[binding.position].available and self.transport._decoded_queue_full():
+                    self.delivery_deferred = True
+                    return
 
                 if binding.pending_deliveries:
                     consumed_data |= self._fulfill_pending_delivery(binding)
-                    if binding.pending_deliveries:
+                    if binding.pending_deliveries or self.transport._decoded_queue_full():
                         continue
 
                 if binding.passthrough:
@@ -648,7 +672,7 @@ class FramerStack:
     def _fulfill_pending_delivery(self, binding):
         layer = self._layers[binding.position]
         consumed = False
-        while binding.pending_deliveries and layer.available:
+        while binding.pending_deliveries and layer.available and not self.transport._decoded_queue_full():
             pending = binding.pending_deliveries[0]
             amount = min(pending.remaining, layer.available)
             pending.data.extend(layer.data[:amount])
@@ -668,7 +692,7 @@ class FramerStack:
     def _drain_passthrough(self, binding):
         layer = self._layers[binding.position]
         consumed = False
-        while layer.spans:
+        while layer.spans and not self.transport._decoded_queue_full():
             data, context, end_of_message = layer.pop_span()
             self.deliver(
                 binding,
@@ -740,10 +764,7 @@ class FramerStack:
             )
             return None
 
-        self.transport.framer_buffer.append(
-            (data, context, bool(end_of_message))
-        )
-        self.transport._wake_receive_waiter()
+        self.transport._enqueue_decoded(data, context, bool(end_of_message))
         return data
 
     def deliver_and_advance_receive_cursor(

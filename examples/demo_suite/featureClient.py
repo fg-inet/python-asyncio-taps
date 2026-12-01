@@ -59,6 +59,8 @@ def build_local_endpoint(args):
 def build_transport_properties(args):
     if args.transport == "udp":
         properties = taps.TransportProperties().unreliable_datagram()
+        if args.allow_unchecked_udp:
+            properties.allow_unchecked_receive()
     else:
         properties = taps.TransportProperties().reliable_inorder_stream()
         properties.prefer("multistreaming")
@@ -156,6 +158,7 @@ class FeatureClient:
         local = build_local_endpoint(args)
         properties = build_transport_properties(args)
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[local] if local is not None else [],
             remote_endpoints=[remote],
             transport_properties=properties,
@@ -310,6 +313,8 @@ def parse_args():
         choices=["auto", "tcp", "udp"],
         default="auto",
     )
+    parser.add_argument("--allow-unchecked-udp", action="store_true",
+                        help="permit receiving IPv4 UDP datagrams without a checksum")
     return parser.parse_args()
 
 

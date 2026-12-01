@@ -1,0 +1,367 @@
+"""Receiver goodput of two backlogged TAPS group members on one loopback link."""
+import asyncio
+import hashlib
+import logging
+import os
+import socket
+import subprocess
+from collections import deque
+from contextlib import AsyncExitStack
+from pathlib import Path
+
+import pytest
+
+import pytaps as taps
+
+
+LOCAL = ("127.0.0.1", 0)
+KEYS = Path(__file__).parent / "keys"
+
+
+@pytest.mark.asyncio
+async def test_independent_tcp_group_receiver_goodput(caplog):
+    """Report, but do not promise, WFQ shares across two kernel TCP sockets."""
+    loop = asyncio.get_running_loop()
+    caplog.set_level(logging.WARNING, logger="pytaps.transports")
+    connected = asyncio.Queue()
+    path_ports = os.environ.get("PYTAPS_TCP_PATH_PORTS")
+    offered = 2 * 1024 * 1024
+    chunk = 32768
+    receiver = Receiver(offered)
+
+    async def drain(member, reader):
+        while receiver.totals[member] < offered:
+            data = await reader.read(16384)
+            assert data, f"early EOF on member {member}"
+            receiver.record(member, data)
+
+    async with AsyncExitStack() as stack:
+        async def connect(port):
+            server = await asyncio.start_server(lambda r, w: connected.put_nowait((r, w)), LOCAL[0], port)
+            await stack.enter_async_context(server)
+            remote = (taps.RemoteEndpoint().with_address(LOCAL[0]).with_protocol("tcp")
+                      .with_port(server.sockets[0].getsockname()[1]))
+            pre = taps.Preconnection(remote_endpoint=remote, security_parameters=taps.SecurityParameters.disabled())
+            return await pre.initiate(timeout=3)
+
+        port_a, port_b = map(int, path_ports.split(",")) if path_ports else (0, 0)
+        a = await connect(port_a)
+        stack.push_async_callback(a.close_group)
+        if path_ports:
+            # Separate server ports let tc impair one flow without changing
+            # either socket's scheduler priority or inspecting its payload.
+            b = await connect(port_b)
+            a.connection_group.add_connection(b)
+        else:
+            b = await a.clone()
+            await b.wait_ready(timeout=3)
+        peer_ports = set()
+        readers = []
+        for member in (0, 1):
+            reader, writer = await asyncio.wait_for(connected.get(), 3)
+            peer_ports.add(writer.get_extra_info("peername")[1])
+            stack.push_async_callback(writer.wait_closed)
+            stack.callback(writer.close)
+            readers.append(reader)
+            if path_ports:
+                assert writer.get_extra_info("sockname")[1] == (port_a, port_b)[member]
+        assert len(peer_ports) == 2
+        a.set_property("connScheduler", "Weighted Fair Queueing")
+        expected = []
+        for member, conn in enumerate((a, b)):
+            conn.set_property("connPriority", member)
+            digest = hashlib.sha256()
+            for seq in range(offered // chunk):
+                data = seq.to_bytes(4, "big") + bytes([member]) * (chunk - 4)
+                conn.enqueue_message(data)
+                digest.update(data)
+            expected.append(digest.digest())
+
+        tasks = [asyncio.create_task(drain(i, r)) for i, r in enumerate(readers)]
+        try:
+            await asyncio.sleep(0)  # Both readers are awaiting data before the flush.
+            start = loop.time()
+            tasks.append(asyncio.create_task(a.flush_group_messages()))
+            await asyncio.wait_for(asyncio.gather(*tasks), 45)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert receiver.totals == [offered, offered]
+        assert [h.digest() for h in receiver.digests] == expected
+        elapsed = receiver.arrivals[-1][0] - start
+        counts, duration = receiver.concurrent_window()
+        print(f"TCP {os.getenv('PYTAPS_TCP_SCENARIO', 'unshaped')}: aggregate "
+              f"{16 * offered / elapsed / 1e6:.2f} Mbit/s; overlap {duration:.3f}s, A/B bytes={counts}")
+        if duration and sum(counts):
+            rates = [round(n * 8 / duration / 1e6, 3) for n in counts]
+            print(f"Overlap A/B Mbit/s={rates}, A share={counts[0] / sum(counts):.1%}")
+        link_bps = os.environ.get("PYTAPS_TCP_LINK_BPS")
+        if link_bps:
+            assert min(counts) > 0, "both members must make progress during overlap"
+            assert elapsed >= (16 * offered / int(link_bps)) * 0.8
+            if path_ports:
+                # Per-flow kernel RTT/retransmission observations alongside goodput.
+                result = subprocess.run(
+                    ["ss", "-tin", f"( dport = :{port_a} or dport = :{port_b} )"],
+                    check=True, capture_output=True, text=True, timeout=3,
+                )
+                print(result.stdout)
+
+
+class FifoLink(asyncio.DatagramProtocol):
+    """One byte clock for all forward packets. No flow IDs, weights or quotas."""
+
+    def __init__(self, target, rate):
+        self.target, self.rate = target, rate
+        self.loop = asyncio.get_running_loop()
+        self.queue = deque()
+        self.timer = None
+        self.peak = 0
+        self.client = None
+        self.sources = set()
+        self.drop_every = 0
+        self.forwarded_or_dropped = self.dropped = 0
+
+    def connection_made(self, transport):
+        self.transport = transport
+        transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+
+    def datagram_received(self, data, addr):
+        if addr == self.target:  # The QUIC association's ACK path is unshaped.
+            self.transport.sendto(data, self.client)
+            return
+        self.client = addr
+        self.sources.add(addr)
+        self.forwarded_or_dropped += 1
+        if self.drop_every and self.forwarded_or_dropped % self.drop_every == 0:
+            self.dropped += 1
+            return
+        self.queue.append(data)
+        self.peak = max(self.peak, len(self.queue))
+        if self.timer is None:
+            self.schedule()
+
+    def schedule(self):
+        self.timer = self.loop.call_later(len(self.queue[0]) / self.rate, self.depart)
+
+    def depart(self):
+        self.timer = None
+        self.transport.sendto(self.queue.popleft(), self.target)
+        if self.queue:
+            self.schedule()
+
+    def close(self):
+        if self.timer is not None:
+            self.timer.cancel()
+        self.queue.clear()
+        self.transport.close()
+
+
+class Receiver(asyncio.DatagramProtocol):
+    def __init__(self, offered):
+        self.offered = offered
+        self.totals = [0, 0]
+        self.digests = [hashlib.sha256(), hashlib.sha256()]
+        self.arrivals = []
+        self.done = asyncio.Event()
+
+    def datagram_received(self, data, addr):
+        self.record(data[0], data)
+
+    def record(self, member, data):
+        self.digests[member].update(data)
+        self.totals[member] += len(data)
+        self.arrivals.append((asyncio.get_running_loop().time(), member, len(data)))
+        if min(self.totals) >= self.offered:
+            self.done.set()
+
+    def window(self, start, stop):
+        """Count only overlapping bytes, even for coalesced QUIC STREAM frames."""
+        counts, times, offset = [0, 0], [], 0
+        for now, member, size in self.arrivals:
+            overlap = min(offset + size, stop) - max(offset, start)
+            if overlap > 0:
+                counts[member] += overlap
+                times.append(now)
+            offset += size
+        assert sum(counts) == stop - start
+        return counts, times[-1] - times[0]
+
+    def concurrent_window(self):
+        """Count reads in (later first read, earlier final read], not startup or tail."""
+        times = [[t for t, m, _ in self.arrivals if m == member] for member in (0, 1)]
+        start, stop = max(t[0] for t in times), min(t[-1] for t in times)
+        counts = [0, 0]
+        for t, member, size in self.arrivals:
+            if start < t <= stop:
+                counts[member] += size
+        return counts, max(0, stop - start)
+
+
+@pytest.mark.parametrize(("arrivals", "expected"), [
+    ([(0, 0, 100), (1, 1, 200), (2, 1, 11), (3, 0, 23), (4, 1, 300)], ([23, 11], 2)),
+    ([(0, 0, 100), (1, 0, 100), (2, 1, 100), (3, 1, 100)], ([0, 0], 0)),
+])
+def test_tcp_concurrent_window(arrivals, expected):
+    receiver = Receiver(0)
+    receiver.arrivals = arrivals
+    assert receiver.concurrent_window() == expected
+
+
+async def quic_sink(receiver, *, datagrams=False):
+    pytest.importorskip("aioquic")
+    from aioquic.asyncio import serve
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import DatagramFrameReceived, StreamDataReceived
+
+    class Peer(QuicConnectionProtocol):
+        def quic_event_received(self, event):
+            if isinstance(event, StreamDataReceived):
+                if event.data:
+                    receiver.record(event.stream_id // 4, event.data)
+            elif isinstance(event, DatagramFrameReceived):
+                receiver.record(1, event.data)
+            else:
+                super().quic_event_received(event)
+
+    config = QuicConfiguration(is_client=False, alpn_protocols=["group-load"])
+    if datagrams:
+        config.max_datagram_frame_size = 65535
+    config.load_cert_chain(KEYS / "localhost.pem", KEYS / "localhost.pem")
+    server = await serve(*LOCAL, configuration=config, create_protocol=Peer)
+    return server, server._transport.get_extra_info("sockname")
+
+
+@pytest.mark.asyncio
+async def test_mixed_quic_load_survives_shared_link_loss():
+    payload = bytes(range(256)) * 512
+    packets = [i.to_bytes(2, "big") + b"d" * 510 for i in range(48)]
+    delivered = []
+    stream = bytearray()
+    ready = asyncio.Event()
+
+    class Sink:
+        def record(self, member, data):
+            if member:
+                delivered.append(data)
+            else:
+                stream.extend(data)
+            if len(stream) >= len(payload) and delivered:
+                ready.set()
+
+    async with AsyncExitStack() as stack:
+        server, address = await quic_sink(Sink(), datagrams=True)
+        stack.callback(server.close)
+        proxy, link = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: FifoLink(address, 384 * 1024), local_addr=LOCAL,
+        )
+        stack.callback(link.close)
+        remote = (taps.RemoteEndpoint().with_address(LOCAL[0])
+                  .with_port(proxy.get_extra_info("sockname")[1]).with_protocol("quic"))
+        security = taps.SecurityParameters()
+        security.add_trust_ca(str(KEYS / "MyRootCA.pem"))
+        security.with_server_name("localhost")
+        security.set_alpn_protocols(["group-load"])
+        a = await taps.Preconnection(remote_endpoint=remote, security_parameters=security).initiate(timeout=5)
+        stack.push_async_callback(a.close_group)
+        b = await a.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        assert b.quic_association is a.quic_association
+        link.drop_every = 17
+        await a.send(payload)
+        for packet in packets:
+            await b.send(packet)
+        await asyncio.wait_for(ready.wait(), 10)
+        assert stream == payload
+        assert 0 < len(delivered) <= len(packets)
+        assert set(delivered) <= set(packets)
+        assert link.dropped and link.peak > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("protocol", "batch"), [
+    pytest.param("udp", True, id="udp-batch"),
+    pytest.param("quic", True, id="quic-batch"),
+    pytest.param("quic", False, id="quic-direct"),
+])
+@pytest.mark.parametrize(("scheduler", "priorities", "target"), [
+    pytest.param("Fair Capacity", (0, 1), 1/2, id="equal"),
+    pytest.param("Weighted Fair Queueing", (0, 1), 2/3, id="favor-A"),
+    pytest.param("Weighted Fair Queueing", (1, 0), 1/3, id="favor-B"),
+])
+async def test_receiver_bandwidth_share(protocol, batch, scheduler, priorities, target):
+    loop = asyncio.get_running_loop()
+    unit = (8 if protocol == "udp" else 32) * 1024
+    offered = 6 * unit  # per member, enough to cover every measured window alone
+    rate = 12 * unit     # nominal forward-link bytes/s
+    receiver = Receiver(offered)
+    async with AsyncExitStack() as stack:
+        props = taps.TransportProperties()
+        if protocol == "quic":
+            server, address = await quic_sink(receiver)
+            stack.callback(server.close)
+            props.require("multistreaming")
+            security = taps.SecurityParameters()
+            security.with_server_name("localhost")
+            security.add_trust_ca(str(KEYS / "MyRootCA.pem"))
+            security.set_alpn_protocols(["group-load"])
+        else:
+            sock, _ = await loop.create_datagram_endpoint(lambda: receiver, local_addr=LOCAL)
+            address = sock.get_extra_info("sockname")
+            stack.callback(sock.close)
+            props.apply_profile("unreliable-datagram")
+            props.set_property("direction", "Unidirectional Send")
+            security = taps.SecurityParameters.disabled()
+
+        transport, link = await loop.create_datagram_endpoint(
+            lambda: FifoLink(address, rate), local_addr=LOCAL,
+        )
+        stack.callback(link.close)
+        port = transport.get_extra_info("sockname")[1]
+        remote = taps.RemoteEndpoint().with_address(LOCAL[0]).with_port(port).with_protocol(protocol)
+        pre = taps.Preconnection(remote_endpoint=remote, transport_properties=props, security_parameters=security)
+        a = await pre.initiate(timeout=5)
+        stack.push_async_callback(a.close_group)
+        if protocol == "quic":
+            b = await a.clone()
+            assert b.quic_association is a.quic_association
+            assert [c.transports[0].stream_id for c in (a, b)] == [0, 4]
+        else:
+            b = await pre.initiate(timeout=5)
+            a.connection_group.add_connection(b)
+        a.set_property("connScheduler", scheduler)
+        expected = []
+        link.peak = 0
+        for member, (conn, size) in enumerate(((a, 1024), (b, 512))):
+            conn.set_property("connPriority", priorities[member])
+            digest = hashlib.sha256()
+            for seq in range(offered // size):
+                data = bytes([member]) * (size - 4) + seq.to_bytes(4, "big")
+                digest.update(data)
+                if batch:
+                    conn.enqueue_message(data)
+                else:
+                    await conn.send(data)
+            expected.append(digest.digest())
+
+        if batch:
+            await a.flush_group_messages()
+        await asyncio.wait_for(receiver.done.wait(), 10)
+        assert receiver.totals == [offered, offered]
+        assert [h.digest() for h in receiver.digests] == expected
+        assert link.peak >= 4, "the senders never queued competing packets"
+        assert len(link.sources) == (2 if protocol == "udp" else 1)
+
+        # Exclude startup and the tail where the faster sender has drained.
+        counts, seconds = receiver.window(unit, 4 * unit)
+        assert seconds > (3 * unit / rate) * 0.5, "did not observe sustained contention"
+        share = counts[0] / sum(counts)
+        speeds = [round(n / seconds / 1024, 1) for n in counts]
+        print(f"{protocol} {'batch' if batch else 'direct'} {scheduler} {priorities}: "
+              f"A/B={counts} payload bytes in {seconds:.3f}s ({speeds} KiB/s), "
+              f"A share={share:.1%}, target={target:.1%}")
+        assert share == pytest.approx(target, abs=0.06)
+        for n in (1, 2, 3):
+            subwindow, _ = receiver.window(n * unit, (n + 1) * unit)
+            assert subwindow[0] / unit == pytest.approx(target, abs=0.15), subwindow

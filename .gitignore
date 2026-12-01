@@ -16,3 +16,18 @@ tests/keys/
 build/
 dist/
 pytaps.egg-info/
+
+# Local OpenSSL output from mktestcert.sh when run at the repository root.
+/ca.cnf
+/ca.crt
+/ca.key
+/ca.index*
+/ca.serial*
+/[0-9A-Fa-f][0-9A-Fa-f]*.pem
+/server.cnf
+/server.crt
+/server.key
+/server.req
+
+# Local Homebrew header symlink used for native builds.
+/pcre2.h

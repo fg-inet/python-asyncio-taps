@@ -26,13 +26,16 @@ class TestServer:
 
     async def handle_connection_received(self, connection):
         logger.info("Received new Connection.")
-        self.connection = connection
-        self.connection.on_received_partial(self.handle_received_partial)
-        self.connection.on_received(self.handle_received)
-        self.connection.on_sent(self.handle_sent)
-        await self.connection.receive(min_incomplete_length=1, max_length=-1)
-        # await self.connection.receive(min_incomplete_length=4, max_length=3)
-        # self.connection.on_sent(handle_sent)
+        connection.on_received_partial(self.handle_received_partial)
+        connection.on_received(self.handle_received)
+        connection.on_sent(self.handle_sent)
+        await self.receive_next(connection, max_length=-1)
+
+    async def receive_next(self, connection, max_length=5):
+        try:
+            await connection.receive(min_incomplete_length=1, max_length=max_length)
+        except EOFError:
+            connection.close()
 
     async def handle_received_partial(self, data, context, end_of_message,
                                       connection):
@@ -41,29 +44,19 @@ class TestServer:
             data,
             context.end_of_message,
         )
-        self.loop.create_task(
-            self.connection.receive(min_incomplete_length=1, max_length=5)
-        )
-        reply_context = None
-        if self.connection.protocol == "udp":
-            reply_context = self.connection.new_message_context(
-                safelyReplayable=True,
-                final=False,
-            )
-        await self.connection.send(data, reply_context)
+        await self.echo(data, connection, context.final and end_of_message)
 
     async def handle_received(self, data, context, connection):
         logger.info("Received message %s from %s.", data, context.remote_address)
-        self.loop.create_task(
-            self.connection.receive(min_incomplete_length=1, max_length=5)
-        )
-        reply_context = None
-        if self.connection.protocol == "udp":
-            reply_context = self.connection.new_message_context(
-                safelyReplayable=True,
-                final=False,
-            )
-        await self.connection.send(data, reply_context)
+        await self.echo(data, connection, context.final)
+
+    async def echo(self, data, connection, final):
+        reply = connection.new_message_context(safelyReplayable=connection.protocol == "udp", final=final)
+        await connection.send(data, reply)
+        if final:
+            await connection.close()
+        else:
+            await self.receive_next(connection)
 
     async def handle_listen_error(self):
         logger.warning("Listen Error occured.")
@@ -95,7 +88,7 @@ class TestServer:
 
         logger.info("Created endpoint objects.")
 
-        sp = None
+        sp = taps.SecurityParameters.disabled()
         if args.secure or args.trust_ca or args.local_identity:
             # Use TLS
             sp = taps.SecurityParameters()
@@ -114,6 +107,8 @@ class TestServer:
             tp.ignore("reliability")
         else:
             tp = taps.TransportProperties().reliable_inorder_stream()
+        if self.reliable in {"False", "Both"} and args.allow_unchecked_udp:
+            tp.allow_unchecked_receive()
 
         self.preconnection = taps.Preconnection(
             local_endpoints=[lp],
@@ -133,6 +128,8 @@ class TestServer:
 if __name__ == "__main__":
     # Parse arguments
     ap = argparse.ArgumentParser(description='PyTAPS test server.')
+    ap.add_argument("--allow-unchecked-udp", action="store_true",
+                    help="permit receiving IPv4 UDP datagrams without a checksum")
     ap.add_argument('--interface', '-i', default=None)
     ap.add_argument('--local-address', '--address', '-a', nargs='?',
                     default=None)

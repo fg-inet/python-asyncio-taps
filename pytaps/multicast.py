@@ -18,7 +18,7 @@ def _got_packet(listener, packet):
         listener,
         payload,
         packet.source_port,
-        source_address=getattr(packet, "source_address", None),
+        source_address=packet.source_addr,
     )
 
 

@@ -73,6 +73,64 @@ On the local machine:
 This path exercises `safelyReplayable`, datagram message boundaries, and the
 UDP send/receive path.
 
+Linux can require full UDP receive checksums on IPv4. For the same guarantee
+on macOS, use the Linode's native IPv6 address and bind the server to `::`.
+If unchecked IPv4 datagrams are acceptable for this demo, add
+`--allow-unchecked-udp` on the macOS side instead. The flag does not change
+outgoing checksums.
+
+### Checking a STUN mapping
+
+From the local checkout, run this against a Linux host you control. It needs
+Python 3, SSH key access with a known host key, and one unused IPv4 UDP port
+already reachable from this machine:
+
+```sh
+./.venv/bin/python examples/demo_suite/udpMappingCheck.py \
+  --ssh USER@LINODE_IP --address LINODE_IP --port 7778
+```
+
+The short-lived peer uses only the standard library. SSH carries signaling;
+on macOS the IPv4-only checker needs the same `--allow-unchecked-udp` opt-in.
+UDP carries discovery and both application messages. The peer sends only
+after the signaled address matches the source it observed, then verifies the
+reply came from that same address and port. No install or firewall change
+is made on the remote host. By default, discovery and data use the same
+public UDP socket. Add `--separate-peer-port` to send the first application
+datagram from a different ephemeral source port on the same public IP.
+From a home network or hotspot, compare the two runs. A PASS with
+`translation observed: yes` means the peer saw a different address or port
+from the local bind and verified the reply. Success only in same-port mode
+is consistent with endpoint-dependent filtering, not proof of its cause.
+Neither one-host mode tests a peer on a different public IP.
+
+For the field check, use **two distinct public hosts you control** and a client
+behind a translating IPv4 network. Keep discovery on the first host and add an
+application peer on the second:
+
+```sh
+./.venv/bin/python examples/demo_suite/udpMappingCheck.py \
+  --ssh "$STUN_SSH" --address "$STUN_IP" --port "$STUN_PORT" \
+  --peer-ssh "$APP_SSH" --peer-address "$APP_IP" --peer-port "$APP_PORT"
+```
+
+Set the six variables to the hosts' SSH destinations, public IPv4 addresses,
+and available UDP ports first. Add `--allow-unchecked-udp` on macOS if the
+weaker receive policy is acceptable. Both hosts need Python 3 and known SSH
+host keys; the controller sends each a temporary process, not an installation.
+The application host only receives a destination over SSH after discovery's
+observation agrees with the signaled tuple. It sends first and checks the
+reply on its connected UDP socket. A PASS with `translation observed: no`
+is a useful control, not a NAT pass. A timeout is a result to investigate,
+not a reason to disable filtering. This is not ICE or a general NAT classifier.
+
+This checker deliberately keeps the application peer first: it does not enable
+PyTAPS' optional per-peer STUN connectivity checks. To test a negotiated path
+instead, configure the signaled UDP Remote Endpoint with
+`with_rendezvous_check(username, shared_secret)` and use a peer that supports
+the same short-term SHA-256 STUN checks and sends an application message.
+Do not count that result as a peer-first pass.
+
 ## 3. Rendezvous
 
 Rendezvous needs both hosts to be able to connect to each other on the selected
@@ -134,6 +192,10 @@ address or network identity changes; the example starts the policy monitor
 automatically. `--interface-address` is an explicit, fixed local-address
 constraint.
 
+For an IPv4 group the native receiver cannot enforce checksum presence.
+Use `--allow-unchecked-udp` only if that is acceptable; the IPv6 example
+above keeps full receive coverage.
+
 Sender:
 
 ```bash
@@ -146,6 +208,10 @@ Sender:
   --source SOURCE_IP \
   --interface-address SENDER_INTERFACE_IP
 ```
+
+To see publisher pacing, use `--interval-ms 0 --max-send-rate 64` with that
+same eight-byte `hello-v6` payload. Even though the example queues all five
+messages immediately, the rate limit admits one per rolling second.
 
 Install the optional multicast bindings first if needed:
 

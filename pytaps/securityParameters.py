@@ -1,7 +1,9 @@
 import hashlib
+import inspect
 import os
 import re
 import ssl
+from functools import cache
 
 from .utility import setup_logger
 
@@ -11,6 +13,17 @@ _PEM_CERTIFICATE_PATTERN = re.compile(
     br"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
     re.DOTALL,
 )
+
+_QUIC_SUITES = frozenset({
+    "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+})
+
+
+@cache
+def _default_cipher_names():
+    suites = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).get_ciphers()
+    return {v: frozenset(s["name"] for s in suites if s["protocol"] == v)
+            for v in ("TLSv1.2", "TLSv1.3")}
 
 
 def _certificate_bytes(value):
@@ -75,7 +88,10 @@ class SecurityParameters:
 
     """
 
-    def __init__(self):
+    def __init__(self, *, mode="required"):
+        if mode not in {"required", "disabled", "opportunistic"}:
+            raise ValueError(f"Unknown security mode: {mode}")
+        self._mode = mode
         self.identity = None
         self.trustedCA = []
         self.allowed_security_protocols = []
@@ -87,12 +103,61 @@ class SecurityParameters:
         self.public_key = None
         self.alpn_protocols = []
         self.server_name = None
-        self.require_peer_authentication = True
+        self.require_peer_authentication = mode == "required"
         self.cipher_suites = None
         self.session_cache_capacity = None
         self.session_cache_lifetime = None
         self.trust_verification_callback = None
         self.identity_challenge_callback = None
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @classmethod
+    def disabled(cls):
+        return cls(mode="disabled")
+
+    @classmethod
+    def opportunistic(cls):
+        return cls(mode="opportunistic")
+
+    def tls_versions(self):
+        supported = {"tls12": ssl.TLSVersion.TLSv1_2, "tls13": ssl.TLSVersion.TLSv1_3}
+        versions = set()
+        for value in self.allowed_security_protocols:
+            key = str(value).lower().replace(".", "").replace("_", "")
+            if key not in supported:
+                raise ValueError(f"Unsupported allowed security protocol: {value!r}")
+            versions.add(supported[key])
+        return versions
+
+    def eligible_protocols(self, *, quic_available):
+        versions = self.tls_versions()
+        if self.unsupported_handshake_parameters():
+            return set()
+        if self.mode == "disabled":
+            if versions:
+                raise ValueError("Disabled security cannot enforce allowed TLS versions")
+            if self.cipher_suites is not None:
+                raise ValueError("Disabled security cannot enforce ciphersuites")
+            return {"tcp", "udp"}
+        protocols = {"tls-tcp"} if self.cipher_suites is None or self.tcp_cipher_policy() else set()
+        if (quic_available and (not versions or ssl.TLSVersion.TLSv1_3 in versions)
+                and (self.cipher_suites is None or self.quic_cipher_names())):
+            protocols.add("quic")
+        if (self.mode == "opportunistic" and not versions and self.cipher_suites is None
+                and not self.require_peer_authentication and not self.pinned_server_certificates
+                and self.trust_verification_callback is None):
+            protocols.update(("tcp", "udp"))
+        return protocols
+
+    def unsupported_handshake_parameters(self):
+        return [name for name, supplied in (
+            ("securityAlgorithms", bool(self.security_algorithms)),
+            ("preSharedKey", self.pre_shared_key is not None),
+            ("privateKeyCallbackHandle", self.private_key_callback_handle is not None),
+        ) if supplied]
 
     def add_identity(self, identity):
         """ Adds a local identity with which to
@@ -223,9 +288,12 @@ class SecurityParameters:
         callback = self.trust_verification_callback
         if callback is None:
             return True
-        chain = list(peer_certificate_chain or [])
         try:
-            accepted = callback(chain)
+            accepted = callback(_flatten_certificates(list(peer_certificate_chain or [])))
+            if inspect.isawaitable(accepted):
+                if inspect.iscoroutine(accepted):
+                    accepted.close()
+                raise TypeError("Trust verification callbacks must return a synchronous decision")
         except Exception as exc:
             logger.warning("Trust verification callback rejected the peer.")
             raise ssl.SSLCertVerificationError(
@@ -238,9 +306,54 @@ class SecurityParameters:
             )
         return True
 
+    @staticmethod
+    def supported_cipher_suites():
+        """Exact configurable suite names; availability also depends on the candidate."""
+        return tuple(sorted(_QUIC_SUITES.union(*_default_cipher_names().values())))
+
+    @property
+    def cipher_suites(self):
+        return self._cipher_suites
+
+    @cipher_suites.setter
+    def cipher_suites(self, suites):
+        if suites is None:
+            self._cipher_suites = None
+            return
+        if isinstance(suites, str):
+            suites = suites.split(":")
+        if not isinstance(suites, (tuple, list)) or not suites:
+            raise ValueError("Expected a nonempty list of exact ciphersuite names")
+        supported = self.supported_cipher_suites()
+        for name in suites:
+            if name not in supported:
+                raise ValueError(f"Unsupported ciphersuite: {name!r}")
+        self._cipher_suites = tuple(dict.fromkeys(suites))
+
     def set_cipher_suites(self, cipher_suites):
         self.cipher_suites = cipher_suites
-        logger.info("Configured cipher suites.")
+        return self
+
+    def quic_cipher_names(self):
+        return tuple(s for s in self.cipher_suites or () if s in _QUIC_SUITES)
+
+    def tcp_cipher_policy(self, context=None):
+        """Allowed suites by usable TLS version for an explicit allowlist."""
+        versions = self.tls_versions()
+        policy = {}
+        for version, label in ((ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")):
+            if versions and version not in versions:
+                continue
+            enabled = (_default_cipher_names()[label] if context is None else
+                       {s["name"] for s in context.get_ciphers() if s["protocol"] == label})
+            allowed = tuple(s for s in self.cipher_suites if s in enabled)
+            if not allowed:
+                continue
+            if (version == ssl.TLSVersion.TLSv1_3 and not hasattr(ssl.SSLContext, "set_ciphersuites")
+                    and enabled.difference(allowed)):
+                continue  # set_ciphers() cannot restrict TLS 1.3 on these Python versions.
+            policy[version] = allowed
+        return policy
 
     def set_session_cache_capacity(self, capacity):
         if (
@@ -300,12 +413,13 @@ class SecurityParameters:
 
     def get_configuration(self):
         return {
+            "mode": self.mode,
             "identity": self.identity,
             "trustedCAs": list(self.trustedCA),
             "allowedSecurityProtocols": list(self.allowed_security_protocols),
             "pinnedServerCertificate": list(self.pinned_server_certificates),
             "securityAlgorithms": list(self.security_algorithms),
-            "preSharedKey": self.pre_shared_key,
+            "preSharedKey": "[redacted]" if self.pre_shared_key is not None else None,
             "privateKey": self.private_key,
             "privateKeyCallbackHandle": self.private_key_callback_handle,
             "publicKey": self.public_key,

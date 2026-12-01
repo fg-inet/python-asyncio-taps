@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import socket
+from collections import deque
 
 try:
     import netifaces
@@ -9,8 +10,8 @@ except ImportError:
 
 from . import transports as transport_impl
 from .connection import Connection
-from .connection_context import ConnectionContext
 from .endpoint import RemoteEndpoint
+from .rendezvous_checks import peer_checks
 from .multicast import (
     do_join,
     do_leave,
@@ -18,10 +19,16 @@ from .multicast import (
     leave_subscription,
 )
 from .transports import QuicAssociationManager, TcpTransport, UdpTransport
+from .transportProperties import PreferenceLevel
+from .udp import checksum_mode, open_udp_endpoint, send_with_controls, set_udp_reading, start_ecn_reader
 from .utility import (
+    EVENT_HISTORY_LIMIT,
     ConnectionState,
     build_protocol_candidates,
+    constrained_bindings,
     current_task_or_none,
+    has_path_constraints,
+    path_satisfies_constraints,
     schedule_callback,
     setup_logger,
 )
@@ -75,9 +82,11 @@ class Listener:
         self.loop = self.preconnection.loop
         self.framers = tuple(self.preconnection.framers)
         self.active_ports = {}
+        self._multicast_source_opens = set()
         self.protocol = None
         self.quic_association = None
         self.listen_task = None
+        self._rendezvous_udp_bindings = getattr(preconnection, "_rendezvous_udp_bindings", {})
         self.state = ConnectionState.ESTABLISHING
         self._listen_waiter = self.loop.create_future()
         self._connection_waiters = []
@@ -103,7 +112,8 @@ class Listener:
         self._resources_closed = False
         self._stopped_waiter = self.loop.create_future()
         self.last_error = None
-        self._event_history = []
+        self._event_history = deque(maxlen=EVENT_HISTORY_LIMIT)
+        self._event_count = 0
         self._context_listening_recorded = False
         self._context_detached = False
         self.connection_context.attach_listener(self)
@@ -144,27 +154,29 @@ class Listener:
         return self
 
     def accept(self, timeout=None):
-        if self._accepted_connections:
-            connection = self._accepted_connections.pop(0)
-
-            async def _return_queued_connection():
-                return connection
-
-            return self.loop.create_task(_return_queued_connection())
-
+        """Return a cancellable Future for the next accepted Connection."""
         waiter = self.loop.create_future()
-        self._connection_waiters.append(waiter)
+        if self.state is ConnectionState.CLOSED:
+            waiter.set_exception(self.last_error or ConnectionAbortedError("Listener stopped"))
+        elif self._accepted_connections:
+            waiter.set_result(self._accepted_connections.pop(0))
+        else:
+            self._connection_waiters.append(waiter)
 
-        async def _wait_for_connection():
-            try:
-                if timeout is None:
-                    return await waiter
-                return await asyncio.wait_for(waiter, timeout)
-            finally:
+            def expire():
+                if not waiter.done():
+                    waiter.set_exception(TimeoutError())
+
+            timer = self.loop.call_later(timeout, expire) if timeout is not None else None
+
+            def cleanup(_):
+                if timer is not None:
+                    timer.cancel()
                 if waiter in self._connection_waiters:
                     self._connection_waiters.remove(waiter)
 
-        return self.loop.create_task(_wait_for_connection())
+            waiter.add_done_callback(cleanup)
+        return waiter
 
     def _record_event(self, name, **details):
         event = {
@@ -173,6 +185,7 @@ class Listener:
             "details": details,
         }
         self._event_history.append(event)
+        self._event_count += 1
         self.connection_context.record_event(
             name,
             source="listener",
@@ -207,6 +220,9 @@ class Listener:
         if self.state is ConnectionState.CLOSED and self._stopped_waiter.done():
             return
         self.state = ConnectionState.CLOSED
+        if not self._listen_waiter.done():
+            self._listen_waiter.set_exception(ConnectionAbortedError("Listener stopped"))
+            self._listen_waiter.exception()
         self._record_event("stopped", last_error=str(self.last_error) if self.last_error else None)
         self._detach_from_connection_context()
         if not self._stopped_waiter.done():
@@ -215,6 +231,9 @@ class Listener:
             if not waiter.done():
                 waiter.set_exception(ConnectionAbortedError("Listener stopped"))
         self._connection_waiters.clear()
+        if self.connection_received is None:
+            for unclaimed in self._accepted_connections:
+                unclaimed.abort("Listener stopped before accept")
         self._accepted_connections.clear()
 
     def _fail_listen(self, error):
@@ -226,6 +245,7 @@ class Listener:
         self._detach_from_connection_context()
         if not self._listen_waiter.done():
             self._listen_waiter.set_exception(error)
+            self._listen_waiter.exception()
         if not self._stopped_waiter.done():
             self._stopped_waiter.set_result(self)
         for waiter in self._connection_waiters:
@@ -258,15 +278,17 @@ class Listener:
             return str(first).casefold() == str(second).casefold()
 
     def _connection_matches_remote_constraints(self, connection):
+        return self._matches_remote(connection.remote_endpoint, connection.protocol)
+
+    def _matches_remote(self, remote, protocol, *, strict_port=False):
         if not self._resolved_remote_constraints:
             return True
-        remote = connection.remote_endpoint
         if remote is None:
             return False
         for constraint in self._resolved_remote_constraints:
             if (
                 constraint.protocol is not None
-                and constraint.protocol != connection.protocol
+                and constraint.protocol != protocol
             ):
                 continue
             address = constraint.effective_address()
@@ -275,11 +297,11 @@ class Listener:
                 and not self._addresses_equal(address, remote.effective_address())
             ):
                 continue
-            port = constraint.effective_port(connection.protocol)
+            port = constraint.effective_port(protocol)
             if (
                 port is not None
                 and port != remote.port
-                and not self.preconnection._rendezvous_mode
+                and (strict_port or not self.preconnection._rendezvous_mode)
             ):
                 continue
             return True
@@ -295,13 +317,18 @@ class Listener:
         if connection_context is not None:
             template.connection_context = connection_context
         elif self.transport_properties.get("isolateSession"):
-            template.connection_context = ConnectionContext()
+            template.connection_context = self.connection_context.isolated()
             template.connection_context.register_preconnection()
         return Connection(template)
 
     def _deliver_connection(self, connection):
         if self.state is not ConnectionState.ESTABLISHED:
             self._reject_connection(connection, "Listener is not accepting connections")
+            return False
+        if not path_satisfies_constraints(
+            connection.local_endpoint, self.transport_properties, self.connection_context
+        ):
+            self._reject_connection(connection, "Local path no longer satisfies Listener constraints")
             return False
         if not self._connection_matches_remote_constraints(connection):
             self._reject_connection(
@@ -324,10 +351,11 @@ class Listener:
                 "connection_received",
                 remote_endpoint=connection.remote_endpoint,
             )
-        if self._connection_waiters:
+        while self._connection_waiters:
             waiter = self._connection_waiters.pop(0)
             if not waiter.done():
                 waiter.set_result(connection)
+                break
         else:
             self._accepted_connections.append(connection)
         if not self.preconnection._rendezvous_mode:
@@ -405,7 +433,7 @@ class Listener:
                     else None
                 ),
                 "connectionContext": self.connection_context.get_snapshot(),
-                "eventCount": len(self._event_history),
+                "eventCount": self._event_count,
                 "lastEvent": self._event_history[-1] if self._event_history else None,
                 "lastError": str(self.last_error) if self.last_error else None,
             },
@@ -419,6 +447,7 @@ class Listener:
         return self.transport_properties.get_property(prop, default)
 
     def get_event_history(self):
+        """Return the latest 50 events in chronological order."""
         return list(self._event_history)
 
     def get_connection_context(self):
@@ -484,6 +513,25 @@ class Listener:
             await asyncio.wait_for(waiter, timeout)
         return self
 
+    def _start_multicast_source(self, transport):
+        async def open_source():
+            try:
+                await transport.passive_open(None, self)
+            except (Exception, asyncio.CancelledError) as error:
+                await transport._close_raw()
+                try:
+                    await transport._stop_framers()
+                except Exception:
+                    logger.exception("Failed to stop multicast source Framer")
+                if isinstance(error, asyncio.CancelledError):
+                    transport.connection._report_connection_error(ConnectionAbortedError("Listener stopped"))
+                    raise
+                transport.connection._report_connection_error(error)
+
+        task = self.loop.create_task(open_source())
+        self._multicast_source_opens.add(task)
+        task.add_done_callback(self._multicast_source_opens.discard)
+
     async def stop(self):
         if (
             self.state is ConnectionState.CLOSED
@@ -518,6 +566,11 @@ class Listener:
         self._multicast_refresh_interfaces.clear()
 
         await self._close_owned_resources()
+        if self._multicast_source_opens:
+            opening = tuple(self._multicast_source_opens)
+            for task in opening:
+                task.cancel()
+            await asyncio.gather(*opening, return_exceptions=True)
         was_closed = self.state is ConnectionState.CLOSED
         if not was_closed:
             self._mark_stopped()
@@ -659,7 +712,7 @@ class Listener:
             )
         if self.state is not ConnectionState.ESTABLISHED:
             return
-        if not changes.get("interfaces"):
+        if not changes.get("interfaces") and not changes.get("pvds"):
             return
         self._cancel_policy_reconcile_retry(reset=True)
         self._policy_reconcile_requested = True
@@ -942,21 +995,24 @@ class Listener:
 
     async def _reconcile_interface_bindings(self):
         for template_index, template in enumerate(self.local_endpoints):
-            if (
-                template.interface is None
-                or template.effective_address() is not None
-                or template.host_name is not None
-                or template.is_multicast
-            ):
+            if template.host_name is not None or template.is_multicast:
                 continue
-            policy = self.connection_context.interface_policy.get(
-                template.interface
-            )
-            if policy is None:
-                continue
-            desired_addresses = set(
-                self._usable_policy_addresses(policy)
-            )
+            if has_path_constraints(self.transport_properties):
+                desired = {
+                    endpoint.address: endpoint for endpoint in constrained_bindings(
+                        template, self.transport_properties, self.connection_context
+                    )
+                }
+            else:
+                if template.interface is None or template.effective_address() is not None:
+                    continue
+                policy = self.connection_context.interface_policy.get(template.interface)
+                if policy is None:
+                    continue
+                desired = {
+                    address: template.clone().with_address(address)
+                    for address in self._usable_policy_addresses(policy)
+                }
             for protocol in self._protocol_candidates:
                 if (
                     template.protocol is not None
@@ -976,10 +1032,9 @@ class Listener:
                     for record in records
                 }
                 for address in sorted(
-                    desired_addresses - existing_addresses
+                    desired.keys() - existing_addresses
                 ):
-                    endpoint = template.clone()
-                    endpoint.address = address
+                    endpoint = desired[address].clone()
                     started = await self._start_candidate(
                         protocol,
                         endpoint,
@@ -997,7 +1052,7 @@ class Listener:
                 for record in records:
                     if (
                         record["endpoint"].effective_address()
-                        not in desired_addresses
+                        not in desired
                     ):
                         summary = self._endpoint_summary(
                             record["endpoint"]
@@ -1091,7 +1146,7 @@ class Listener:
             if resource in self._servers:
                 self._servers.remove(resource)
         elif kind == "datagram":
-            resource.close()
+            record["handler"].stop_accepting()
             if resource in self._datagram_transports:
                 self._datagram_transports.remove(resource)
             await asyncio.sleep(0)
@@ -1213,6 +1268,10 @@ class Listener:
         *,
         template_index,
     ):
+        if not path_satisfies_constraints(
+            local_endpoint, self.transport_properties, self.connection_context
+        ):
+            return False
         local_endpoint.protocol = protocol
         port_key = (template_index, protocol)
         selected_port = self._binding_ports.get(port_key)
@@ -1226,6 +1285,8 @@ class Listener:
 
         if protocol == "udp":
             self.protocol = "udp"
+            if local_endpoint.has_multicast_address and self.transport_properties.get("maxSendRate") != "Unlimited":
+                raise NotImplementedError("maxSendRate is not supported for multicast UDP")
             logger.info(
                 "UDP local endpoint: address %s port: %s",
                 local_endpoint.address,
@@ -1250,6 +1311,8 @@ class Listener:
                         "Multicast listeners require direction "
                         "'Unidirectional Receive'."
                     )
+                checksum_mode(local_endpoint.effective_address(), self.transport_properties,
+                              native_multicast=True, listener=True)
                 resource = join_subscription(
                     self,
                     local_endpoint=local_endpoint,
@@ -1262,17 +1325,30 @@ class Listener:
                 if self._join_ctx is None:
                     self._join_ctx = resource
             else:
-                resource, _ = await self.loop.create_datagram_endpoint(
-                    lambda endpoint=local_endpoint: DatagramHandler(
-                        self,
-                        endpoint,
-                    ),
-                    local_addr=(
-                        local_endpoint.socket_address(),
-                        local_endpoint.port,
-                    ),
-                )
+                binding = self._rendezvous_udp_bindings.get(template_index)
+                mode = checksum_mode(local_endpoint.address, self.transport_properties, listener=True)
+                handler = DatagramHandler(self, local_endpoint, binding=binding)
+                if binding is not None:
+                    if mode == "kernel-filter" and binding.checksum_mode != mode:
+                        raise ValueError("STUN socket may already contain unchecked IPv4 UDP datagrams")
+                    if (binding.checksum_mode == "kernel-filter"
+                            and self.transport_properties.get("fullChecksumRecv") is PreferenceLevel.PROHIBIT):
+                        raise ValueError("STUN socket already requires full UDP checksum coverage")
+                    handler.checksum_mode = binding.checksum_mode
+                    sock = binding.take_socket()
+                    try:
+                        resource, _ = await self.loop.create_datagram_endpoint(lambda: handler, sock=sock)
+                    except BaseException:
+                        sock.close()
+                        raise
+                else:
+                    handler.checksum_mode = mode
+                    resource, _ = await open_udp_endpoint(
+                        self.loop, lambda: handler, mode,
+                        local_addr=(local_endpoint.socket_address(), local_endpoint.port),
+                    )
                 self._datagram_transports.append(resource)
+                binding_metadata["handler"] = handler
                 if ephemeral_port:
                     sockname = resource.get_extra_info("sockname")
                     if sockname:
@@ -1368,15 +1444,10 @@ class Listener:
         logger.info("Starting listener with endpoints: %s.", self.local_endpoints)
 
         # Create set of candidate protocols
-        available_protocols = {"tcp", "udp"}
-        if self.security_context is not None:
-            available_protocols.add("tls-tcp")
-        if transport_impl.aioquic_serve is not None:
-            available_protocols.add("quic")
         protocol_candidates = build_protocol_candidates(
             self.transport_properties,
             connection_context=self.connection_context,
-            available_protocols=available_protocols,
+            available_protocols=self.preconnection._available_protocols(listener=True),
         )
         self._protocol_candidates = list(protocol_candidates)
 
@@ -1418,6 +1489,13 @@ class Listener:
                         (template_index, candidate_endpoint)
                     )
                 continue
+            if has_path_constraints(self.transport_properties) and not endpoint.host_name:
+                listen_endpoints.extend(
+                    (template_index, candidate) for candidate in constrained_bindings(
+                        endpoint, self.transport_properties, self.connection_context
+                    )
+                )
+                continue
             endpoint_addresses = []
             effective_address = endpoint.effective_address()
             if endpoint.host_name and effective_address is None:
@@ -1435,7 +1513,7 @@ class Listener:
                 )
             if effective_address:
                 endpoint_addresses.append(effective_address)
-            if endpoint.interface:
+            if endpoint.interface and not endpoint_addresses:
                 _require_netifaces()
                 local_interface = endpoint.interface
                 try:
@@ -1465,11 +1543,21 @@ class Listener:
                 )
 
         candidate_set = [
-            (protocol, endpoint, template_index)
+            (protocol, concrete, template_index)
             for template_index, endpoint in listen_endpoints
             for protocol in protocol_candidates
             if endpoint.protocol is None or endpoint.protocol == protocol
+            if not (protocol == "udp" and template_index in self._rendezvous_udp_bindings)
+            for concrete in (
+                [endpoint.clone().with_address(host) for host in ("0.0.0.0", "::")]
+                if protocol == "udp" and endpoint.effective_address() is None else [endpoint.clone()]
+            )
         ]
+        if "udp" in protocol_candidates:
+            for index, binding in self._rendezvous_udp_bindings.items():
+                endpoint = self.local_endpoints[index].clone()
+                endpoint.with_address(binding.local[0]).with_port(binding.local[1])
+                candidate_set.append(("udp", endpoint, index))
 
         # Attempt to set up the appropriate listener for the candidate protocol
         started = False
@@ -1488,6 +1576,9 @@ class Listener:
         if started:
             self._refresh_system_policy_paths(record=False)
             self._mark_listening()
+            for record in self._binding_records:
+                if record["kind"] == "datagram" and record["handler"].binding is not None:
+                    record["handler"].start_reading()
         elif not self._listen_waiter.done():
             self._fail_listen(
                 self.last_error
@@ -1520,11 +1611,42 @@ class Listener:
         self._mark_stopped()
 
 
-class DatagramHandler(asyncio.Protocol):
+class _UdpPeerTransport:
+    """One peer's view of a socket shared by a UDP Listener."""
+
+    def __init__(self, handler, address):
+        self.handler = handler
+        self.address = address
+
+    def get_extra_info(self, name):
+        if name == "peername":
+            return self.address
+        if name == "sockname" and self.handler is not None:
+            return self.handler.local_sockname
+        # Socket options would affect every peer sharing the binding.
+        return None
+
+    def sendto(self, data, addr):
+        if self.handler is None or self.handler.transport is None:
+            raise ConnectionAbortedError("UDP peer transport closed")
+        self.handler.transport.sendto(data, self.address)
+
+    def send_with_controls(self, data, **controls):
+        if self.handler is None or self.handler.transport is None:
+            raise ConnectionAbortedError("UDP peer transport closed")
+        send_with_controls(self.handler.transport, data, self.address, **controls)
+
+    def close(self):
+        if self.handler is not None:
+            handler, self.handler = self.handler, None
+            handler.release_peer(self.address)
+
+
+class DatagramHandler(asyncio.DatagramProtocol):
     """ Class required to handle incoming datagram flows
     """
 
-    def __init__(self, preconnection, local_endpoint=None):
+    def __init__(self, preconnection, local_endpoint=None, *, binding=None):
         self.preconnection = preconnection
         self.local_endpoint = (
             local_endpoint.clone()
@@ -1534,72 +1656,128 @@ class DatagramHandler(asyncio.Protocol):
         self.remotes = dict()
         self.preconnection.handler = self
         self.transport = None
+        self.local_sockname = None
+        self.accepting = True
+        self.binding = binding
+        self._peer_checks = {}
+        self.checksum_mode = None
+        self._stop_ecn_reader = None
+
+    def start_reading(self):
+        self._stop_ecn_reader = start_ecn_reader(self.preconnection.loop, self.transport, self)
+        if self.binding is not None and self._stop_ecn_reader is None:
+            set_udp_reading(self.transport, paused=False)
+        if self.binding is not None and self.accepting:
+            for addr, check in self._peer_checks.items():
+                check.start(self.preconnection.loop, self.transport.sendto, addr)
 
     def connection_made(self, transport):
         self.transport = transport
+        if self.binding is not None:
+            self.preconnection.loop.call_soon(lambda: set_udp_reading(transport, paused=True))
+        else:
+            # Let asyncio finish registering its recvfrom reader first (3.11).
+            self.preconnection.loop.call_soon(self.start_reading)
+        if hasattr(transport, "get_extra_info"):
+            self.local_sockname = transport.get_extra_info("sockname")
+            if self.local_sockname:
+                self.local_endpoint.port = self.local_sockname[1]
+                self._peer_checks = peer_checks(self.preconnection._resolved_remote_constraints, self.local_sockname)
         logger.info("New UDP flow.")
         return
 
-    def datagram_received(self, data, addr):
+    def release_peer(self, addr):
+        self.remotes.pop(addr, None)
+        if not self.accepting and not self.remotes and self.transport is not None:
+            self.transport.close()
+
+    def stop_accepting(self):
+        self.accepting = False
+        for check in self._peer_checks.values():
+            check.stop()
+        if not self.remotes and self.transport is not None:
+            self.transport.close()
+
+    def connection_lost(self, exc):
+        for check in self._peer_checks.values():
+            check.stop()
+        if self._stop_ecn_reader is not None:
+            self._stop_ecn_reader()
+            self._stop_ecn_reader = None
+        self.transport = None
+        self.accepting = False
+        for connection in list(self.remotes.values()):
+            connection.transports[0].connection_lost(exc)
+        self.remotes.clear()
+
+    def datagram_received(self, data, addr, *, ecn=None):
+        if self.binding is not None and self.binding.is_discovery_response(data, addr):
+            return
+        check = self._peer_checks.get(addr)
+        if check is not None:
+            if check.consume(data, addr, self.transport.sendto if self.accepting else None):
+                return
+            check.stop()  # Application data won this path, even if a check reply is still in flight.
         logger.info("Received new datagram")
         if addr in self.remotes:
-            self.remotes[addr].transports[0].datagram_received(data, addr)
+            self.remotes[addr].transports[0].datagram_received(data, addr, ecn=ecn)
+            return
+        if not self.accepting:
+            return
+        new_remote_endpoint = RemoteEndpoint().with_address(addr[0]).with_port(addr[1])
+        if self.binding and not self.preconnection._matches_remote(
+            new_remote_endpoint, "udp", strict_port=True
+        ):
             return
         new_connection = self.preconnection._new_connection()
-        new_connection._originating_preconnection = self.preconnection
         new_connection.local_endpoint = self.local_endpoint.clone()
         new_connection.local_endpoints = [new_connection.local_endpoint]
         new_connection.protocol = "udp"
-        new_remote_endpoint = RemoteEndpoint()
         logger.info("Received new connection from " +
                     str(addr[0]) + ":" + str(addr[1]) + ".")
-        new_remote_endpoint.with_address(addr[0])
-        new_remote_endpoint.with_port(addr[1])
         new_connection.remote_endpoint = new_remote_endpoint
         new_connection.remote_endpoints = [new_remote_endpoint]
         logger.info("Created new connection object.")
         new_udp = UdpTransport(new_connection,
                                new_connection.local_endpoint,
                                new_remote_endpoint)
-        new_udp.transport = self.transport
+        peer = _UdpPeerTransport(self, addr)
+        new_udp.transport = peer
+        new_udp.checksum_mode = self.checksum_mode
+        self.remotes[addr] = new_connection
         if new_udp.framer_stack is not None:
-            self.remotes[addr] = new_connection
-            new_udp.datagram_received(data, addr)
+            new_udp.datagram_received(data, addr, ecn=ecn)
             task = new_connection.loop.create_task(
-                new_udp.passive_open(self.transport)
+                new_udp.passive_open(peer, self.preconnection)
             )
             task.add_done_callback(
-                lambda completed, remote=addr: self._passive_open_done(
-                    completed,
-                    remote,
-                )
+                lambda completed: self._passive_open_done(completed, peer, new_connection)
             )
             return
-        if not self.preconnection._deliver_connection(new_connection):
+        if not new_udp.finish_passive_open(self.preconnection):
+            peer.close()
             return
         logger.info("Delivered new connection to listener.")
-        new_udp.datagram_received(data, addr)
-        self.remotes[addr] = new_connection
+        new_udp.datagram_received(data, addr, ecn=ecn)
         return
 
-    def _passive_open_done(self, task, remote):
+    def _passive_open_done(self, task, peer, connection):
         if task.cancelled():
-            self.remotes.pop(remote, None)
+            peer.close()
             return
         error = task.exception()
         if error is None:
             logger.info("Delivered new framed connection to listener.")
             return
-        connection = self.remotes.pop(remote, None)
-        if connection is not None:
-            connection._report_connection_error(error)
+        peer.close()
+        connection._report_connection_error(error)
 
 
 class StreamHandler(asyncio.Protocol):
 
     def __init__(self, listener, protocol_name="tcp", local_endpoint=None):
         new_connection = listener._new_connection()
-        new_connection._originating_preconnection = listener
+        self.listener = listener
         if local_endpoint is not None:
             new_connection.local_endpoint = local_endpoint.clone()
             new_connection.local_endpoints = [new_connection.local_endpoint]
@@ -1624,13 +1802,11 @@ class StreamHandler(asyncio.Protocol):
         self.connection.protocol = self.protocol_name
         if new_tcp.framer_stack is not None:
             task = self.connection.loop.create_task(
-                new_tcp.passive_open(transport)
+                new_tcp.passive_open(transport, self.listener)
             )
             task.add_done_callback(self._passive_open_done)
             return
-        if not self.connection._originating_preconnection._deliver_connection(
-            self.connection
-        ):
+        if not new_tcp.finish_passive_open(self.listener):
             close = getattr(transport, "close", None)
             if callable(close):
                 close()
@@ -1647,10 +1823,16 @@ class StreamHandler(asyncio.Protocol):
         self.connection.loop.create_task(transport._close_raw())
 
     def eof_received(self):
-        self.connection.transports[0].eof_received()
+        return self.connection.transports[0].eof_received()
 
     def data_received(self, data):
         self.connection.transports[0].data_received(data)
+
+    def pause_writing(self):
+        self.connection.transports[0].pause_writing()
+
+    def resume_writing(self):
+        self.connection.transports[0].resume_writing()
 
     def error_received(self, err):
         self.connection.transports[0].error_received(err)

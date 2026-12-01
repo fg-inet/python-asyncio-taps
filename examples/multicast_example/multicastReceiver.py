@@ -45,10 +45,15 @@ class MulticastReceiver:
             local.with_interface(args.interface)
 
         props = taps.TransportProperties().unreliable_datagram()
+        if args.allow_unchecked_udp:
+            props.allow_unchecked_receive()
         props.set_property("direction", "Unidirectional Receive")
+        if args.max_recv_rate is not None:
+            props.set_property("maxRecvRate", args.max_recv_rate)
         props.prohibit("reliability")
 
         preconnection = taps.Preconnection(
+            security_parameters=taps.SecurityParameters.disabled(),
             local_endpoints=[local],
             remote_endpoints=[],
             transport_properties=props,
@@ -84,6 +89,10 @@ class MulticastReceiver:
 
 def parse_args():
     parser = argparse.ArgumentParser(description="PyTAPS multicast receiver example.")
+    parser.add_argument("--allow-unchecked-udp", action="store_true",
+                        help="permit IPv4 multicast without a UDP checksum")
+    parser.add_argument("--max-recv-rate", type=int, metavar="BIT/S",
+                        help="cap application delivery per source, in bits per second")
     parser.add_argument(
         "--group",
         default="232.1.1.1",

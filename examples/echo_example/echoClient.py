@@ -114,7 +114,7 @@ class TestClient():
         if args.remote_port:
             ep.with_port(args.remote_port)
         lp = None
-        sp = None
+        sp = taps.SecurityParameters.disabled()
         if args.interface or args.local_address or args.local_port:
             lp = taps.LocalEndpoint()
             if args.interface:
@@ -141,6 +141,8 @@ class TestClient():
             tp = taps.TransportProperties().reliable_inorder_stream()
         else:
             tp = taps.TransportProperties().unreliable_datagram()
+            if args.allow_unchecked_udp:
+                tp.allow_unchecked_receive()
 
         # Create the preconnection object with the two prev created EPs
         self.preconnection = taps.Preconnection(
@@ -162,6 +164,8 @@ class TestClient():
 if __name__ == "__main__":
     # Parse arguments
     ap = argparse.ArgumentParser(description='pytaps test client.')
+    ap.add_argument("--allow-unchecked-udp", action="store_true",
+                    help="permit receiving IPv4 UDP datagrams without a checksum")
     ap.add_argument('--remote-host', '--host', nargs='?', default="localhost")
     ap.add_argument('--remote-address')
     ap.add_argument('--remote-port', '--port', type=int, default=6666)
