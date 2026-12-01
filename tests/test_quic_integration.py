@@ -221,6 +221,13 @@ async def _wait_until(predicate):
     await asyncio.wait_for(poll(), 3)
 
 
+async def _stop_and_drain_listener(listener):
+    manager = listener.quic_association
+    await listener.stop()
+    # Stop can return while established associations still own the UDP socket.
+    await _wait_until(lambda: not manager.child_associations and manager.server is None)
+
+
 def _wire(payload):
     return len(payload).to_bytes(2, "big") + payload
 
@@ -362,8 +369,7 @@ async def test_quic_framed_listener_bounds_decoding_and_cancellation_per_clone()
     finally:
         if client is not None:
             await client.quic_association.abort_association("framed listener cleanup")
-            await _wait_until(lambda: not listener.quic_association.child_associations)
-        await listener.stop()
+        await _stop_and_drain_listener(listener)
 
 
 @pytest.mark.asyncio
@@ -532,7 +538,7 @@ async def test_quic_stream_receive_rate_clones_cancel_and_resume():
     finally:
         if client is not None:
             await client.quic_association.abort_association("rate test cleanup")
-        await listener.stop()
+        await _stop_and_drain_listener(listener)
 
 
 @pytest.mark.asyncio
@@ -616,7 +622,7 @@ async def test_quic_capped_initiate_with_send_resumes_without_bypassing_stream_b
         assert [e["name"] for e in client.get_event_history()].count("sent") == (2 if framed else 1)
     finally:
         await _close_connections(*connections)
-        await listener.stop()
+        await _stop_and_drain_listener(listener)
 
 
 @pytest.mark.asyncio
@@ -766,7 +772,7 @@ async def test_quic_listener_datagram_receive_budget_and_impossible_message():
         assert server.get_property("quicDatagramReceiveQueueDrops") == 0
     finally:
         await _close_connections(*connections)
-        await listener.stop()
+        await _stop_and_drain_listener(listener)
 
 
 @pytest.mark.asyncio
