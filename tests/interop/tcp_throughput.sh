@@ -38,6 +38,21 @@ for handle in 10 20; do
     test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$stats" | overlimits "$handle")"
 done
 
+receive_control() {
+    scenario=$1
+    shift
+    before=$(tc -s qdisc show dev lo)
+    setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+        env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
+        "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+        tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate -k "$scenario"
+    after=$(tc -s qdisc show dev lo)
+    for handle in 10 20; do
+        test "$(printf '%s\n' "$after" | overlimits "$handle")" -gt "$(printf '%s\n' "$before" | overlimits "$handle")"
+    done
+}
+receive_control clear "$@"
+
 # Preserve both token buckets and the unshaped reverse path. Only forward
 # packets to the two QUIC sinks are eligible for deterministic loss.
 tc qdisc add dev lo handle ffff: ingress
@@ -56,4 +71,15 @@ done
 for port in 19771 19772; do
     tc -s filter show dev lo parent ffff: pref "$port" | grep -Eq 'dropped [1-9][0-9]*'
 done
+drops() {
+    tc -s filter show dev lo parent ffff: pref "$1" | sed -n 's/.*(dropped \([0-9]*\),.*/\1/p'
+}
+slow_drops=$(drops 19771)
+fast_drops=$(drops 19772)
+receive_control loss "$@"
+test "$(drops 19771)" -gt "$slow_drops"
+test "$(drops 19772)" -gt "$fast_drops"
+setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+    env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
+    "$1" -m pytest -p no:cacheprovider -q -W error tests/test_quic_integration.py::test_quic_ingress_controls_on_handover
 NAMESPACE

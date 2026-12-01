@@ -474,6 +474,117 @@ async def test_datagram_only_send_estimate_without_stream_demand(caplog):
     await datagram_delivery_estimate(4_000_000, 0, mixed=False)
 
 
+async def receive_test_listener(port):
+    endpoint = taps.LocalEndpoint().with_address(LOCAL[0]).with_port(port).with_protocol("quic")
+    security = taps.SecurityParameters()
+    security.add_identity(str(KEYS / "localhost.pem"))
+    security.set_alpn_protocols(["group-load"])
+    return await taps.Preconnection(local_endpoint=endpoint, security_parameters=security).listen(timeout=4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", [0, 97], ids=["clear", "loss"])
+@pytest.mark.parametrize(("bps", "index"), [(4_000_000, 0), (12_000_000, 1)], ids=["4mbit", "12mbit"])
+async def test_mixed_quic_receive_estimate(bps, index, loss, caplog):
+    pytest.importorskip("aioquic")
+    from aioquic.asyncio import connect
+    from aioquic.quic.configuration import QuicConfiguration
+
+    caplog.set_level(logging.WARNING, logger="pytaps.transports")
+    loop = asyncio.get_running_loop()
+    ports = os.getenv("PYTAPS_QUIC_RECV_PORTS")
+    count = bps // 2000
+    stream_payloads = [bytes([i + 1]) * (count * 250) for i in range(2)]
+    packets = [i.to_bytes(4, "big") + bytes(680 + i % 47) for i in range(count)]
+    async with AsyncExitStack() as stack, asyncio.timeout(35):
+        listener = await receive_test_listener(int(ports.split(",")[index]) if ports else 0)
+        stack.push_async_callback(listener.stop)
+        port = listener.quic_association.bound_port()
+        if not ports:
+            proxy, link = await loop.create_datagram_endpoint(
+                lambda: FifoLink((LOCAL[0], port), bps / 8), local_addr=LOCAL,
+            )
+            stack.callback(link.close)
+            link.drop_every = loss
+            port = proxy.get_extra_info("sockname")[1]
+        config = QuicConfiguration(is_client=True, alpn_protocols=["group-load"], server_name="localhost",
+                                   max_datagram_frame_size=65535, cafile=str(KEYS / "MyRootCA.pem"))
+        peer = await stack.enter_async_context(connect(LOCAL[0], port, configuration=config))
+        streams = []
+        writers = []
+        for _ in range(2):
+            _, writer = await peer.create_stream()
+            writer.write(b"S")
+            peer.transmit()
+            conn = await listener.accept(timeout=4)
+            if not streams:
+                stack.push_async_callback(conn.close_group)
+            stack.callback(writer.close)
+            writers.append(writer)
+            assert (await conn.receive(min_incomplete_length=1, timeout=4)).data == b"S"
+            streams.append(conn)
+        channel = await streams[0].clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        assoc = channel.quic_association
+        assert all(c.quic_association is assoc for c in streams)
+        before = assoc.resource_snapshot()["receivedPayload"]
+        received = Receiver(0)
+        ids = []
+
+        async def read_stream(i):
+            size = 0
+            digest = hashlib.sha256()
+            while size < len(stream_payloads[i]):
+                block = (await streams[i].receive(min_incomplete_length=1)).data
+                size += len(block)
+                digest.update(block)
+                received.record(0, block)
+            assert size == len(stream_payloads[i]) and digest.digest() == hashlib.sha256(stream_payloads[i]).digest()
+
+        async def read_packets():
+            while True:
+                data = (await channel.receive()).data
+                seq = int.from_bytes(data[:4], "big")
+                assert data == packets[seq]
+                ids.append(seq)
+                received.record(1, data)
+
+        async with asyncio.TaskGroup() as tasks:
+            readers = [tasks.create_task(read_stream(i)) for i in range(2)]
+            datagrams = tasks.create_task(read_packets())
+            for writer, payload in zip(writers, stream_payloads, strict=True):
+                writer.write(payload)
+            for packet in packets:
+                while len(peer._quic._datagrams_pending) >= 32:
+                    await asyncio.sleep(0.001)
+                peer._quic.send_datagram_frame(packet)
+                peer.transmit()
+            while peer._quic._datagrams_pending:
+                await asyncio.sleep(0.005)
+            await peer.ping()  # Forward FIFO has passed the last DATAGRAM.
+            await asyncio.gather(*readers)
+            await asyncio.sleep(0.05)
+            datagrams.cancel()
+
+        assert len(set(ids)) == len(ids)
+        missing = count - len(ids)
+        assert (missing > 0) if loss else (missing == 0)
+        observed = assoc.resource_snapshot()["receivedPayload"]
+        assert observed["streamBytes"] - before["streamBytes"] == sum(map(len, stream_payloads))
+        assert observed["datagramBytes"] - before["datagramBytes"] == sum(len(packets[i]) for i in ids)
+        counts, duration = received.concurrent_window()
+        assert duration > 1 and min(counts) > min(received.totals) / 4
+        goodput = sum(counts) * 8 / duration
+        [entry] = [e for e in channel.connection_context.get_performance_cache_snapshot() if e["recvThroughputSamples"]]
+        rate = entry["maxRecvThroughputBps"]
+        print(f"QUIC receive: link={bps}, drop_every={loss}, estimate={rate:.0f}, app={goodput:.0f} bit/s, "
+              f"missing={missing}/{count}, samples={entry['recvThroughputSamples']}")
+        assert 0.75 * goodput <= rate <= 1.35 * goodput
+        assert entry["maxSendThroughputBps"] is None
+        assert 2 <= entry["recvThroughputSamples"] <= 1 + (received.arrivals[-1][0] - received.arrivals[0][0]) / 0.5
+        for member in (*streams, channel):
+            assert member.get_properties()["readOnly"]["quicAssociation"]["recvThroughputSamplesRecorded"] == entry["recvThroughputSamples"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("protocol", "batch"), [
     pytest.param("udp", True, id="udp-batch"),

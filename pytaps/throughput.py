@@ -1,4 +1,4 @@
-"""Send-side delivery measurements, independent of application rate limits."""
+"""Directional delivery measurements, independent of application rate limits."""
 
 
 class SustainedSendRate:
@@ -65,3 +65,33 @@ class AssociationSendRate:
         busy = self.busy + (now - self.since if self.writers else 0)
         self.next_poll = now + 0.5
         return self.window.observe(scope, (acked, busy), now)
+
+
+class AssociationReceiveRate:
+    """Observed ingress goodput, not an inference about the peer's send backlog."""
+
+    def __init__(self):
+        self.reset_window()
+
+    def reset_window(self):
+        self.scope = self.last = self.start = self.previous_rate = None
+        self.size = 0
+
+    def observe(self, scope, size, now):
+        if not size:
+            return None
+        # Two half-second windows of payload, with no >100ms idle gap.
+        # A burst after silence is the baseline, not a transfer at infinite rate.
+        if self.scope != scope or self.last is None or now - self.last > 0.1:
+            self.reset_window()
+            self.scope, self.last, self.start = scope, now, now
+            return None
+        self.last = now
+        self.size += size
+        elapsed = now - self.start
+        if elapsed < 0.5:
+            return None
+        rate = 8 * self.size / elapsed
+        sustained = min(rate, self.previous_rate) if self.previous_rate is not None else None
+        self.start, self.size, self.previous_rate = now, 0, rate
+        return sustained

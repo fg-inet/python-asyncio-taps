@@ -96,8 +96,8 @@ util-linux and iproute2 installed::
 The runner uses no external host or port. It logs receiver rates, kernel TCP
 statistics and traffic-control counters; pytest runs without root privileges.
 
-TCP and QUIC send throughput
-----------------------------
+TCP and QUIC throughput
+-----------------------
 
 On Linux, compare the cached send estimate with the receiver's application
 bytes divided by elapsed time on two separately shaped loopback paths::
@@ -139,6 +139,29 @@ received the packet, not that the application read the message
 (`RFC 9221, Section 5.2 <https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2>`_).
 The deterministic control checks exact agreement with this receiver; on a
 reordering path, a packet declared lost may in fact arrive late.
+
+The receive control reverses endpoint roles: a stock aioquic sender feeds two
+streams and a DATAGRAM channel to a PyTAPS listener. It runs on both queues,
+first without intentional loss, then with the same forward drops. The
+application checks both stream hashes and numbered DATAGRAM payloads and
+measures aggregate goodput while both kinds of traffic are arriving.
+Run the portable matrix with::
+
+   python -m pytest -q -rP tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate
+
+The cache exposes a separate ``maxRecvThroughputBps`` and
+``recvThroughputSamples``. Unique STREAM offsets and decoded DATAGRAM payloads
+are timed at UDP ingress to aioquic, not when a reader drains its buffer.
+Association diagnostics expose cumulative ``receivedPayload`` byte counts
+before application buffering, including traffic ineligible for rate samples.
+The receive estimate requires two consecutive half-second windows of payload
+on the validated path, with no gap over 100 ms. Any finite receive cap on a
+member conservatively suppresses association sampling. Removing the cap,
+starting handover or committing a new path starts a fresh window. Separate
+controls throttle an actual reader, drain its backlog and change the peer's
+port on a live association. This is observed transport payload goodput,
+not the remote sender's backlog, physical link capacity or an application
+read-rate guarantee. No candidate-ranking change is implied.
 
 First run: IPv4 NAT
 -------------------

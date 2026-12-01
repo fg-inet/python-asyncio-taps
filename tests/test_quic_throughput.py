@@ -8,6 +8,32 @@ from pytaps.transports import QuicAssociationManager
 from pytaps.utility import ConnectionState
 
 
+def test_out_of_order_stream_offsets_are_counted_on_arrival_not_gap_fill():
+    stream = pytest.importorskip("aioquic.quic.stream")
+    from pytaps.quic_receive_metrics import new_stream_bytes
+
+    rx = stream.QuicStreamReceiver(0, True)
+    for offset, size, expected in [(40, 20, 20), (80, 20, 20), (50, 40, 20), (80, 20, 0), (0, 60, 40), (0, 100, 0)]:
+        frame = stream.QuicStreamFrame(offset=offset, data=bytes(size))
+        assert new_stream_bytes(rx, frame) == expected
+        event = rx.handle_frame(frame)
+        if offset == 0 and expected:
+            assert len(event.data) == 100  # Only 40 new bytes in this packet.
+
+
+def test_receive_windows_ignore_bursts_sparse_arrivals_and_previous_paths():
+    from pytaps.throughput import AssociationReceiveRate
+
+    meter = AssociationReceiveRate()
+    for i in range(10):
+        assert meter.observe("A", 50000, i / 5) is None
+    rates = [meter.observe("A", 100, 2 + i / 32) for i in range(49)]
+    assert [r for r in rates if r is not None] == [25600, 25600]
+    for i in range(32):
+        assert meter.observe("B", 50, 3.5 + i / 32) is None
+    assert meter.observe("B", 50, 4.5) == 12800
+
+
 def test_only_unique_acked_stream_bytes_count():
     stream = pytest.importorskip("aioquic.quic.stream")
     sender = stream.QuicStreamSender(0, True)

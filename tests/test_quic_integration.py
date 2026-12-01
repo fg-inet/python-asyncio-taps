@@ -1,8 +1,9 @@
 import asyncio
+import os
 import socket
 import ssl
 from collections import defaultdict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,12 +48,12 @@ def _quic_properties(*, multipath=None):
     return properties
 
 
-async def _start_quic_listener(*, connection_context=None, transport_properties=None, framer=None):
+async def _start_quic_listener(*, connection_context=None, transport_properties=None, framer=None, port=0):
     preconnection = taps.Preconnection(
         local_endpoint=(
             taps.LocalEndpoint()
             .with_address("127.0.0.1")
-            .with_port(0)
+            .with_port(port)
         ),
         transport_properties=transport_properties or _quic_properties(),
         security_parameters=_quic_security(server=True),
@@ -2659,6 +2660,82 @@ async def _wait_for_path(connection, *, remote_port, timeout=3):
     raise AssertionError(
         f"Connection did not adopt remote port {remote_port}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1], ids=["4mbit", "12mbit"])
+async def test_quic_ingress_controls_on_handover(index):
+    pytest.importorskip("aioquic")
+    ports = os.getenv("PYTAPS_QUIC_RECV_PORTS")
+    loop = asyncio.get_running_loop()
+    async with AsyncExitStack() as stack, asyncio.timeout(25):
+        listener = await _start_quic_listener(port=int(ports.split(",")[index]) if ports else 0)
+        stack.push_async_callback(listener.stop)
+        tx = await _connect_quic_stream(listener, transport_properties=_quic_properties(multipath="Active"))
+        stack.push_async_callback(tx.close_group)
+        await tx.send(b"S")
+        rx = await listener.accept(timeout=3)
+        stack.push_async_callback(rx.close_group)
+        assert (await rx.receive(min_incomplete_length=1)).data == b"S"
+        mode = {"_pytaps.quicTransportMode": "Datagram"}
+        dg = await tx.clone(connection_properties=mode)
+        channel = await rx.clone(connection_properties=mode)
+        assoc = rx.quic_association
+        assert channel.quic_association is assoc
+
+        def samples():
+            return assoc.resource_snapshot()["recvThroughputSamplesRecorded"]
+
+        for _ in range(8):
+            await dg.send(b"sparse")
+            await asyncio.sleep(0.16)
+        assert samples() == 0
+
+        # Force the cap to bind. More than a second of network arrivals must
+        # not generate an estimate, even though the TAPS reader is throttled.
+        rx.set_property("maxRecvRate", 8192)
+        start = assoc.resource_snapshot()["receivedPayload"]["streamBytes"]
+        queued = b"q" * 2048
+        await tx.send(queued)
+        head = (await rx.receive(min_incomplete_length=1)).data
+        assert 0 < len(head) <= 1024
+        for _ in range(48):
+            await tx.send(b"q" * 1024)
+            await asyncio.sleep(0.025)
+        total = len(queued) + 48 * 1024
+        while assoc.resource_snapshot()["receivedPayload"]["streamBytes"] < start + total:
+            await asyncio.sleep(0.005)
+        assert samples() == 0
+        rx.default_property("maxRecvRate")
+        buffered = bytearray(head)
+        while len(buffered) < total:
+            buffered.extend((await rx.receive(min_incomplete_length=1, max_length=512)).data)
+            await asyncio.sleep(0.012)
+        assert buffered == b"q" * total and samples() == 0
+
+        async def feed_for(seconds):
+            stop = loop.time() + seconds
+            while loop.time() < stop:
+                await tx.send(b"s" * 512)
+                await dg.send(b"d" * 256)
+                await asyncio.sleep(0.015)
+
+        def path_samples(port):
+            return sum(e["recvThroughputSamples"] for e in rx.connection_context.get_performance_cache_snapshot()
+                       if e["remotePort"] == port)
+
+        await feed_for(1.65)
+        old_port = assoc.current_path["remote"][1]
+        old_count = path_samples(old_port)
+        assert old_count == samples() and old_count > 0
+        migrated = await tx.migrate_path(taps.LocalEndpoint().with_address("127.0.0.1").with_port(0), timeout=4)
+        new_port = migrated["local"][1]
+        await _wait_for_path(rx, remote_port=new_port)
+        assert new_port != old_port
+        await feed_for(0.55)
+        assert path_samples(new_port) == 0 and samples() == old_count
+        await feed_for(0.85)
+        assert path_samples(new_port) > 0 and path_samples(old_port) == old_count
 
 
 @pytest.mark.asyncio

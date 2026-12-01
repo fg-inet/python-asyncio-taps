@@ -260,6 +260,23 @@ def test_send_capacity_peaks_age_independently_and_stay_scoped(monkeypatch):
     assert ctx.get_performance_metrics(*key)["maxSendThroughputBps"] < 1000
 
 
+def test_receive_peak_expires_independently_of_send_observations(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    ctx = taps.ConnectionContext()
+    key = ("192.0.2.1", ("198.51.100.1", 443), "quic")
+    assert ctx.record_performance_observation(*key, recv_throughput_bps=12000, throughput_lifetime=10)
+    assert ctx.get_performance_metrics(*key)["sendThroughputSamples"] == 0
+    now[0] += 5
+    assert ctx.record_performance_observation(*key, recv_throughput_bps=4000, send_throughput_bps=8000, throughput_lifetime=20)
+    assert ctx.get_performance_metrics(*key)["recvThroughputSamples"] == 2
+    now[0] += 5
+    [entry] = ctx.get_performance_cache_snapshot()
+    assert (entry["maxRecvThroughputBps"], entry["maxSendThroughputBps"]) == (4000, 8000)
+    now[0] += 20
+    assert ctx.get_performance_cache_snapshot() == []
+
+
 @pytest.mark.asyncio
 async def test_send_throughput_only_breaks_ties_for_send_capacity_seeking():
     ctx = taps.ConnectionContext()

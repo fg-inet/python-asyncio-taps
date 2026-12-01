@@ -154,6 +154,7 @@ class ConnectionContext:
             "rttLastUpdated": None,
             "rttExpiresAt": None,
             "_sendRates": (),
+            "_recvRates": (),
             "establishmentLatency": None,
             "establishmentSamples": 0,
             "establishmentLastUpdated": None,
@@ -170,9 +171,10 @@ class ConnectionContext:
 
     @staticmethod
     def _clear_expired_performance_metrics(entry, now):
-        rates = entry["_sendRates"]
-        if any(expiry <= now for expiry, _ in rates):
-            entry["_sendRates"] = tuple(item for item in rates if item[0] > now)
+        for key in ("_sendRates", "_recvRates"):
+            rates = entry[key]
+            if any(expiry <= now for expiry, _ in rates):
+                entry[key] = tuple(item for item in rates if item[0] > now)
         rtt_expires_at = entry.get("rttExpiresAt")
         if rtt_expires_at is not None and rtt_expires_at <= now:
             entry.update(
@@ -226,6 +228,7 @@ class ConnectionContext:
             if (
                 not entry["rttSamples"]
                 and not entry["_sendRates"]
+                and not entry["_recvRates"]
                 and not entry["establishmentSamples"]
                 and not (entry["successes"] + entry["failures"])
             ):
@@ -241,6 +244,7 @@ class ConnectionContext:
         rtt=None,
         rtt_variation=None,
         send_throughput_bps=None,
+        recv_throughput_bps=None,
         establishment_latency=None,
         success=None,
         source=None,
@@ -260,6 +264,9 @@ class ConnectionContext:
         rate = self._performance_metric("Send throughput (bit/s)", send_throughput_bps)
         if rate == 0:
             raise ValueError("A send throughput observation must be positive")
+        recv_rate = self._performance_metric("Receive throughput (bit/s)", recv_throughput_bps)
+        if recv_rate == 0:
+            raise ValueError("A receive throughput observation must be positive")
         rtt_variation = self._performance_metric(
             "RTT variation",
             rtt_variation,
@@ -273,6 +280,7 @@ class ConnectionContext:
         if (
             rtt is None
             and rate is None
+            and recv_rate is None
             and establishment_latency is None
             and success is None
         ):
@@ -296,7 +304,7 @@ class ConnectionContext:
             return False
         if (
             (rtt is None or rtt_lifetime == 0)
-            and (rate is None or throughput_lifetime == 0)
+            and ((rate is None and recv_rate is None) or throughput_lifetime == 0)
             and (
                 establishment_latency is None
                 or establishment_lifetime == 0
@@ -318,9 +326,10 @@ class ConnectionContext:
         )
         now = time.time()
 
-        if rate is not None and throughput_lifetime > 0:
-            # A fresh, slower transfer must not extend an old peak's lifetime.
-            entry["_sendRates"] = (entry["_sendRates"] + ((now + throughput_lifetime, rate),))[-PERFORMANCE_SAMPLE_LIMIT:]
+        for field, value in (("_sendRates", rate), ("_recvRates", recv_rate)):
+            if value is not None and throughput_lifetime > 0:
+                # Neither a slower transfer nor reverse traffic extends a peak.
+                entry[field] = (entry[field] + ((now + throughput_lifetime, value),))[-PERFORMANCE_SAMPLE_LIMIT:]
 
         if rtt is not None and rtt_lifetime > 0:
             previous_smoothed = entry["smoothedRtt"]
@@ -542,7 +551,7 @@ class ConnectionContext:
                 else None
             ),
             "rttSamples": rtt_samples,
-            **self._send_throughput_summary(entries),
+            **self._throughput_summary(entries),
             "establishmentLatency": (
                 sum(
                     entry["establishmentLatency"]
@@ -620,15 +629,19 @@ class ConnectionContext:
         return self.get_performance_score(network_id=network_id)
 
     @staticmethod
-    def _send_throughput_summary(entries):
-        rates = [rate for entry in entries for _, rate in entry["_sendRates"]]
-        return {"maxSendThroughputBps": max(rates, default=None), "sendThroughputSamples": len(rates)}
+    def _throughput_summary(entries):
+        summary = {}
+        for name in ("send", "recv"):
+            rates = [rate for entry in entries for _, rate in entry[f"_{name}Rates"]]
+            summary[f"max{name.title()}ThroughputBps"] = max(rates, default=None)
+            summary[f"{name}ThroughputSamples"] = len(rates)
+        return summary
 
     def get_performance_cache_snapshot(self):
         """Return current performance entries without expired metrics."""
         self._prune_performance_cache()
         return [
-            {**{k: v for k, v in entry.items() if k != "_sendRates"}, **self._send_throughput_summary([entry])}
+            {**{k: v for k, v in entry.items() if k not in ("_sendRates", "_recvRates")}, **self._throughput_summary([entry])}
             for entry in self._performance_cache.values()
         ]
 

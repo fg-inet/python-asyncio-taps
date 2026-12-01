@@ -12,7 +12,7 @@ from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
 from .tcp_metrics import LINUX_DELIVERY_INFO, SendRateEstimator, read_delivery_counters, read_tcp_rtt
-from .throughput import AssociationSendRate, stream_acked_bytes
+from .throughput import AssociationReceiveRate, AssociationSendRate, stream_acked_bytes
 from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
@@ -42,6 +42,7 @@ try:
     )
     from aioquic.quic.packet import pull_quic_header
     from .quic_datagram_metrics import DatagramDelivery
+    from .quic_receive_metrics import ReceivedPayload
     from .quic_probes import send_standby_responses
 except ImportError:
     Buffer = None
@@ -293,6 +294,7 @@ class PytapsQuicProtocol(
     def __init__(self, quic, *, association):
         super().__init__(quic, stream_handler=self._handle_stream)
         self.datagram_delivery = DatagramDelivery(quic)
+        self.received_payload = ReceivedPayload(quic)
         self.association = association
         self._initial_transport = None
         self._initial_transport_token = object()
@@ -329,11 +331,17 @@ class PytapsQuicProtocol(
         )
 
     def _receive_datagram(self, data, addr, transport_token):
+        before = self.received_payload.total
+        established = self.association.handshake_complete
+        arrival = self._loop.time()
         super().datagram_received(data, addr)
         self.association.transport_state_changed()
         self.association.observe_protocol_path(
             received_on=transport_token,
         )
+        size = self.received_payload.total - before
+        if established and size and self.association.protocol is self:
+            self.association._record_received_payload(addr, transport_token, size, arrival)
 
     def transmit(self):
         if not self._quic._is_client and len(self._quic._network_paths) > 1:
@@ -362,6 +370,7 @@ class PytapsQuicProtocol(
             DatagramFrameReceived is not None
             and isinstance(event, DatagramFrameReceived)
         ):
+            self.received_payload.datagram_bytes += len(event.data)
             self.association.datagram_received(
                 event.data,
                 is_early_data=(
@@ -470,6 +479,9 @@ class QuicAssociationManager:
         self._last_performance_rtt = None
         self._delivery = AssociationSendRate()
         self._delivery_samples_recorded = 0
+        self._ingress = AssociationReceiveRate()
+        self._ingress_samples_recorded = 0
+        self._recv_capped_members = set()
 
     @staticmethod
     def _stream_id(writer):
@@ -828,6 +840,7 @@ class QuicAssociationManager:
         self.previous_path = previous_path
         self.current_path = path.copy()
         self.path_change_count += 1
+        self._ingress.reset_window()
         self._reset_datagram_delivery_window()
 
         group = (
@@ -1174,6 +1187,7 @@ class QuicAssociationManager:
                 raise
 
             self.migration_in_progress = True
+            self._ingress.reset_window()
             self._reset_datagram_delivery_window()
             self._migration_transport = candidate_transport
             self._migration_transport_token = token
@@ -1495,6 +1509,7 @@ class QuicAssociationManager:
     def resource_snapshot(self):
         quic = getattr(self.protocol, "_quic", None)
         delivery = getattr(self.protocol, "datagram_delivery", None)
+        ingress = getattr(self.protocol, "received_payload", None)
         pending_outbound_datagrams = len(
             getattr(quic, "_datagrams_pending", ())
         )
@@ -1521,6 +1536,10 @@ class QuicAssociationManager:
             "earlyDataRejected": self.early_data_rejected,
             "performance": self.performance_snapshot(),
             "sendThroughputSamplesRecorded": self._delivery_samples_recorded,
+            "recvThroughputSamplesRecorded": self._ingress_samples_recorded,
+            "receivedPayload": None if ingress is None else {
+                "streamBytes": ingress.stream_bytes, "datagramBytes": ingress.datagram_bytes,
+            },
             "datagramDelivery": delivery.snapshot() if delivery is not None else None,
             "currentPath": self.current_path.copy(),
             "previousPath": self.previous_path.copy(),
@@ -1609,6 +1628,31 @@ class QuicAssociationManager:
             self._stream_buffered_bytes(stream_id)
             for stream_id in self.streams_by_id
         )
+
+    def _set_receive_cap(self, member, capped):
+        if capped != (member in self._recv_capped_members):
+            if capped:
+                self._recv_capped_members.add(member)
+            else:
+                self._recv_capped_members.discard(member)
+            self._ingress.reset_window()
+
+    def _record_received_payload(self, addr, token, size, now):
+        path = self.current_path
+        if (self._recv_capped_members or self.migration_in_progress or self._closing or self._terminated
+                or not path["local"] or not self._active_network_path_is_validated()
+                or path["remote"] != _normalize_quic_path_address(addr)
+                or (self.protocol._quic._is_client and token is not self._active_client_transport_token)):
+            self._ingress.reset_window()
+            return
+        network = self._performance_network_id()
+        rate = self._ingress.observe((path["local"], path["remote"], network), size, now)
+        if rate is not None and (context := self._association_context()) is not None:
+            if context.record_performance_observation(
+                path["local"], path["remote"], "quic", network_id=network,
+                recv_throughput_bps=rate, source="aioquic-received-payload",
+            ):
+                self._ingress_samples_recorded += 1
 
     def _reset_datagram_delivery_window(self):
         self._delivery.reset_window()
@@ -2158,6 +2202,8 @@ class QuicAssociationManager:
                 )
 
     def _reset_client_for_reconnect(self, connection):
+        self._ingress.reset_window()
+        self._recv_capped_members.clear()
         self.protocol = None
         self.context_manager = None
         self.stream_transports.clear()
@@ -2756,6 +2802,7 @@ class QuicAssociationManager:
             )
 
     def remove_stream(self, transport):
+        self._set_receive_cap(transport, False)
         self.stream_transports.discard(transport)
         if (
             transport.stream_id is not None
@@ -2766,6 +2813,7 @@ class QuicAssociationManager:
         self.transport_state_changed()
 
     def remove_datagram(self, transport):
+        self._set_receive_cap(transport, False)
         if self.datagram_transport is transport:
             self.datagram_transport = None
             self._reset_datagram_delivery_window()
@@ -4355,6 +4403,7 @@ class QuicTransport(FramedStreamTransport):
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
+        self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._delivery.reset_window()
         policy = self.connection.transport_properties.get(
@@ -4833,6 +4882,7 @@ class QuicDatagramTransport(FramedDatagramTransport):
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_datagram_rates()
+        self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._reset_datagram_delivery_window()
         policy = self.connection.transport_properties.get(
