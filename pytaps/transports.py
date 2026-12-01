@@ -297,6 +297,7 @@ class PytapsQuicProtocol(
         self.datagram_delivery = DatagramDelivery(quic)
         self.received_payload = ReceivedPayload(quic)
         self._taps_readers = WeakValueDictionary()
+        self._opening_on_stream_error = False
         self.association = association
         self._initial_transport = None
         self._initial_transport_token = object()
@@ -317,6 +318,11 @@ class PytapsQuicProtocol(
                 )
 
     def _handle_stream(self, reader, writer):
+        if self._opening_on_stream_error:
+            # Newer aioquic also calls the stream handler when the first event
+            # is RESET_STREAM or STOP_SENDING. There is nothing to Accept.
+            writer.transport.abort()
+            return
         is_early_data = (
             not self._quic._is_client
             and not self.association.handshake_complete
@@ -369,7 +375,11 @@ class PytapsQuicProtocol(
             self.association.transport_lost(exc)
 
     def quic_event_received(self, event):
-        super().quic_event_received(event)
+        self._opening_on_stream_error = isinstance(event, (StreamReset, StopSendingReceived))
+        try:
+            super().quic_event_received(event)
+        finally:
+            self._opening_on_stream_error = False
         if StreamDataReceived is not None and isinstance(event, StreamDataReceived) and event.end_stream:
             # aioquic also feeds EOF on association teardown, even without
             # STREAM FIN. Remember only real FIN, including before Accept.
@@ -4485,7 +4495,10 @@ class QuicTransport(FramedStreamTransport):
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            await self._terminate_from_stream_error(exc)
+            # A provider reader can wake with a generic exception for the
+            # very same reset whose wire code the event handler is reporting.
+            if self._peer_event_task is None:
+                await self._terminate_from_stream_error(exc)
 
     def _decoded_eof(self):
         return self.at_eof

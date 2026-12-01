@@ -64,7 +64,7 @@ jobs:
           set -o pipefail
           status=0
           python -m pytest -q -W error | tee "$RUNNER_TEMP/pytest.log" || status=$?
-          sed -n -E 's@^(FAILED|ERROR) (tests/[^ ]*).*@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
+          sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 
       - name: Verify UDP DF and MTU on an isolated IPv4 loopback

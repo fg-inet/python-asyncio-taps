@@ -228,7 +228,9 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
             [entry] = client.connection_context.get_performance_cache_snapshot()
             assert entry["maxSendThroughputBps"] is None
             payload = b"x" * 65536
-            blocks = (link_bps // 2) // len(payload)  # about four seconds of data
+            # Give consecutive backlogged windows room on a shared runner;
+            # startup, receiver stalls and the drained tail are not samples.
+            blocks = link_bps // len(payload)  # eight seconds at the shaped rate
             start = asyncio.get_running_loop().time()
             for _ in range(blocks):
                 await client.send(payload)

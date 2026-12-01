@@ -1820,6 +1820,17 @@ async def test_event_history_evicts_oldest_but_counts_every_event(owner_type):
     assert snapshot["properties"]["readOnly"]["lastEvent"] == history[-1]
 
 
+@pytest.mark.asyncio
+async def test_close_remains_awaitable_after_peer_close():
+    remote = taps.RemoteEndpoint().with_hostname("localhost").with_port(443)
+    connection = taps.Connection(taps.Preconnection(remote_endpoint=remote))
+    connection._mark_ready()
+    connection._report_closed()
+    await connection.close()
+    await connection.close()
+    assert [event["name"] for event in connection.get_event_history()].count("closed") == 1
+
+
 def test_connection_event_history_records_ready_and_closed():
     remote = taps.RemoteEndpoint().with_hostname("localhost").with_port(443)
     preconnection = taps.Preconnection(

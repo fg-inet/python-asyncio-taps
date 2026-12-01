@@ -2792,17 +2792,15 @@ class Connection:
         return await self.receive(min_incomplete_length, max_length, timeout=timeout)
 
     def close(self):
-        """ Attempts to close the connection, issues a closed event
-        on success.
-        """
+        """Request a graceful close and return an awaitable, even after peer EOF."""
         if self._is_terminal():
-            return self._close_task
+            return self._close_task or self._closed_waiter
         if self._close_task is not None and not self._close_task.done():
             return self._close_task
         self._close_requested = True
         if self.state is ConnectionState.ESTABLISHING:
             self.abort("Close requested before establishment completed")
-            return self._close_task
+            return self._close_task or self._closed_waiter
         self._set_state(ConnectionState.CLOSING)
         self._close_task = self.loop.create_task(self._graceful_close())
         return self._close_task

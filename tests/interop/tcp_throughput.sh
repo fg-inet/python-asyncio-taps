@@ -18,7 +18,7 @@ tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip protocol 6 0xff m
 tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip dport 19772 0xffff flowid 1:2
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_TCP_RATE_PORTS=19771,19772 \
-    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    "$1" -m pytest -p no:cacheprovider -q -rfP --show-capture=stdout -W error \
     tests/test_tcp_metrics.py::test_backlogged_send_estimate_tracks_receiver_goodput
 stats=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
@@ -28,7 +28,7 @@ tc filter add dev lo parent 1: protocol ip prio 3 u32 match ip protocol 17 0xff 
 tc filter add dev lo parent 1: protocol ip prio 4 u32 match ip protocol 17 0xff match ip dport 19772 0xffff flowid 1:2
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RATE_PORTS=19771,19772 \
-    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    "$1" -m pytest -p no:cacheprovider -q -rfP --show-capture=stdout -W error \
     tests/test_group_bandwidth.py::test_quic_cloned_stream_send_estimate_on_shaped_links
 overlimits() {
     sed -n "/^qdisc tbf $1:/{n;s/.*overlimits \([0-9]*\).*/\1/p;}"
@@ -45,7 +45,7 @@ receive_control() {
     before=$(tc -s qdisc show dev lo)
     setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
         env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
-        "$1" -m pytest -p no:cacheprovider -q -rP --tb=short --show-capture=stdout -W error \
+        "$1" -m pytest -p no:cacheprovider -q -rfP --tb=short --show-capture=stdout -W error \
         tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate -k "$scenario"
     after=$(tc -s qdisc show dev lo)
     for handle in 10 20; do
@@ -63,7 +63,7 @@ for port in 19771 19772; do
 done
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_LOSS_PORTS=19771,19772 \
-    "$1" -m pytest -p no:cacheprovider -q -rP --show-capture=stdout -W error \
+    "$1" -m pytest -p no:cacheprovider -q -rfP --show-capture=stdout -W error \
     tests/test_group_bandwidth.py::test_mixed_quic_delivery_estimate_under_loss
 loss_stats=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
