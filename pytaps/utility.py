@@ -466,23 +466,26 @@ def _rank_path_candidate(
     transport_properties,
     connection_context,
     index,
+    performance_targets,
 ):
     if not path_satisfies_constraints(local_endpoint, transport_properties, connection_context):
         return None
+
+    def performance_score():
+        if connection_context is None:
+            return 0
+        address = local_endpoint.effective_address() if local_endpoint is not None else None
+        interface = local_endpoint.interface if local_endpoint is not None else None
+        network = connection_context.get_network_id(interface, local_address=address)
+        if performance_targets is None:  # standalone path ranking, no race
+            return connection_context.get_network_performance_score(network)
+        return max((
+            connection_context.get_performance_score(address, remote, proto, network_id=network)
+            for remote, proto in performance_targets
+            if local_endpoint is None or local_endpoint.protocol in (None, proto)
+        ), default=0)
+
     if local_endpoint is None or not local_endpoint.interface:
-        performance_score = (
-            connection_context.get_network_performance_score(
-                connection_context.get_network_id(
-                    local_address=(
-                        local_endpoint.effective_address()
-                        if local_endpoint is not None
-                        else None
-                    )
-                )
-            )
-            if connection_context is not None
-            else 0
-        )
         return (
             "default",
             None,
@@ -490,7 +493,7 @@ def _rank_path_candidate(
             0,
             0,
             0,
-            performance_score,
+            performance_score(),
             index,
         )
     interface_preferences = {
@@ -573,16 +576,6 @@ def _rank_path_candidate(
             return None
         system_score += pvd_policy.get("preferenceAdjustment", 0)
 
-    performance_score = (
-        connection_context.get_network_performance_score(
-            connection_context.get_network_id(
-                interface_id,
-                local_address=local_endpoint.effective_address(),
-            )
-        )
-        if connection_context is not None
-        else 0
-    )
     return (
         interface_id,
         interface_id,
@@ -590,7 +583,7 @@ def _rank_path_candidate(
         prefer_score,
         avoid_score,
         system_score,
-        performance_score,
+        performance_score(),
         index,
     )
 
@@ -599,6 +592,7 @@ def _rank_path_candidates_with_endpoints(
     local_endpoints,
     transport_properties,
     connection_context=None,
+    performance_targets=None,
 ):
     if local_endpoints is None:
         local_endpoints = [None]
@@ -612,6 +606,7 @@ def _rank_path_candidates_with_endpoints(
             transport_properties,
             connection_context,
             index,
+            performance_targets,
         )
         if candidate is not None:
             ranked.append(candidate)
@@ -723,6 +718,17 @@ def build_protocol_candidates(
     ]
 
 
+def _performance_targets(remotes, protocols):
+    # An unresolved name (or port) is not a wildcard for all TCP history.
+    return {
+        ((address, endpoint.port), protocol)
+        for address, endpoint in remotes
+        if address is not None and endpoint is not None and endpoint.port is not None
+        for protocol in protocols
+        if endpoint.protocol in (None, protocol) and (not endpoint.is_multicast or protocol == "udp")
+    }
+
+
 def build_candidate_branches(
     connection,
     *,
@@ -732,15 +738,14 @@ def build_candidate_branches(
     """Build unresolved path -> protocol -> endpoint branches."""
     if local_endpoints is None:
         local_endpoints = getattr(connection, "local_endpoints", None) or [None]
-    ordered_paths = _rank_path_candidates_with_endpoints(
-        local_endpoints,
-        connection.transport_properties,
-        connection_context=connection.connection_context,
-    )
     ordered_protocols = build_protocol_candidates(
         connection.transport_properties,
         connection_context=connection.connection_context,
         available_protocols=available_protocols,
+    )
+    ordered_paths = _rank_path_candidates_with_endpoints(
+        local_endpoints, connection.transport_properties, connection.connection_context,
+        _performance_targets(((ep.effective_address(), ep) for ep in connection.remote_endpoints), ordered_protocols),
     )
 
     branches = []
@@ -787,22 +792,23 @@ def create_candidates(
     local_endpoints=None,
 ):
     """Build leaf candidates ordered as path -> protocol -> endpoint."""
-    if remote_addrs is None:
-        remote_addrs = []
+    remote_addrs = list(remote_addrs or ())
 
     if local_endpoints is None:
         local_endpoints = (
             getattr(connection, "local_endpoints", None) or [None]
         )
-    ordered_paths = _rank_path_candidates_with_endpoints(
-        local_endpoints,
-        connection.transport_properties,
-        connection_context=connection.connection_context,
-    )
     ordered_protocols = build_protocol_candidates(
         connection.transport_properties,
         connection_context=connection.connection_context,
         available_protocols=available_protocols,
+    )
+    ordered_paths = _rank_path_candidates_with_endpoints(
+        local_endpoints, connection.transport_properties, connection.connection_context,
+        _performance_targets(
+            ((entry[1], entry[2] if len(entry) == 3 else connection.remote_endpoint) for entry in remote_addrs),
+            ordered_protocols,
+        ),
     )
 
     candidates = []

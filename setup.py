@@ -66,7 +66,7 @@ setup(
     extras_require={
         "test": [
             "pytest>=8",
-            "pytest-asyncio>=0.23",
+            "pytest-asyncio>=0.24",
             "pytest-timeout>=2.3",
         ],
         "docs": [

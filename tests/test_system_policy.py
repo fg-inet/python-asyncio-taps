@@ -1180,6 +1180,11 @@ async def test_route_scoped_performance_history_orders_future_candidate_paths():
     branches = connection._candidate_branches_for_racing()
 
     assert branches[0].path == "wifi"
+    connection.remote_endpoint.port = 8443
+    assert connection._candidate_branches_for_racing()[0].path == "cell"
+    connection.remote_endpoint.port = 443
+    connection.transport_properties.add_interface_preference("cell", taps.PreferenceLevel.REQUIRE)
+    assert {branch.path for branch in connection._candidate_branches_for_racing()} == {"cell"}
     connection._fail_initiate(RuntimeError("test cleanup"))
     await asyncio.sleep(0)
 

@@ -444,6 +444,10 @@ class ConnectionContext:
             ]
             if exact:
                 candidates = exact
+            else:
+                # Unbound attempts can inform this route; measurements from
+                # an explicitly different source address cannot.
+                candidates = [item for item in candidates if item[1]["localAddress"] is None]
         for key, _entry in candidates:
             self._performance_cache.move_to_end(key)
         return [entry for _key, entry in candidates]

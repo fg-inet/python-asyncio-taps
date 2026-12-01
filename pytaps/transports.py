@@ -11,6 +11,7 @@ from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
+from .tcp_metrics import read_tcp_rtt
 from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
@@ -4925,6 +4926,36 @@ class TcpTransport(FramedStreamTransport):
         self._write_waiters = deque()
         self._rate_paused_reading = False
         self._framer_feeds = 0
+        self._next_rtt_poll = 0.0
+
+    def _sample_tcp_rtt(self):
+        conn = self.connection
+        if (conn.state is not ConnectionState.ESTABLISHED
+                or not conn.transports or conn.transports[0] is not self):
+            return
+        now = self.loop.time()
+        if now < self._next_rtt_poll:
+            return
+        # Bound syscalls even when the kernel cannot provide a sample.
+        self._next_rtt_poll = now + 1
+        sample = read_tcp_rtt(self._transport_socket())
+        if sample is None:
+            return
+        local = self.transport.get_extra_info("sockname")
+        remote = self.transport.get_extra_info("peername")
+        if not local or not remote:
+            return
+        rtt, variation, source = sample
+        conn.connection_context.record_performance_observation(
+            local, remote, self.protocol_name, network_id=conn._performance_network_id(),
+            rtt=rtt, rtt_variation=variation, source=source,
+        )
+
+    def finish_passive_open(self, listener):
+        accepted = super().finish_passive_open(listener)
+        if accepted:
+            self._sample_tcp_rtt()
+        return accepted
 
     def _schedule_framer_feed(self, data=None, context=None):
         self._framer_feeds += 1
@@ -4979,7 +5010,7 @@ class TcpTransport(FramedStreamTransport):
                 remote_port=self.remote_endpoint.port,
             )
         self.connection._mark_ready()
-        return
+        self._sample_tcp_rtt()
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         """ Send tcp data
@@ -5015,6 +5046,7 @@ class TcpTransport(FramedStreamTransport):
             )
             return
         logger.info("Data written successfully.")
+        self._sample_tcp_rtt()
         self.connection._queue_send_event(
             "sent",
             message_context,
@@ -5330,6 +5362,7 @@ class TcpTransport(FramedStreamTransport):
 
     def data_received(self, data):
         logger.info("Received %d bytes" % len(data))
+        self._sample_tcp_rtt()
         if self.current_message_context is None:
             self.current_message_context = self._new_message_context(
                 end_of_message=False

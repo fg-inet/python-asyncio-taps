@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **685 passed, 9 skipped** on 2026-12-01, including negotiated
+  peer: **694 passed, 11 skipped** on 2026-12-01, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -61,7 +61,13 @@ At the time of this audit:
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  and one Network.framework TLS listener case requiring a keychain identity.
+  two Linux network-namespace RTT cases, and one Network.framework TLS
+  listener case requiring a keychain identity.
+- TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
+  Linux populated the cache from kernel measurements. In a Linux namespace
+  with 40 ms of added return-path delay, TCP reported 40.44 ms versus
+  0.41 ms on the control; TLS/TCP reported 40.66 ms versus 0.60 ms.
+  These are kernel smoothed RTTs, not TLS handshake or echo times.
 - Linux/Python 3.11 loopback: **43 passed**, one external case deselected,
   across the UDP checksum, UDP ECN and STUN suites. This includes the
   Linux-specific case skipped above; no public UDP service was used.
@@ -140,7 +146,7 @@ Cross-RFC status
        future path gathering, live Listener bindings, active-Connection
        advisories, and automatic validated QUIC handover. Native Linux netlink
        and BSD routing-socket events drive policy refreshes. Per-path resolver
-       views, pooling, concurrent multipath, non-QUIC RTT instrumentation,
+       views, pooling, concurrent multipath,
        throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -313,8 +319,9 @@ RFC 9621 audit
        expiring, policy-bound, single-use caches. A bounded performance cache
        averages and separately expires per-network/path/endpoint/protocol RTT,
        establishment latency, and success history; live QUIC feeds all three
-       and equivalent future candidates use the result. Authoritative DNS TTL,
-       TLS/TCP tickets, TFO, non-QUIC RTT, throughput, persistence, and subnet
+       and equivalent future candidates use the result. TCP and TLS/TCP
+       contribute kernel RTT and variation on Linux and macOS. Authoritative DNS TTL,
+       TLS/TCP tickets, TFO, throughput, persistence, and subnet
        aggregation are absent.
    * - Cache and session isolation
      - ``verified``
@@ -731,10 +738,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        policy. A bounded, expiring performance cache averages RTT,
        establishment latency, and establishment success per network, local
        address, Remote Endpoint, and protocol. Live QUIC acknowledgement and
-       establishment state feeds the cache; candidate path/endpoint ordering
-       and racing delays consume it. Throughput, subnet aggregation,
-       persistent state, authoritative DNS TTL, TLS/TCP tickets, TFO, and
-       non-QUIC RTT sources are not integrated.
+       establishment state feeds the cache, as do TCP and TLS/TCP kernel
+       estimates. Candidate path/endpoint ordering and racing delays consume
+       matching history without overriding required path constraints.
+       Throughput, subnet aggregation, persistent state, authoritative DNS
+       TTL, TLS/TCP tickets, and TFO are not integrated.
    * - Connection pooling
      - ``missing``
      - No general Pooled Connection abstraction or pool selection and reuse
@@ -758,10 +766,12 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - Establishment, listening, transfer, partial delivery, EOF, and
        termination are real and locally integration-tested. Keepalive and
        local reliable-delivery timeout socket options and capacity-profile
-       DSCP markings are applied where supported. TCP Fast Open, RFC 5482 User
-       Timeout advertisement, broader keepalive controls, kernel RTT sampling,
-       and throughput caching are incomplete; generic establishment latency
-       and success are cached.
+       DSCP markings are applied where supported. Active and accepted sockets
+       sample Linux ``TCP_INFO`` or Darwin ``TCP_CONNECTION_INFO`` on establishment
+       and subsequent I/O (at most once per second). Absent kernel measurements
+       stay unknown; establishment latency is cached separately. TCP Fast Open,
+       RFC 5482 User Timeout advertisement, broader keepalive controls, and
+       throughput caching remain incomplete.
    * - UDP
      - ``partial``
      - Datagram establishment, listening, per-peer Connections, transfer,
@@ -881,7 +891,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, non-QUIC RTT/throughput estimates, pooling and
+   TLS/TCP resumption, throughput estimation, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

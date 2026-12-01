@@ -2776,7 +2776,7 @@ async def test_quic_validated_handover_updates_the_mixed_connection_group():
             migrated_path["local"],
             migrated_path["remote"],
             "quic",
-            network_id="default",
+            network_id="loopback-migration",
         )
     )
     assert cached_after_migration["rttSamples"] >= 1

@@ -63,5 +63,10 @@ case "$scenario" in
         printf '%s\n' "$drops" | grep -Eq 'dropped [1-9][0-9]*'
         ;;
 esac
+if [ "$scenario" = delay-A ]; then
+    setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+        env HOME="$5" LD_LIBRARY_PATH="$6" PYTAPS_TCP_RTT_PORTS="$a,$b" \
+        "$4" -m pytest -p no:cacheprovider -q -s -W error tests/test_tcp_metrics.py::test_netem_delay_visible_in_kernel_rtt
+fi
 NAMESPACE
 done
