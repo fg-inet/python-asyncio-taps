@@ -710,13 +710,25 @@ to transmit does not spend the allowance. A multicast publisher charges a
 payload only once the native publication accepts it. A busy publication
 rechecks the live cap and expiry on each retry without re-encoding.
 
-``maxRecvRate`` counts decoded bytes at delivery. As with framed TCP,
+On framed **QUIC DATAGRAM** channels, the negotiated DATAGRAM size limit
+also applies after encoding. A Framer may compress a larger application
+payload into a valid datagram, but the original bytes must still fit the
+send allowance. Conversely, an encoded datagram over the wire limit raises
+SendError without spending any allowance. PyTAPS admits at most one unsent
+capped frame to aioquic and charges its application bytes at packetization.
+An out-of-band Framer control datagram spends no application allowance but
+still obeys the wire size and provider queue limits. Sibling streams share
+the configured rate, not the channel's allowance.
+
+On both framed datagram transports, ``maxRecvRate`` counts decoded bytes at delivery. As with framed TCP,
 cancellation leaves the data and allowance intact. A whole frame too large
 for one window raises ``ValueError`` and stays queued for a partial Receive
-or a higher cap. Each UDP peer has its own decoder; a waiting decoder does
-not pause a shared Listener socket. Encoded input, retained Framer cursor
+or a higher cap. Each UDP peer or QUIC DATAGRAM channel has its own decoder;
+a waiting decoder does not pause a shared Listener socket or sibling streams.
+Encoded input, retained Framer cursor
 data, and queued decoded output are each bounded at 1 MiB and 1024 items
-per peer. ``udpReceiveQueueDrops`` counts incoming datagrams and newly
+per peer or channel. ``udpReceiveQueueDrops`` and ``quicDatagramReceiveQueueDrops``
+count incoming datagrams and newly
 decoded items dropped at these bounds, not network loss. If a callback
 itself leaves too much cursor data, only that Connection fails. The bounds
 do not cover private storage allocated by application Framers.
@@ -738,7 +750,7 @@ and DATAGRAM channel in the same group share the setting, not the allowance.
 A finite DATAGRAM send cap also defers replay-safe ``InitiateWithSend``
 payload until after the handshake; session resumption is still available.
 
-On unframed UDP (including multicast receivers) and QUIC DATAGRAMs,
+Without a Framer, on UDP (including multicast receivers) and QUIC DATAGRAMs,
 ``connection.set_property("maxRecvRate", 8000)``
 allows Receive to deliver up to 1000 payload bytes per rolling second.
 It does not slow the sender or limit arrival at the socket. Two 600-byte
@@ -757,7 +769,7 @@ Framer, each source also has its own decoder and bounded queues. Changing
 one accepted Connection's limit or waiting in its decoder does not delay a
 different source.
 
-Each unframed UDP receiver or QUIC DATAGRAM channel, including
+Each unframed UDP receiver or unframed QUIC DATAGRAM channel, including
 those accepted by a Listener, queues at most 1 MiB of unread payload and 1024 datagrams. These
 bounds also apply at ``Unlimited``. When either bound would be exceeded,
 the new datagram is dropped and older datagrams keep their order. The
@@ -796,7 +808,7 @@ for the next Message. InitiateWithSend still requires a complete Message.
 Changing an unsupported property on an established Connection raises
 ``ValueError`` or ``NotImplementedError`` without closing the Connection or
 partially changing an entangled Connection Group. This includes
-finite rate caps on framed QUIC DATAGRAM channels, a receive cap on a multicast publisher,
+a receive cap on a multicast publisher,
 a send cap on a multicast receiver, RFC 5482 TCP User
 Timeout advertisement, QUIC stream Connection timeouts, and concurrent
 multipath policies. Handover is the currently supported active multipath

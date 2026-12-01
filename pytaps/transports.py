@@ -2544,7 +2544,7 @@ class QuicAssociationManager:
             ),
         )
 
-    async def send_datagram(self, transport, data, context):
+    async def send_datagram(self, transport, data, context, *, payload_size):
         self._ensure_operational()
         if not self.supports_datagrams:
             raise RuntimeError(
@@ -2560,11 +2560,11 @@ class QuicAssociationManager:
             waiter = None
             async with self._write_budget_lock:
                 self._ensure_operational()
-                if transport.raw_closed:
+                if transport.raw_closed or transport.connection._is_terminal():
                     raise ConnectionError("The QUIC datagram channel is closed")
                 if context is not None and context.is_expired():
                     return False
-                delay = transport._send_window.whole_payload_delay(self.loop.time(), len(data))
+                delay = transport._datagram_send_delay(payload_size)
                 pending = self.protocol._quic._datagrams_pending
                 if delay:
                     wait = transport._rate_changed.wait()
@@ -2576,7 +2576,7 @@ class QuicAssociationManager:
                     # congestion wait that could otherwise release a burst.
                     self.protocol._quic.send_datagram_frame(data)
                     if transport._send_window.byte_limit is not None:
-                        transport._pending_rate_charge = len(data)
+                        transport._pending_rate_charge = payload_size or 0
                     self.protocol.transmit()
                     return True
                 else:
@@ -3194,41 +3194,6 @@ class TransportLayer(asyncio.Protocol):
         finally:
             self.connection._report_connection_error(error)
 
-    async def _read_framed_message(self, min_incomplete_length, max_length):
-        if max_length == -1:
-            max_length = float("inf")
-        while not self.framer_buffer:
-            if self._framer_eof_task is not None:
-                await asyncio.shield(self._framer_eof_task)
-                if not self.framer_buffer:
-                    self.connection._received_final_message = True
-                    raise EOFError("The framed stream has reached EOF")
-                break
-            await self.await_data()
-
-        data, context, end_of_message = self.framer_buffer.pop(0)
-        if (
-            max_length != float("inf")
-            and hasattr(data, "__len__")
-            and hasattr(data, "__getitem__")
-            and len(data) > max_length
-        ):
-            delivered = data[:max_length]
-            remaining = data[max_length:]
-            context.end_of_message = False
-            self.framer_buffer.insert(
-                0,
-                (remaining, context, end_of_message),
-            )
-            self.connection._deliver_received_partial(delivered, context)
-            return
-
-        context.end_of_message = end_of_message
-        if end_of_message:
-            self.connection._deliver_received(data, context)
-        else:
-            self.connection._deliver_received_partial(data, context)
-
     def send(self, data, message_context=None, end_of_message=True, send_call_id=None):
         """ Function responsible for sending data.
         """
@@ -3573,20 +3538,23 @@ class DatagramSendTransport(TransportLayer):
         except asyncio.TimeoutError:
             pass
 
+    def _datagram_send_delay(self, size):
+        if size is None and self._send_window.byte_limit is not None:
+            raise TypeError("maxSendRate requires a byte payload for a framed Send")
+        return self._send_window.whole_payload_delay(self.loop.time(), size or 0)
+
     async def _wait_for_send_budget(self, size, context):
         while True:
             if self.connection._is_terminal() or self._raw_close_waiter.done():
                 raise ConnectionError("Datagram connection closed before write completed")
             if context.is_expired():
                 return False
-            if size is None and self._send_window.byte_limit is not None:
-                raise TypeError("maxSendRate requires a byte payload for a framed Send")
-            delay = self._send_window.whole_payload_delay(self.loop.time(), size or 0)
+            delay = self._datagram_send_delay(size)
             if not delay:
                 return True
             await self._wait_for_send_change(delay, context)
 
-    async def _prepare_udp_send(self, data, context, end_of_message):
+    async def _prepare_datagram_send(self, data, context, end_of_message):
         if isinstance(data, str):
             data = data.encode()
         if self.framer_stack is not None:
@@ -3600,9 +3568,13 @@ class DatagramSendTransport(TransportLayer):
                 data = data.encode()
         if not isinstance(data, bytes):
             data = bytes(memoryview(data))
-        if len(data) > 65507:
-            raise ValueError("UDP Message exceeds sendMsgMaxLen")
         return data, size if self.framer_stack is not None else len(data)
+
+    async def _prepare_udp_send(self, data, context, end_of_message):
+        prepared = await self._prepare_datagram_send(data, context, end_of_message)
+        if prepared is not None and len(prepared[0]) > 65507:
+            raise ValueError("UDP Message exceeds sendMsgMaxLen")
+        return prepared
 
 
 class DatagramTransport(DatagramSendTransport):
@@ -3615,7 +3587,7 @@ class DatagramTransport(DatagramSendTransport):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self._recv_window = PayloadRateWindow()
         self._queued_receive_bytes = 0
-        self.receive_queue_drops = 0 if self.framer_stack is None else None
+        self.receive_queue_drops = 0
 
     def _apply_datagram_rates(self):
         self._apply_datagram_send_rate()
@@ -3625,7 +3597,7 @@ class DatagramTransport(DatagramSendTransport):
         self._record_property_effect("maxRecvRate", "disabled" if recv_rate == "Unlimited" else "applied:delivery-window")
 
     def _receive_queue_full(self, size):
-        if self.receive_queue_drops is not None and (
+        if (
             self._queued_receive_bytes + size > self.RECEIVE_QUEUE_BYTES
             or (self.recv_buffer is not None and len(self.recv_buffer) >= self.RECEIVE_QUEUE_DATAGRAMS)
         ):
@@ -3654,12 +3626,6 @@ class DatagramTransport(DatagramSendTransport):
     async def read(self, min_incomplete_length, max_length, *, waiter=None):
         if max_length == -1:
             max_length = float("inf")
-        if self.framer_stack is not None:
-            await self._read_framed_message(
-                min_incomplete_length,
-                max_length,
-            )
-            return
         while True:
             if waiter is not None and waiter.done():
                 return
@@ -3763,24 +3729,42 @@ class FramedPayloadReceiver:
             return
 
 
-class UdpTransport(FramedPayloadReceiver, DatagramTransport):
-    def __init__(
-        self,
-        connection,
-        local_endpoint=None,
-        remote_endpoint=None,
-        *,
-        protocol_name="udp",
-    ):
-        super().__init__(connection, local_endpoint, remote_endpoint)
-        self.protocol_name = protocol_name
-        self._stop_ecn_reader = None
-        self.checksum_mode = None
+class FramedDatagramTransport(FramedPayloadReceiver, DatagramTransport):
+    """Keep wire input and decoded output bounded independently on each channel."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self._wire_queue = deque()
         self._wire_bytes = 0
         self._decoder = None
         self._input_closed = False
-        self.receive_queue_drops = 0
+        self._decoder_enabled = False
+
+    async def _start_framers(self):
+        # A listener can queue a burst before Start. Keep individual datagrams
+        # in the FIFO until the decoder can handle each one, including setup data.
+        self._decoder_enabled = True
+        self._schedule_decoder()
+        await super()._start_framers()
+
+    def _schedule_decoder(self):
+        if self._decoder_enabled and self._wire_queue and self._decoder is None:
+            self._decoder = self.loop.create_task(self._decode_datagrams())
+
+    def _receive_queue_full(self, size):
+        if self.framer_stack is None:
+            return super()._receive_queue_full(size)
+        if self._wire_bytes + size > self.RECEIVE_QUEUE_BYTES or len(self._wire_queue) >= self.RECEIVE_QUEUE_DATAGRAMS:
+            self.receive_queue_drops += 1
+            return True
+        return False
+
+    def _enqueue_datagram(self, data, context):
+        if self.framer_stack is None:
+            return super()._enqueue_datagram(data, context)
+        self._wire_queue.append((data, context))
+        self._wire_bytes += len(data)
+        self._schedule_decoder()
 
     def _enqueue_decoded(self, data, context, end_of_message):
         if self._input_closed or self.connection._is_terminal():
@@ -3810,7 +3794,7 @@ class UdpTransport(FramedPayloadReceiver, DatagramTransport):
                 else:
                     await self._feed_framer(data, context, True)
                     if self.framer_stack.input_exceeds_limits(*limits):
-                        await self._fail_from_framer(FramerFailed(BufferError("UDP Framer input limit exceeded")))
+                        await self._fail_from_framer(FramerFailed(BufferError("Datagram Framer input limit exceeded")))
                 if self._input_closed:
                     return
                 self._wire_queue.popleft()
@@ -3830,6 +3814,14 @@ class UdpTransport(FramedPayloadReceiver, DatagramTransport):
         self.framer_stack.discard_input()
         self.framer_buffer.clear()
         self._decoded_bytes = 0
+
+
+class UdpTransport(FramedDatagramTransport):
+    def __init__(self, connection, local_endpoint=None, remote_endpoint=None, *, protocol_name="udp"):
+        super().__init__(connection, local_endpoint, remote_endpoint)
+        self.protocol_name = protocol_name
+        self._stop_ecn_reader = None
+        self.checksum_mode = None
 
     def apply_connection_properties(self, *, strict_property=None):
         self._apply_datagram_rates()
@@ -3985,12 +3977,7 @@ class UdpTransport(FramedPayloadReceiver, DatagramTransport):
     def datagram_received(self, data, addr, *, ecn=None):
         if self._input_closed or self.checksum_mode == "send-only" or self.connection._is_terminal():
             return
-        if self.framer_stack is not None:
-            if (self._wire_bytes + len(data) > self.RECEIVE_QUEUE_BYTES
-                    or len(self._wire_queue) >= self.RECEIVE_QUEUE_DATAGRAMS):
-                self.receive_queue_drops += 1
-                return
-        elif self._receive_queue_full(len(data)):
+        if self._receive_queue_full(len(data)):
             return
         self.connection._mark_first_message()
         context = self._new_message_context(end_of_message=True)
@@ -3998,12 +3985,6 @@ class UdpTransport(FramedPayloadReceiver, DatagramTransport):
         context.ecn = ecn
         context.received_at = self.loop.time()
         self.current_message_context = context
-        if self.framer_stack is not None:
-            self._wire_queue.append((data, context))
-            self._wire_bytes += len(data)
-            if self._decoder is None:
-                self._decoder = self.loop.create_task(self._decode_datagrams())
-            return
         self._enqueue_datagram(data, context)
 
     def connection_lost(self, exc):
@@ -4746,7 +4727,7 @@ class QuicTransport(FramedStreamTransport):
             self.connection._report_closed()
 
 
-class QuicDatagramTransport(DatagramTransport):
+class QuicDatagramTransport(FramedDatagramTransport):
     def __init__(
         self,
         connection,
@@ -4852,31 +4833,24 @@ class QuicDatagramTransport(DatagramTransport):
             raise ValueError(
                 "QUIC DATAGRAM does not support partial Message sends"
             )
-        if isinstance(data, str):
-            data = data.encode()
-        data = await self._frame_outbound(
-            data,
-            message_context,
-            end_of_message,
-        )
-        return await self._write_raw(data, message_context)
+        prepared = await self._prepare_datagram_send(data, message_context, end_of_message)
+        if prepared is None:
+            return False
+        wire, payload_size = prepared
+        return await self.association.send_datagram(self, wire, message_context, payload_size=payload_size)
 
-    async def _write_raw(self, data, message_context=None):
-        return await self.association.send_datagram(self, data, message_context)
+    async def _write_raw(self, data):
+        # Out-of-band Framer control still obeys wire size and provider capacity.
+        return await self.association.send_datagram(self, data, None, payload_size=0)
 
     def datagram_received(self, data, *, is_early_data=False):
-        if self._raw_closed or self._receive_queue_full(len(data)):
+        if self._raw_closed or self._input_closed or self.connection._is_terminal() or self._receive_queue_full(len(data)):
             return
         self.connection._mark_first_message()
         context = self._new_message_context(end_of_message=True)
         context.reliable = False
         context.ordered = False
         context.is_early_data = is_early_data
-        if self.framer_stack is not None:
-            self.loop.create_task(
-                self._feed_framer(data, context, True)
-            )
-            return
         self._enqueue_datagram(bytes(data), context)
 
     async def _close_raw(
@@ -4890,6 +4864,7 @@ class QuicDatagramTransport(DatagramTransport):
             if self._raw_closed:
                 return
             self._raw_closed = True
+            self._stop_decoder()
             self._clear_datagrams()
             await self._cancel_send_tasks()
             self.association.remove_datagram(self)
@@ -4906,6 +4881,7 @@ class QuicDatagramTransport(DatagramTransport):
 
     async def close(self):
         logger.info("Closing QUIC datagram channel.")
+        self._stop_decoder()
         await self._stop_framers()
         await self._close_raw()
         self.connection._report_closed()
@@ -4921,6 +4897,7 @@ class QuicDatagramTransport(DatagramTransport):
         if self._raw_closed:
             return
         self._raw_closed = True
+        self._stop_decoder()
         self._clear_datagrams()
         for task in list(self._send_tasks):
             task.cancel()

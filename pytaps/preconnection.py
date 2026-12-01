@@ -475,8 +475,6 @@ class Preconnection:
             if (not endpoints or any(not ep.has_multicast_address for ep in endpoints)
                     or not wrong_multicast_direction):
                 supported.add("udp")
-            if self.framers and self.transport_properties.get("_pytaps.quicTransportMode") == "Datagram":
-                supported.discard("quic")
             available.intersection_update(supported)
         if (
             not security.require_peer_authentication

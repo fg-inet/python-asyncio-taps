@@ -651,11 +651,58 @@ async def test_quic_datagram_send_rate_on_wire_and_independent_stream_budget():
 
 
 @pytest.mark.asyncio
-async def test_quic_datagram_provider_backlog_does_not_burst_after_a_stall(monkeypatch):
+async def test_quic_framed_datagrams_charge_payload_and_leave_sibling_stream_credit():
+    async with _delivery_peer(datagrams=True) as (stream, peer, received, _, _first):
+        stream.set_property("maxSendRate", 8000)
+        channel = await stream.clone(framer=_Envelope(), connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        a, b, c = [ch * 500 for ch in (b"a", b"b", b"c")]
+        ctx = taps.MessageContext()
+        start = asyncio.get_running_loop().time()
+        await channel.send_batch([a, (b[:100], ctx, False), (b[100:], ctx), c])
+        assert [(await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] for _ in range(2)] == [_wire(a), _wire(b)]
+        await stream.send(b"s" * 1000)
+        await asyncio.wait_for(_wait_until(lambda: received[stream.transports[0].stream_id] == b"s" * 1000), 0.5)
+        assert peer.datagrams.empty()
+        when, data = await asyncio.wait_for(peer.datagrams.get(), 2)
+        assert when - start >= 1 and data == _wire(c)
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_datagram_checks_encoded_limit_without_charging_failed_send():
+    class Resize(_Envelope):
+        async def new_sent_message(self, connection, data, context, end_of_message):
+            return bytes(connection.get_property("sendMsgMaxLen") + 1) if data == b"expand" else b"compressed"
+
+    async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
+        framer = Resize()
+        channel = await stream.clone(framer=framer, connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        size = channel.get_property("sendMsgMaxLen") + 1
+        channel.set_property("maxSendRate", 8 * size)
+        errors = asyncio.Queue()
+
+        async def failed(ctx, error, _):
+            errors.put_nowait(str(error))
+
+        channel.on_send_error(failed)
+        await channel.send(b"expand")
+        assert "negotiated QUIC DATAGRAM" in await asyncio.wait_for(errors.get(), 0.5)
+        await channel.send(bytes(size + 1))
+        assert "maxSendRate" in await asyncio.wait_for(errors.get(), 0.5)
+        await channel.send(bytes(size))
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"compressed"
+        await framer.send(channel, b"control")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"control"
+        assert peer.datagrams.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framed", [False, True])
+async def test_quic_datagram_provider_backlog_does_not_burst_after_a_stall(monkeypatch, framed):
     async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
         from aioquic.quic.packet_builder import QuicPacketBuilderStop
 
-        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        channel = await stream.clone(framer=_Envelope() if framed else None,
+                                     connection_properties={"_pytaps.quicTransportMode": "Datagram"})
         channel.set_property("maxSendRate", 8000)
         protocol = stream.quic_association.protocol
 
@@ -668,29 +715,33 @@ async def test_quic_datagram_provider_backlog_does_not_burst_after_a_stall(monke
             await channel.send(b"b" * 600)
             await _wait_until(lambda: bool(protocol._quic._datagrams_pending))
             await asyncio.sleep(1.05)
-            assert list(protocol._quic._datagrams_pending) == [b"a" * 600]
+            first = _wire(b"a" * 600) if framed else b"a" * 600
+            assert list(protocol._quic._datagrams_pending) == [first]
             assert peer.datagrams.empty()
         released = asyncio.get_running_loop().time()
         protocol.transmit()
-        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"a" * 600
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == first
         when, data = await asyncio.wait_for(peer.datagrams.get(), 2)
-        assert when - released >= 1 and data == b"b" * 600
+        assert when - released >= 1 and data == (_wire(b"b" * 600) if framed else b"b" * 600)
 
 
 @pytest.mark.asyncio
-async def test_quic_datagram_live_send_cap_and_expiry_do_not_leak_credit(monkeypatch):
+@pytest.mark.parametrize("framed", [False, True])
+async def test_quic_datagram_live_send_cap_and_expiry_do_not_leak_credit(monkeypatch, framed):
     async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
-        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        wire = _wire if framed else bytes
+        channel = await stream.clone(framer=_Envelope() if framed else None,
+                                     connection_properties={"_pytaps.quicTransportMode": "Datagram"})
         channel.set_property("maxSendRate", 32)
         await channel.send(b"used")
-        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"used"
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == wire(b"used")
         parts = taps.MessageContext(lifetime=0.05)
         await channel.send(b"n", parts, False)
         await channel.send(b"o", parts)
         await _wait_until(lambda: [e["name"] for e in channel.get_event_history()].count("expired") == 2)
         await channel.send(b"next")
         stream.set_property("maxSendRate", 64)
-        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"next"
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == wire(b"next")
 
         # A writer sleeping on QUIC capacity must recheck the cap before
         # enqueueing, including when a live reduction makes it impossible.
@@ -703,7 +754,42 @@ async def test_quic_datagram_live_send_cap_and_expiry_do_not_leak_credit(monkeyp
             await _wait_until(lambda: any(e["name"] == "send_error" for e in channel.get_event_history()))
             assert not channel.quic_association.resource_snapshot()["transportStateWaiters"]
         await channel.send(b"yes")
-        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b"yes"
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == wire(b"yes")
+        assert peer.datagrams.empty()
+
+
+@pytest.mark.asyncio
+async def test_quic_framed_datagram_rechecks_after_encoding_and_abort_wins_rate_wakeup():
+    entered, resume = asyncio.Event(), asyncio.Event()
+    encoded = []
+
+    class Buffer(_Envelope):
+        async def new_sent_message(self, connection, data, context, end_of_message):
+            encoded.append(data)
+            if data == b"wait":
+                entered.set()
+                await resume.wait()
+            return b""
+
+    async with _delivery_peer(datagrams=True) as (stream, peer, received, _, _first):
+        channel = await stream.clone(framer=Buffer(), connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        await channel.send(b"wait")
+        await asyncio.wait_for(entered.wait(), 1)
+        stream.set_property("maxSendRate", 8)
+        resume.set()
+        await _wait_until(lambda: any(e["name"] == "send_error" for e in channel.get_event_history()))
+        assert peer.datagrams.empty()
+        await channel.send(b"x")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 0.5))[1] == b""
+        await channel.send(b"y")
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(peer.datagrams.get(), 0.05)
+        stream.default_property("maxSendRate")
+        channel.abort()
+        await asyncio.wait_for(channel._close_task, 1)
+        assert encoded == [b"wait", b"x"] and not channel.transports[0]._send_tasks
+        await stream.send(b"alive")
+        await _wait_until(lambda: received[stream.transports[0].stream_id] == b"alive")
         assert peer.datagrams.empty()
 
 
@@ -748,10 +834,70 @@ async def test_quic_datagram_receive_rate_cancellation_partial_delivery_and_over
 
 
 @pytest.mark.asyncio
-async def test_quic_listener_datagram_receive_budget_and_impossible_message():
+async def test_quic_framed_datagram_stalled_decoder_is_bounded_and_receive_is_cancellable(monkeypatch):
+    entered, resume, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Stall(_Envelope):
+        async def handle_received_data(self, connection):
+            wire, _, _ = self.parse(connection)
+            if wire == _wire(b"a"):
+                entered.set()
+                try:
+                    await resume.wait()
+                finally:
+                    stopped.set()
+            await super().handle_received_data(connection)
+
+    async with _delivery_peer(datagrams=True) as (stream, peer, received, _, _first):
+        channel = await stream.clone(framer=Stall(), connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        stream.set_property("maxRecvRate", 8)
+        t = channel.transports[0]
+        monkeypatch.setattr(t, "RECEIVE_QUEUE_DATAGRAMS", 2)
+
+        def publish(*payloads):
+            for payload in payloads:
+                peer._quic.send_datagram_frame(_wire(payload))
+            peer.transmit()
+
+        publish(b"a")
+        await asyncio.wait_for(entered.wait(), 1)
+        publish(b"b", b"c")
+        await _wait_until(lambda: channel.get_property("quicDatagramReceiveQueueDrops") == 1)
+        sid = stream.transports[0].stream_id
+        await stream.send(b"open")
+        await _wait_until(lambda: received[sid] == b"open")
+        peer._quic.send_stream_data(sid, b"s")
+        peer.transmit()
+        assert (await stream.receive(1, 1, timeout=0.5)).data == b"s"
+        resume.set()
+        await _wait_until(lambda: t._decoded_bytes == 2)
+        publish(b"d")
+        await _wait_until(lambda: channel.get_property("quicDatagramReceiveQueueDrops") == 2)
+        assert (await channel.receive(timeout=0.5)).data == b"a"
+        pending = asyncio.create_task(channel.receive())
+        await _wait_until(lambda: bool(t.waiters))
+        stream.set_property("maxRecvRate", 16)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert (await channel.receive(timeout=0.5)).data == b"b"
+        entered.clear()
+        resume.clear()
+        stopped.clear()
+        publish(b"a")
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(channel.close(), 1)
+        assert stopped.is_set() and not t._wire_queue and not t._decoded_bytes
+        await stream.send(b"alive")
+        await _wait_until(lambda: received[sid] == b"openalive")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framed", [False, True])
+async def test_quic_listener_datagram_receive_budget_and_impossible_message(framed):
     pytest.importorskip("aioquic")
     props = _quic_properties().set_property("maxRecvRate", 32)
-    listener = await _start_quic_listener(transport_properties=props)
+    listener = await _start_quic_listener(transport_properties=props, framer=_Envelope() if framed else None)
     connections = []
     try:
         stream = await _connect_quic_stream(listener)
@@ -759,14 +905,22 @@ async def test_quic_listener_datagram_receive_budget_and_impossible_message():
         channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
         connections.append(channel)
         for data in (b"large", b"1234", b"abcd"):
-            await channel.send(data)
+            await channel.send(_wire(data) if framed else data)
         server = await listener.accept(timeout=3)
         connections.append(server)
         assert server.get_property("maxRecvRate") == 32
         with pytest.raises(ValueError, match="maxRecvRate"):
             await server.receive(timeout=1)
+        if framed:
+            # Unlike an unframed oversized datagram, retain the decoded frame for partial Receive.
+            part = await server.receive(1, 2, timeout=0.5)
+            assert part.data == b"la" and not part.end_of_message
+            server.set_property("maxRecvRate", 40)
+            rest = await server.receive(timeout=0.5)
+            assert rest.data == b"rge" and rest.end_of_message and rest.context is part.context
+            server.set_property("maxRecvRate", 32)
         start = asyncio.get_running_loop().time()
-        assert (await server.receive(timeout=1)).data == b"1234"
+        assert (await server.receive(timeout=2)).data == b"1234"
         assert (await server.receive(timeout=2)).data == b"abcd"
         assert asyncio.get_running_loop().time() - start >= 1
         assert server.get_property("quicDatagramReceiveQueueDrops") == 0
@@ -2367,7 +2521,8 @@ async def test_quic_rejected_zero_rtt_reconnects_and_sends_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_cap", [False, True], ids=["configured", "during-establishment"])
-async def test_quic_capped_datagram_initiate_with_send_resumes_once_and_spends_credit(late_cap, monkeypatch):
+@pytest.mark.parametrize("framed", [False, True])
+async def test_quic_capped_datagram_initiate_with_send_resumes_once_and_spends_credit(late_cap, framed, monkeypatch):
     pytest.importorskip("aioquic")
     context = taps.ConnectionContext()
     listener = await _start_quic_listener()
@@ -2389,19 +2544,20 @@ async def test_quic_capped_datagram_initiate_with_send_resumes_once_and_spends_c
         client = await _connect_quic_stream(
             listener, connection_context=context, transport_properties=props,
             initiate_with_send=b"init", message_context=taps.MessageContext(safely_replayable=True),
+            framer=_Envelope() if framed else None,
         )
         connections.append(client)
         server = await listener.accept(timeout=3)
         connections.append(server)
         initial = await server.receive(timeout=1)
         assert client.get_property("maxSendRate") == 32
-        assert initial.data == b"init" and not initial.get("isEarlyData")
+        assert initial.data == (_wire(b"init") if framed else b"init") and not initial.get("isEarlyData")
         assert client.quic_association.session_resumed and not client.quic_association.early_data_attempted
         await client.send(b"next")
         with pytest.raises(asyncio.TimeoutError):
             await server.receive(timeout=0.1)
         client.set_property("maxSendRate", "Unlimited")
-        assert (await server.receive(timeout=0.5)).data == b"next"
+        assert (await server.receive(timeout=0.5)).data == (_wire(b"next") if framed else b"next")
         with pytest.raises(asyncio.TimeoutError):
             await server.receive(timeout=0.05)
         assert [e["name"] for e in client.get_event_history()].count("sent") == 2

@@ -47,11 +47,11 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **676 passed, 9 skipped** on 2026-12-01, including negotiated
+  peer: **685 passed, 9 skipped** on 2026-12-01, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
-  framed QUIC stream pacing and clone isolation on IPv4 loopback.
+  framed QUIC stream and DATAGRAM pacing and isolation on IPv4 loopback.
   This includes
   ``tests/test_cipher_policy.py``, ``tests/test_tcp_final.py``,
   ``tests/test_udp_checksums.py``, ``tests/test_udp_ecn.py``, ``tests/test_udp_fragmentation.py``,
@@ -194,9 +194,12 @@ Latest correctness fixes
    encoded bytes and pacing across clones; listener tests cover coalesced
    frames, partial Receives and cancellation. A suspended decoder or an
    overflowing decoded queue affects only its stream.
-   Rate caps on framed QUIC DATAGRAMs remain unsupported. QUIC DATAGRAM tests
-   also cover whole-frame admission after a provider stall, independent stream
-   progress, cancelled Receives, queue overflow, and capped session resumption.
+   Framed QUIC DATAGRAMs charge the original payload at packetization and
+   decoded bytes at Receive. A stock aioquic peer verifies that expansion
+   beyond the wire limit leaves the next Send's allowance intact and that
+   a blocked DATAGRAM channel does not stall sibling streams. Loopback
+   regressions cover provider stalls, cancelled Receives, bounded decoder
+   queues, partial delivery, and capped session resumption.
    QUIC loopback tests exercise independent clone budgets, live changes,
    rate-blocked Send expiry and Abort, cancelled Receives, draining an
    outstanding Receive after peer FIN and graceful close, and session resumption.
@@ -459,7 +462,9 @@ Properties and groups
        framed receivers pace decoded bytes independently per source.
        Framed QUIC streams enforce both caps per stream, including when
        the encoded frame spans multiple provider writes. Framed QUIC
-       DATAGRAM rate caps remain unsupported.
+       DATAGRAM channels enforce both caps independently of sibling
+       streams, while checking the encoded datagram against the negotiated
+       QUIC payload limit.
        Unsupported requests for
        RFC 5482 TCP User Timeout advertisement, QUIC stream
        Connection timeouts, and concurrent multipath policies are rejected
@@ -865,13 +870,11 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 
 **Remaining implementation priorities:**
 
-1. **Unsupported transfer features (explicit limitations).** Finite send and
-   receive caps work on unframed TCP/TLS, QUIC streams, QUIC DATAGRAMs and
-   unicast UDP. Multicast, with or without a Framer, supports the cap in its active direction:
-   send on publishers, receive on subscribers. Framed TCP, TLS/TCP and QUIC streams support
-   whole-Send pacing and decoded Receive pacing. Framed unicast UDP also
-   supports both caps. Framed QUIC DATAGRAM rate caps remain
-   unsupported. Stream transports cannot promise
+1. **Unsupported transfer features (explicit limitations).** Maximum send
+   and receive rates are enforced with and without Framers on TCP, TLS/TCP,
+   unicast UDP, QUIC streams and QUIC DATAGRAMs. Multicast supports the cap
+   in its active direction. These are maximum rates, not bandwidth
+   reservations. Stream transports cannot promise
    a single IP packet per Message; a QUIC DATAGRAM size limit is not a DF
    capture. Per-Message DSCP is verified for ordinary UDP only; neither a
    socket marking nor a capacity profile guarantees priority at a router.

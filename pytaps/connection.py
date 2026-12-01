@@ -1127,9 +1127,6 @@ class Connection:
         if self.transports and isinstance(self.transports[0], MulticastSendTransport):
             support["message"].update(noFragmentation="unsupported", noSegmentation="unsupported",
                                       msgCapacityProfile="unsupported")
-        if self.framers and self.protocol == "quic" and self._uses_datagrams():
-            support["connection"]["maxSendRate"] = "unsupported-with-framer"
-            support["connection"]["maxRecvRate"] = "unsupported-with-framer"
         if self.protocol == "udp":
             for prop in self._unsupported_multicast_rates():
                 support["connection"][prop] = "unsupported-multicast"
@@ -1178,7 +1175,7 @@ class Connection:
             return RuntimeError(
                 "UDP Messages must set safelyReplayable to true"
             )
-        if self.protocol == "udp" and self.framers:
+        if self._uses_datagrams() and self.framers:
             # Only the Framer's output is a wire datagram. It may shrink as well as expand.
             return None
         limits = self._send_limits()
@@ -1235,8 +1232,6 @@ class Connection:
                 raise NotImplementedError(
                     f"{canonical} requires application-rate shaping not available on {selected_protocol}"
                 )
-            if self.framers and selected_protocol == "quic" and properties.get("_pytaps.quicTransportMode") == "Datagram":
-                raise NotImplementedError(f"{canonical} with a custom Framer is not supported")
         if canonical.startswith("tcp."):
             if selected_protocol not in {None, "tcp", "tls-tcp"}:
                 if ignore_inapplicable_protocol:
@@ -2737,8 +2732,7 @@ class Connection:
             transport = self.transports[0]
             read_task = None
             try:
-                if (isinstance(transport, UdpTransport)
-                        or (isinstance(transport, DatagramTransport) and transport.framer_stack is None)
+                if (isinstance(transport, DatagramTransport)
                         or (isinstance(transport, FramedStreamTransport) and transport.framer_stack is not None)):
                     return await transport.receive_for_waiter(min_incomplete_length, max_length, waiter)
                 read_task = transport.receive(min_incomplete_length, max_length)

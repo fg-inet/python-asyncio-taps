@@ -242,11 +242,15 @@ def test_finite_rate_rejects_unsupported_group_member(prop):
     loop, tcp = _established_connection("tcp")
     try:
         other = taps.Connection(tcp._originating_preconnection)
-        other.protocol = "quic"
-        other.transport_properties.set_property("_pytaps.quicTransportMode", "Datagram")
+        other.protocol = "udp"
+        if prop == "maxRecvRate":
+            transports_module.MulticastSendTransport(other)
+        else:
+            local = taps.LocalEndpoint().with_any_source_multicast_group_ip("ff12::1")
+            transports_module.UdpTransport(other, local_endpoint=local)
         other.framers = [taps.Framer()]
         tcp.connection_group.add_connection(other)
-        with pytest.raises(NotImplementedError, match="custom Framer"):
+        with pytest.raises(NotImplementedError, match="multicast UDP"):
             tcp.set_property(prop, 800)
         assert all(c.get_property(prop) == "Unlimited" for c in (tcp, other))
     finally:
@@ -260,16 +264,11 @@ def test_custom_framer_advertises_rate_shaping_only_on_supported_transports(prot
     loop, conn = _established_connection("quic" if datagram else protocol)
     try:
         conn.framers = [taps.Framer()]
-        if not datagram:
-            assert conn.get_property("propertySupport")["connection"][prop] == "enforced"
-            conn.set_property(prop, 800)
-            assert conn.get_property(prop) == 800
-            return
-        conn.transport_properties.set_property("_pytaps.quicTransportMode", "Datagram")
-        assert conn.get_property("propertySupport")["connection"][prop] == "unsupported-with-framer"
-        with pytest.raises(NotImplementedError, match="custom Framer"):
-            conn.set_property(prop, 800)
-        assert conn.get_property(prop) == "Unlimited"
+        if datagram:
+            conn.transport_properties.set_property("_pytaps.quicTransportMode", "Datagram")
+        assert conn.get_property("propertySupport")["connection"][prop] == "enforced"
+        conn.set_property(prop, 800)
+        assert conn.get_property(prop) == 800
     finally:
         loop.close()
 
