@@ -769,8 +769,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        establishment state feeds the cache, as do TCP and TLS/TCP kernel
        estimates. Candidate path/endpoint ordering and racing delays consume
        matching history without overriding required path constraints.
-       For send-capable Capacity-Seeking races, the largest recent qualified
-       send rate breaks ties between otherwise equivalent paths or endpoints.
+       Capacity-Seeking races use recent send peaks for send-only and
+       bidirectional traffic. Receive-only races break ties between otherwise
+       equivalent paths or resolved addresses using receive peaks, leaving
+       their order unchanged if any tied option lacks a fresh receive peak.
        Rates expire independently (five minutes by default, at most 64 per
        cache entry). Subnet aggregation, persistent state, authoritative DNS
        TTL, TLS/TCP tickets, and TFO are not integrated.

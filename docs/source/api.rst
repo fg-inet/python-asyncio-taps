@@ -357,6 +357,13 @@ use this state to order network paths and resolved endpoints and to tune
 staggered-racing delays. Hard requirements and unavailable-path policy always
 take precedence.
 
+For ``connCapacityProfile="Capacity-Seeking"``, recent throughput can break
+a remaining tie. A ``Unidirectional Receive`` race compares receive peaks
+only if every candidate in the tied set has a fresh receive measurement.
+Otherwise it keeps their existing order. Send-only and bidirectional races
+continue to use send peaks; other profiles ignore throughput. These are
+observations about past traffic, not bandwidth guarantees.
+
 Applications and system integrations can inspect or add observations through
 the PyTAPS ``ConnectionContext`` extension::
 

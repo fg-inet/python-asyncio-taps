@@ -461,19 +461,29 @@ def path_satisfies_constraints(endpoint, properties, context, *, inventory=None)
     return True
 
 
-def _send_capacity_hint(properties, context, local, remote, protocol, network):
-    if (properties.get("connCapacityProfile") != "Capacity-Seeking"
-            or properties.get("direction") == "Unidirectional Receive"):
+def _capacity_hint(properties, context, local, remote, protocol, network):
+    if properties.get("connCapacityProfile") != "Capacity-Seeking":
         return 0
+    metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
+              else "maxSendThroughputBps")
     metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
-    return (metrics or {}).get("maxSendThroughputBps") or 0
+    return (metrics or {}).get(metric) or 0
+
+
+def _break_capacity_ties(ranked, properties):
+    """Order (priority, capacity hint, candidate) triples, preserving input order on ties."""
+    incomplete = set()
+    if properties.get("direction") == "Unidirectional Receive":
+        # An unknown receive peak is not evidence that a path is slow.
+        incomplete = {priority for priority, hint, _ in ranked if not hint}
+    ranked.sort(key=lambda item: (item[0], 0 if item[0] in incomplete else -item[1]))
+    return [candidate for _, _, candidate in ranked]
 
 
 def _rank_path_candidate(
     local_endpoint,
     transport_properties,
     connection_context,
-    index,
     performance_targets,
 ):
     if not path_satisfies_constraints(local_endpoint, transport_properties, connection_context):
@@ -489,22 +499,18 @@ def _rank_path_candidate(
             return (connection_context.get_network_performance_score(network), 0)
         return max((
             (connection_context.get_performance_score(address, remote, proto, network_id=network),
-             _send_capacity_hint(transport_properties, connection_context, address, remote, proto, network))
+             _capacity_hint(transport_properties, connection_context, address, remote, proto, network))
             for remote, proto in performance_targets
             if local_endpoint is None or local_endpoint.protocol in (None, proto)
         ), default=(0, 0))
 
+    def ranked(interface, prefer=0, avoid=0, system=0):
+        score, hint = performance_score()
+        priority = (-(prefer - avoid + system), -prefer, avoid, -score)
+        return priority, hint, (interface or "default", interface, local_endpoint)
+
     if local_endpoint is None or not local_endpoint.interface:
-        return (
-            "default",
-            None,
-            local_endpoint,
-            0,
-            0,
-            0,
-            performance_score(),
-            index,
-        )
+        return ranked(None)
     interface_preferences = {
         interface_id: preference
         for preference, interface_id in transport_properties.selection_properties.get("interface", set())
@@ -585,16 +591,7 @@ def _rank_path_candidate(
             return None
         system_score += pvd_policy.get("preferenceAdjustment", 0)
 
-    return (
-        interface_id,
-        interface_id,
-        local_endpoint,
-        prefer_score,
-        avoid_score,
-        system_score,
-        performance_score(),
-        index,
-    )
+    return ranked(interface_id, prefer_score, avoid_score, system_score)
 
 
 def _rank_path_candidates_with_endpoints(
@@ -609,39 +606,16 @@ def _rank_path_candidates_with_endpoints(
         local_endpoints = [local_endpoints]
 
     ranked = []
-    for index, local_endpoint in enumerate(local_endpoints):
+    for local_endpoint in local_endpoints:
         candidate = _rank_path_candidate(
             local_endpoint,
             transport_properties,
             connection_context,
-            index,
             performance_targets,
         )
         if candidate is not None:
             ranked.append(candidate)
-    ranked.sort(
-        key=lambda candidate: (
-            -(candidate[3] - candidate[4] + candidate[5]),
-            -candidate[3],
-            candidate[4],
-            -candidate[6][0],
-            -candidate[6][1],
-            candidate[7],
-        )
-    )
-    return [
-        (path, path_interface, endpoint)
-        for (
-            path,
-            path_interface,
-            endpoint,
-            _prefer_score,
-            _avoid_score,
-            _system_score,
-            _performance_score,
-            _index,
-        ) in ranked
-    ]
+    return _break_capacity_ties(ranked, transport_properties)
 
 
 def rank_path_candidates(local_endpoint, transport_properties, connection_context=None):
@@ -944,12 +918,11 @@ def create_candidates(
 def order_candidates_for_racing(connection, candidates):
     protocol_order = {}
     path_order = {}
-    for index, candidate in enumerate(candidates):
+    for candidate in candidates:
         protocol_order.setdefault(candidate.protocol, len(protocol_order))
         path_order.setdefault(candidate.path, len(path_order))
 
-    def sort_key(item):
-        index, candidate = item
+    def rank(candidate):
         local_path = (
             (
                 candidate.local_address,
@@ -990,16 +963,12 @@ def order_candidates_for_racing(connection, candidates):
             protocol=candidate.protocol,
             network_id=network_id,
         )
-        return (
-            path_order[candidate.path],
-            protocol_order[candidate.protocol],
-            -cache_score,
-            -_send_capacity_hint(connection.transport_properties, connection.connection_context,
-                                 local_path, remote_path, candidate.protocol, network_id),
-            index,
-        )
+        priority = (path_order[candidate.path], protocol_order[candidate.protocol], -cache_score)
+        hint = _capacity_hint(connection.transport_properties, connection.connection_context,
+                              local_path, remote_path, candidate.protocol, network_id)
+        return priority, hint, candidate
 
-    return [candidate for _index, candidate in sorted(enumerate(candidates), key=sort_key)]
+    return _break_capacity_ties([rank(candidate) for candidate in candidates], connection.transport_properties)
 
 
 # Define our own sleep function which keeps track of its running calls

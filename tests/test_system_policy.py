@@ -1189,6 +1189,18 @@ async def test_route_scoped_performance_history_orders_future_candidate_paths():
     assert connection._candidate_branches_for_racing()[0].path == "cell"
     connection.transport_properties.set_property("connCapacityProfile", "Capacity-Seeking")
     assert connection._candidate_branches_for_racing()[0].path == "wifi"
+    connection.transport_properties.set_property("direction", "Unidirectional Receive")
+    for local, port, network, rate in (
+        ("192.0.2.10", 8443, "wifi|192.0.2.1", 12e6),
+        ("198.51.100.20", 443, "cell|198.51.100.1", 4e6),  # wrong service
+        ("198.51.100.20", 8443, "previous-network", 4e6),  # old attachment
+    ):
+        context.record_performance_observation(local, (remote_path[0], port), "tcp",
+                                               network_id=network, recv_throughput_bps=rate)
+    assert connection._candidate_branches_for_racing()[0].path == "cell"
+    context.record_performance_observation("198.51.100.20", (remote_path[0], 8443), "tcp",
+                                           network_id="cell|198.51.100.1", recv_throughput_bps=4e6)
+    assert connection._candidate_branches_for_racing()[0].path == "wifi"
     connection.transport_properties.add_interface_preference("cell", taps.PreferenceLevel.REQUIRE)
     assert {branch.path for branch in connection._candidate_branches_for_racing()} == {"cell"}
     connection.remote_endpoint.port = 443

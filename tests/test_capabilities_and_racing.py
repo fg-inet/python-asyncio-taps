@@ -293,6 +293,77 @@ async def test_send_throughput_only_breaks_ties_for_send_capacity_seeking():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("direction", "expected"), [
+    ("Unidirectional Send", "uplink"),
+    ("Unidirectional Receive", "downlink"),
+    ("Bidirectional", "uplink"),
+])
+async def test_capacity_seeking_races_the_path_for_the_requested_direction(monkeypatch, direction, expected):
+    ctx = taps.ConnectionContext()
+    peer = ("203.0.113.1", 443)
+    locals_ = []
+    for path, address, send, recv in [
+        ("uplink", "192.0.2.1", 12e6, 4e6), ("downlink", "192.0.2.2", 4e6, 12e6),
+    ]:
+        locals_.append(taps.LocalEndpoint().with_address(address).with_interface(path))
+        ctx.record_performance_observation(address, peer, "tls-tcp", network_id=path,
+                                           send_throughput_bps=send, recv_throughput_bps=recv)
+    # Even better history for a plaintext path cannot affect a secure race.
+    ctx.record_performance_observation("192.0.2.1", peer, "tcp", network_id="uplink", recv_throughput_bps=100e6)
+    if expected == "uplink":
+        locals_.reverse()
+    conn = taps.Connection(taps.Preconnection(local_endpoints=locals_, connection_context=ctx,
+                                              remote_endpoints=[_remote(*peer, "tcp"), _remote(*peer, "tls-tcp")]))
+    props = conn.transport_properties
+    props.set_property("direction", direction)
+    other = "downlink" if expected == "uplink" else "uplink"
+    assert [b.path for b in conn._candidate_branches_for_racing()] == [other, expected]
+    props.set_property("connCapacityProfile", "Capacity-Seeking")
+    assert [(b.path, b.protocol) for b in conn._candidate_branches_for_racing()] == [
+        (expected, "tls-tcp"), (other, "tls-tcp")
+    ]
+    attempts = []
+
+    async def open_candidate(candidate):
+        attempts.append(candidate.path)
+        conn.protocol = candidate.protocol
+        conn._mark_ready()
+
+    monkeypatch.setattr(conn, "_open_candidate", open_candidate)
+    await conn.race()
+    assert attempts == [expected]
+    conn._mark_closed()
+
+
+@pytest.mark.asyncio
+async def test_receive_capacity_preserves_leaf_order_without_comparable_fresh_history(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
+    ctx = taps.ConnectionContext()
+    conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))
+    conn.transport_properties.set_property("direction", "Unidirectional Receive")
+    conn.transport_properties.set_property("connCapacityProfile", "Capacity-Seeking")
+
+    def order():
+        return order_candidates_for_racing(conn, [a, b])
+
+    def observe(candidate, **kwargs):
+        ctx.record_performance_observation(None, (candidate.remote_address, 443), "quic", **kwargs)
+
+    observe(a, send_throughput_bps=12e6)
+    observe(b, recv_throughput_bps=12e6, send_throughput_bps=4e6)
+    assert order() == [a, b]  # A has no receive sample.
+    observe(a, recv_throughput_bps=4e6, throughput_lifetime=2)
+    assert order() == [b, a]
+    now[0] += 2
+    assert order() == [a, b]  # Only A's receive peak expired.
+    observe(a, recv_throughput_bps=12e6)
+    assert order() == [a, b]  # Equal peaks preserve input order.
+    conn._fail_initiate(RuntimeError("test cleanup"))
+
+
+@pytest.mark.asyncio
 async def test_ready_records_establishment_performance_once():
     context = taps.ConnectionContext()
     connection = taps.Connection(

@@ -120,8 +120,8 @@ receive sample, even though both sockets share path history. A finite
 a peak. Sampling is triggered by incoming data, not application Reads;
 there is no idle timer. As for QUIC, two consecutive half-second windows
 of sustained progress are required. The result is observed ingress, not
-proof that the remote sender was backlogged. It does not change candidate
-ranking. Missing Linux counters or unsupported platforms leave it unknown.
+proof that the remote sender was backlogged. Missing Linux counters or
+unsupported platforms leave it unknown.
 
 With the QUIC extra installed, the same runner directs UDP to those same
 queues and checks that both shapers record additional overlimits. Two cloned
@@ -172,7 +172,9 @@ starting handover or committing a new path starts a fresh window. Separate
 controls throttle an actual reader, drain its backlog and change the peer's
 port on a live association. This is observed transport payload goodput,
 not the remote sender's backlog, physical link capacity or an application
-read-rate guarantee. No candidate-ranking change is implied.
+read-rate guarantee. The shaped tests verify measurement; the separate
+racing tests verify that receive-only Capacity-Seeking races use comparable,
+unexpired receive peaks as a tie-breaker.
 
 First run: IPv4 NAT
 -------------------
