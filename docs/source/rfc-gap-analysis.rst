@@ -773,6 +773,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        bidirectional traffic. Receive-only races break ties between otherwise
        equivalent paths or resolved addresses using receive peaks, leaving
        their order unchanged if any tied option lacks a fresh receive peak.
+       Constant-Rate Streaming compares scoped peaks with the requested
+       directional minimums instead of choosing the highest peak. Tests
+       cover asymmetric targets, missing and expired evidence, required
+       interfaces, secure protocol eligibility and below-target fallback.
        Rates expire independently (five minutes by default, at most 64 per
        cache entry). Subnet aggregation, persistent state, authoritative DNS
        TTL, TLS/TCP tickets, and TFO are not integrated.

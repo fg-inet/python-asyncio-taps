@@ -361,8 +361,16 @@ For ``connCapacityProfile="Capacity-Seeking"``, recent throughput can break
 a remaining tie. A ``Unidirectional Receive`` race compares receive peaks
 only if every candidate in the tied set has a fresh receive measurement.
 Otherwise it keeps their existing order. Send-only and bidirectional races
-continue to use send peaks; other profiles ignore throughput. These are
-observations about past traffic, not bandwidth guarantees.
+continue to use send peaks.
+
+For ``connCapacityProfile="Constant-Rate Streaming"``, PyTAPS prefers an
+otherwise tied path that has met every requested minimum in the active
+directions (``minSendRate``, ``minRecvRate``, in bits per second). For
+example, a receive target of 8 Mbit/s favors a 12 Mbit/s path over a
+4 Mbit/s path; at 3 Mbit/s both qualify and their order stays unchanged.
+An unset (``Unlimited``) minimum or a maximum rate is not a target.
+Missing or expired evidence leaves the tied set in its original order.
+The minimums are advisory: no path is excluded and no bandwidth is reserved.
 
 Applications and system integrations can inspect or add observations through
 the PyTAPS ``ConnectionContext`` extension::

@@ -461,8 +461,34 @@ def path_satisfies_constraints(endpoint, properties, context, *, inventory=None)
     return True
 
 
+def _streaming_capacity_hint(properties, context, local, remote, protocol, network):
+    """Return +1 for meets target, -1 for falls short, or 0 for unknown."""
+    direction = properties.get("direction")
+    send, recv = properties.get("minSendRate"), properties.get("minRecvRate")
+    targets = {}
+    if direction != "Unidirectional Receive" and send != "Unlimited":
+        targets["maxSendThroughputBps"] = send
+    if direction != "Unidirectional Send" and recv != "Unlimited":
+        targets["maxRecvThroughputBps"] = recv
+    if not targets or None in remote:
+        return 0
+
+    fit = 0
+    for peaks in context._throughput_by_path(local, remote, protocol, network):
+        if any(peaks[metric] is None for metric in targets):
+            return 0
+        path_fit = 1 if all(peaks[metric] >= target for metric, target in targets.items()) else -1
+        if fit and fit != path_fit:
+            return 0
+        fit = path_fit
+    return fit
+
+
 def _capacity_hint(properties, context, local, remote, protocol, network):
-    if properties.get("connCapacityProfile") != "Capacity-Seeking":
+    profile = properties.get("connCapacityProfile")
+    if profile == "Constant-Rate Streaming":
+        return _streaming_capacity_hint(properties, context, local, remote, protocol, network)
+    if profile != "Capacity-Seeking":
         return 0
     metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
               else "maxSendThroughputBps")
@@ -473,8 +499,9 @@ def _capacity_hint(properties, context, local, remote, protocol, network):
 def _break_capacity_ties(ranked, properties):
     """Order (priority, capacity hint, candidate) triples, preserving input order on ties."""
     incomplete = set()
-    if properties.get("direction") == "Unidirectional Receive":
-        # An unknown receive peak is not evidence that a path is slow.
+    if (properties.get("connCapacityProfile") == "Constant-Rate Streaming"
+            or properties.get("direction") == "Unidirectional Receive"):
+        # For streaming and receive-only races, don't penalize unknown capacity.
         incomplete = {priority for priority, hint, _ in ranked if not hint}
     ranked.sort(key=lambda item: (item[0], 0 if item[0] in incomplete else -item[1]))
     return [candidate for _, _, candidate in ranked]

@@ -628,6 +628,12 @@ class ConnectionContext:
     def get_network_performance_score(self, network_id):
         return self.get_performance_score(network_id=network_id)
 
+    def _throughput_by_path(self, local, remote, protocol, network_id):
+        # An unbound candidate may match multiple source addresses. Keep their
+        # directional peaks paired rather than inventing a combined path.
+        entries = self._matching_performance_entries(local, remote, protocol, network_id)
+        return (self._throughput_summary((entry,)) for entry in entries)
+
     @staticmethod
     def _throughput_summary(entries):
         summary = {}
