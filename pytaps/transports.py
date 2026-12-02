@@ -5103,15 +5103,17 @@ class TcpTransport(FramedStreamTransport):
             self._receive_estimator = ReceiveRateEstimator()
         elif now < self._receive_estimator.next_poll:
             return
+        received = read_received_bytes(self._transport_socket())
+        if received is None:
+            self._receive_estimator.observe(None, None, now)
+            return
         local = self.transport.get_extra_info("sockname")
         remote = self.transport.get_extra_info("peername")
         if not local or not remote:
             self._receive_estimator = None
             return
         network = conn._performance_network_id()
-        rate = self._receive_estimator.observe(
-            (local, remote, network), read_received_bytes(self._transport_socket()), now,
-        )
+        rate = self._receive_estimator.observe((local, remote, network), received, now)
         if rate is not None:
             conn.connection_context.record_performance_observation(
                 local, remote, self.protocol_name, network_id=network,

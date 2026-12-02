@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error -rs`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **720 passed, 14 skipped** on 2026-12-01, including negotiated
+  peer: **723 passed, 16 skipped** on 2026-12-02, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -61,7 +61,7 @@ At the time of this audit:
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  five Linux network-namespace RTT/throughput cases, and one Network.framework TLS
+  seven Linux network-namespace RTT/throughput cases, and one Network.framework TLS
   listener case requiring a keychain identity.
 - TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
   Linux populated the cache from kernel measurements. In a Linux namespace
@@ -76,6 +76,12 @@ At the time of this audit:
   connections produced no estimate. Reproduce with
   ``tests/interop/tcp_throughput.sh``; these are loopback observations, not
   claims about Internet capacity.
+- On the same Linux queues the TCP and TLS/TCP receive estimates were
+  3.82-3.83 and 11.47-11.48 Mbit/s in both endpoint roles, versus
+  3.82-3.83 and 11.46-11.48 Mbit/s at the application. For example, on
+  the faster link an initiating TLS clone received 6,008,074 TCP bytes
+  for 6,000,000 plaintext bytes; plain TCP received exactly 6,000,000.
+  A trickling sibling did not publish a sample to their shared cache.
 - On the portable 4 and 12 Mbit/s forward queues with one in 97 packets
   dropped, a STREAM and a DATAGRAM channel shared one estimate (3.66 vs
   3.65 and 10.36 vs 10.17 Mbit/s, estimated vs received). The receiver was
