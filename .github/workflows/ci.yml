@@ -53,6 +53,7 @@ jobs:
           log="$RUNNER_TEMP/throughput.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^QUIC receive: /::notice title=QUIC receiver goodput::/p' \
+                   -e 's/^TCP receive: /::notice title=TCP receiver goodput::/p' \
                    -e 's/^FAILED tests\//::error title=Throughput regression::tests\//p' \
                    -e 's/^E  *\(.*\)/::notice title=Throughput assertion::\1/p' \
                    -e 's/^Control: /::notice title=Kernel control::/p' "$log"

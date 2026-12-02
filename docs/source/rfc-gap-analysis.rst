@@ -799,8 +799,12 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        busy, backlogged intervals. Application-limited, capped and materially
        receiver-window-limited intervals do not count. The cache exposes
        ``maxSendThroughputBps`` (unknown if absent) and ``sendThroughputSamples``.
-       No receive-rate estimate, Darwin throughput reader or general link
-       capacity measurement is inferred. TCP Fast Open, RFC 5482 User Timeout
+       Linux also samples per-socket received TCP bytes before application
+       reads. Two sustained ingress windows can populate ``maxRecvThroughputBps``;
+       receive caps, sparse traffic and buffered drains do not qualify. TLS
+       counts TCP payload including record overhead, not just plaintext.
+       There is no Darwin throughput reader or general link capacity
+       measurement. TCP Fast Open, RFC 5482 User Timeout
        advertisement and broader keepalive controls remain incomplete.
    * - UDP
      - ``partial``
@@ -930,7 +934,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, non-QUIC receive throughput, Darwin TCP send estimation, pooling and
+   TLS/TCP resumption, UDP receive throughput, Darwin TCP throughput, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

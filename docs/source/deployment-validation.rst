@@ -99,7 +99,7 @@ statistics and traffic-control counters; pytest runs without root privileges.
 TCP and QUIC throughput
 -----------------------
 
-On Linux, compare the cached send estimate with the receiver's application
+On Linux, compare the cached send and receive estimates with the receiver's application
 bytes divided by elapsed time on two separately shaped loopback paths::
 
    sh tests/interop/tcp_throughput.sh "$(command -v python)"
@@ -108,9 +108,20 @@ The runner uses a disposable network namespace, 4 and 12 Mbit/s forward
 queues and unshaped ACKs. It tests plain TCP and TLS/TCP, first with sparse
 request/reply traffic (no estimate expected), then with a backlogged sender.
 It checks the received payload, both queue counters, and the estimates on
-each path. The sender counts acknowledged TCP payload, which for TLS includes
-record overhead; the receiver counts plaintext. Neither number is a bandwidth
-reservation or a prediction of reverse-direction capacity.
+each path. The send estimate counts acknowledged TCP bytes; the receive
+estimate uses increases in Linux TCP_INFO's ``tcpi_bytes_received`` on that
+socket. For TLS both kernel counts include record overhead, while the
+independent application count is plaintext. Neither is a bandwidth reservation.
+
+The runner also shapes traffic from an independent asyncio server to an
+initiating Connection and its clone. Only the busy socket may publish a
+receive sample, even though both sockets share path history. A finite
+``maxRecvRate``, sparse arrivals and draining buffered data must not produce
+a peak. Sampling is triggered by incoming data, not application Reads;
+there is no idle timer. As for QUIC, two consecutive half-second windows
+of sustained progress are required. The result is observed ingress, not
+proof that the remote sender was backlogged. It does not change candidate
+ranking. Missing Linux counters or unsupported platforms leave it unknown.
 
 With the QUIC extra installed, the same runner directs UDP to those same
 queues and checks that both shapers record additional overlimits. Two cloned

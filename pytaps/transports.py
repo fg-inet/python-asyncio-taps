@@ -12,8 +12,11 @@ from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
-from .tcp_metrics import LINUX_DELIVERY_INFO, SendRateEstimator, read_delivery_counters, read_tcp_rtt
-from .throughput import AssociationReceiveRate, AssociationSendRate, stream_acked_bytes
+from .tcp_metrics import (
+    LINUX_DELIVERY_INFO, ReceiveRateEstimator, SendRateEstimator,
+    read_delivery_counters, read_received_bytes, read_tcp_rtt,
+)
+from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
 from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
@@ -499,7 +502,7 @@ class QuicAssociationManager:
         self._last_performance_rtt = None
         self._delivery = AssociationSendRate()
         self._delivery_samples_recorded = 0
-        self._ingress = AssociationReceiveRate()
+        self._ingress = SustainedReceiveRate()
         self._ingress_samples_recorded = 0
         self._recv_capped_members = set()
 
@@ -5087,6 +5090,33 @@ class TcpTransport(FramedStreamTransport):
         self._next_rtt_poll = 0.0
         self._delivery_timer = None
         self._delivery_estimator = None
+        self._receive_estimator = None
+
+    def _sample_tcp_ingress(self):
+        conn = self.connection
+        if (not LINUX_DELIVERY_INFO or self._recv_window.byte_limit is not None
+                or conn.state is not ConnectionState.ESTABLISHED
+                or not conn.transports or conn.transports[0] is not self):
+            return
+        now = self.loop.time()
+        if self._receive_estimator is None:
+            self._receive_estimator = ReceiveRateEstimator()
+        elif now < self._receive_estimator.next_poll:
+            return
+        local = self.transport.get_extra_info("sockname")
+        remote = self.transport.get_extra_info("peername")
+        if not local or not remote:
+            self._receive_estimator = None
+            return
+        network = conn._performance_network_id()
+        rate = self._receive_estimator.observe(
+            (local, remote, network), read_received_bytes(self._transport_socket()), now,
+        )
+        if rate is not None:
+            conn.connection_context.record_performance_observation(
+                local, remote, self.protocol_name, network_id=network,
+                recv_throughput_bps=rate, source="linux-tcp-received",
+            )
 
     def _sample_tcp_rtt(self):
         conn = self.connection
@@ -5405,6 +5435,8 @@ class TcpTransport(FramedStreamTransport):
             return
         properties = self.connection.transport_properties
         self._apply_stream_rates()
+        if self._recv_window.byte_limit is not None:
+            self._receive_estimator = None
         if self._send_window.byte_limit is not None:
             self._stop_delivery_poll()
         elif self._write_paused:
@@ -5568,6 +5600,7 @@ class TcpTransport(FramedStreamTransport):
     def data_received(self, data):
         logger.info("Received %d bytes" % len(data))
         self._sample_tcp_rtt()
+        self._sample_tcp_ingress()
         if self.current_message_context is None:
             self.current_message_context = self._new_message_context(
                 end_of_message=False

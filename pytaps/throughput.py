@@ -67,7 +67,7 @@ class AssociationSendRate:
         return self.window.observe(scope, (acked, busy), now)
 
 
-class AssociationReceiveRate:
+class SustainedReceiveRate:
     """Observed ingress goodput, not an inference about the peer's send backlog."""
 
     def __init__(self):

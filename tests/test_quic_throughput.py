@@ -22,9 +22,9 @@ def test_out_of_order_stream_offsets_are_counted_on_arrival_not_gap_fill():
 
 
 def test_receive_windows_ignore_bursts_sparse_arrivals_and_previous_paths():
-    from pytaps.throughput import AssociationReceiveRate
+    from pytaps.throughput import SustainedReceiveRate
 
-    meter = AssociationReceiveRate()
+    meter = SustainedReceiveRate()
     for i in range(10):
         assert meter.observe("A", 50000, i / 5) is None
     rates = [meter.observe("A", 100, 2 + i / 32) for i in range(49)]

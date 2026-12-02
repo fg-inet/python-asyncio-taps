@@ -5,7 +5,7 @@ import struct
 import sys
 from typing import NamedTuple
 
-from .throughput import SustainedSendRate
+from .throughput import SustainedReceiveRate, SustainedSendRate
 
 
 # Stable prefixes from linux/tcp.h (struct tcp_info) and Darwin netinet/tcp.h
@@ -43,6 +43,7 @@ class DeliveryCounters(NamedTuple):
 
 # linux/tcp.h: bytes_acked, notsent_bytes, busy_time and rwnd_limited.
 _DELIVERY = struct.Struct("=120xQ16xI20xQQ")
+_RECEIVED = struct.Struct("=128xQ")  # linux/tcp.h: tcpi_bytes_received
 LINUX_DELIVERY_INFO = sys.platform == "linux"
 _APP_LIMITED_MASK = 1 if sys.byteorder == "little" else 0x80
 
@@ -74,3 +75,31 @@ def backlogged_send_bps(before, after, elapsed):
 class SendRateEstimator(SustainedSendRate):
     def __init__(self):
         super().__init__(backlogged_send_bps)
+
+
+def read_received_bytes(sock):
+    if sys.platform != "linux" or sock is None:
+        return None
+    try:
+        data = sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_INFO", 11), _RECEIVED.size)
+        return _RECEIVED.unpack_from(data)[0]
+    except (AttributeError, OSError, TypeError, struct.error):
+        return None
+
+
+class ReceiveRateEstimator:
+    """One TCP socket's inbound sequence progress, not application reads."""
+
+    def __init__(self):
+        self.window = SustainedReceiveRate()
+        self.previous = None
+        self.next_poll = 0.0
+
+    def observe(self, scope, received, now):
+        previous, self.previous = self.previous, received
+        # No idle timer. Bound TCP_INFO calls even on unsupported kernels.
+        self.next_poll = now + (0.04 if received is not None else 1)
+        if previous is None or received is None or received <= previous:
+            self.window.reset_window()
+            return None
+        return self.window.observe(scope, received - previous, now)
