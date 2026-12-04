@@ -121,6 +121,13 @@ bytes divided by elapsed time on two separately shaped loopback paths::
 The runner uses a disposable network namespace, 4 and 12 Mbit/s forward
 queues and unshaped ACKs. It tests plain TCP and TLS/TCP, first with sparse
 request/reply traffic (no estimate expected), then with a backlogged sender.
+The bulk test requests a 512 KiB send buffer so TCP can retain unsent data
+behind the shaper. CI reports the effective buffer size and the actual
+sender polls: unsent bytes, the application-limited flag, and interval
+deltas for ACKed bytes, busy time and receive-window-limited time.
+An empty kernel queue breaks the measurement window, even while asyncio
+has buffered writes. Polling can continue under backpressure; those writes
+are not themselves evidence of delivery.
 It checks the received payload, both queue counters, and the estimates on
 each path. The send estimate counts acknowledged TCP bytes; the receive
 estimate uses increases in Linux TCP_INFO's ``tcpi_bytes_received`` on that

@@ -5341,7 +5341,14 @@ class TcpTransport(FramedStreamTransport):
                 or not conn.transports or conn.transports[0] is not self):
             return
         counters = read_delivery_counters(self._transport_socket())
-        if counters is None or not counters.notsent:
+        if counters is None:
+            return
+        if not counters.notsent:
+            # asyncio can still be backpressured when the kernel hands its
+            # last queued bytes to the qdisc. Discard this window, not the
+            # next chance to observe a kernel backlog.
+            if self._write_paused:
+                self._arm_delivery_poll()
             return
         now = self.loop.time()
         local = self.transport.get_extra_info("sockname")

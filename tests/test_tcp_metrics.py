@@ -235,6 +235,35 @@ async def test_application_cap_and_close_discard_pending_delivery_interval(monke
 
 
 @pytest.mark.asyncio
+async def test_empty_send_queue_restarts_warmup_while_writer_is_paused(monkeypatch):
+    async with tcp_pair("tcp") as (client, _):
+        tx = client.transports[0]
+        timer = Mock()
+        clock = Mock()
+        with monkeypatch.context() as patch:
+            patch.setattr(tx, "loop", SimpleNamespace(call_later=timer, time=clock))
+            patch.setattr(transports, "LINUX_DELIVERY_INFO", True)
+            read = Mock()
+            patch.setattr(transports, "read_delivery_counters", read)
+            tx.pause_writing()
+            # Fire just the armed callbacks. A zero must neither publish a
+            # rate nor bridge two intervals across a gap in kernel evidence.
+            for tick, unsent in enumerate((4096, 4096, 0, 4096, 4096, 4096, 0)):
+                assert tx._delivery_timer is not None, f"polling stopped before tick {tick}"
+                if tick == 6:
+                    tx.resume_writing()
+                now = tick / 2
+                clock.return_value = now
+                read.return_value = tcp_metrics.DeliveryCounters(tick * 10000, unsent, tick * 500000, 0, False)
+                delay, poll = timer.call_args.args
+                assert delay == 0.5
+                poll()
+                metrics = client.connection_context.get_performance_metrics()
+                assert metrics["sendThroughputSamples"] == int(tick >= 5)
+        assert tx._delivery_timer is None and tx._delivery_estimator is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("PYTAPS_TCP_RTT_PORTS"), reason="requires isolated Linux netem paths")
 @pytest.mark.parametrize("protocol", ["tcp", "tls-tcp"])
 async def test_netem_delay_visible_in_kernel_rtt(protocol):
@@ -266,7 +295,10 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol, monkey
     for port, link_bps in zip(map(int, os.environ["PYTAPS_TCP_RATE_PORTS"].split(",")), (4_000_000, 12_000_000), strict=True):
         async with tcp_pair(protocol, port) as (client, accepted):
             sock = client.transports[0]._transport_socket()
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            # The fast TBF can queue 300 kB (12 Mbit/s for 200 ms). Bytes
+            # already handed to it are in flight, not TCP_INFO.notsent_bytes.
+            # Leave space for unsent data behind the bottleneck as well.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
             # A deliberately sparse sender on the same link is NOT a capacity sample.
             for _ in range(3):
                 await exchange(client, accepted)
