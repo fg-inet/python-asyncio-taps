@@ -523,6 +523,39 @@ and cost resolver hooks. Custom providers can return a
 coalesced refresh path. Authoritative metering and radio state and automatic
 transport-independent migration are not yet supplied.
 
+DNS resolver views
+~~~~~~~~~~~~~~~~~~
+
+System Policy can supply recursive DNS servers for an interface or a
+provisioning domain (PvD). For example, to keep a service name inside a VPN::
+
+    context.apply_system_policy(taps.SystemPolicySnapshot(
+        interfaces={"tun0": {"networkId": "office-vpn", "pvdId": "office",
+                             "addresses": ["10.8.0.2"]}},
+        pvds={"office": {"dnsServers": ["10.8.0.53"]}},
+    ))
+    properties.add_pvd_preference("office", taps.PreferenceLevel.REQUIRE)
+
+Use the actual interface, attachment identity and addresses from your policy
+provider. A server may also be specified as ``{"address": "10.8.0.53", "port": 53}``.
+Interface settings override the PvD's list. An empty list disables lookup on
+that view. Only numeric servers are accepted; a resolver never needs public
+DNS to bootstrap itself. PyTAPS does not automatically discover VPN servers.
+
+On Linux and macOS, both UDP queries and TCP retries for truncated replies
+are bound to the selected interface. Without a usable scoped resolver, a
+required or prohibited interface/PvD constraint (or explicitly named local
+interface) fails closed for hostnames. A numeric destination needs no DNS.
+Without such a constraint or configured view, the OS resolver is used as
+before, including its hosts-file and search policy. Its TTL is unknown, so
+PyTAPS does not add a second cache in front of it.
+
+Positive A and AAAA answers are cached separately by view, hostname,
+protocol and family, using the shortest DNS TTL in the answer's alias
+chain. TTL zero applies only to the current lookup. Negative replies and
+timeouts are not cached by PyTAPS. Changing the attachment or resolver
+policy invalidates that view, including work still waiting to race.
+
 Session resumption and 0-RTT
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

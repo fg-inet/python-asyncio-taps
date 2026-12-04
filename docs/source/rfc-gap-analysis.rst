@@ -178,8 +178,9 @@ Cross-RFC status
        useful implementation skeleton. Pluggable dynamic System Policy feeds
        future path gathering, live Listener bindings, active-Connection
        advisories, and automatic validated QUIC handover. Native Linux netlink
-       and BSD routing-socket events drive policy refreshes. Per-path resolver
-       views, pooling, concurrent multipath,
+       and BSD routing-socket events drive policy refreshes. Policy-supplied
+       DNS views are interface-bound on Linux and macOS. Native resolver-view
+       discovery, pooling, concurrent multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -312,8 +313,9 @@ RFC 9621 audit
        selection. Explicit local endpoints participate in candidate bindings,
        dynamic policy providers can supply current interface addresses, and
        QUIC can validate and hand over a live association to a new local path.
-       Hard interface/PvD constraints reject unproven paths; that does not
-       provide distinct DNS resolver views on each path or concurrent multipath.
+       Hard interface/PvD constraints reject unproven paths, including
+       hostname lookups without an eligible scoped resolver. Concurrent
+       multipath is not implemented.
    * - Property-driven stack selection
      - ``partial``
      - Candidate filtering and ordering use final RFC names, defaults, and
@@ -361,8 +363,8 @@ RFC 9621 audit
        receive throughput separately for each peer with kernel timestamps.
        On wildcard listeners each datagram also needs kernel evidence of
        its destination and incoming interface. QUIC associations contribute observed
-       aggregate STREAM and DATAGRAM throughput independently by direction. Authoritative DNS TTL,
-       TFO, persistence, and subnet
+       aggregate STREAM and DATAGRAM throughput independently by direction.
+       Scoped DNS answers honor record and alias TTLs. TFO, persistence, and subnet
        aggregation are absent.
    * - Cache and session isolation
      - ``verified``
@@ -726,9 +728,12 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - Resolution is independently scheduled and cached by path, protocol, and
        address family; resolved leaves can race without waiting for slower
        branches, address families interleave, and failure can advance the
-       next attempt before its stagger timer expires. Python's system
-       resolver does not expose portable interface-bound DNS views, so distinct
-       paths may still query the same underlying resolver configuration.
+       next attempt before its stagger timer expires. Linux and macOS use
+       interface-bound DNS when policy supplies nameservers. Positive DNS
+       TTLs apply per record family and attachment; an attachment change
+       discards stale results. A hard DNS path constraint has no system
+       fallback. Unconstrained system lookups expose no TTL to PyTAPS.
+       Native discovery of per-network resolver settings remains open.
    * - Protocol gathering and filtering
      - ``partial``
      - Selection Properties filter mode-specific capability descriptions and
@@ -796,8 +801,7 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        cover asymmetric targets, missing and expired evidence, required
        interfaces, secure protocol eligibility and below-target fallback.
        Rates expire independently (five minutes by default, at most 64 per
-       cache entry). Subnet aggregation, persistent state, authoritative DNS
-       TTL and TFO are not integrated.
+       cache entry). Subnet aggregation, persistent state and TFO are not integrated.
    * - Connection pooling
      - ``missing``
      - No general Pooled Connection abstraction or pool selection and reuse
@@ -975,7 +979,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    socket marking nor a capacity profile guarantees priority at a router.
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
-   handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
+   handshake tests before enabling them. Native DNS-view discovery,
    TLS/TCP server ticket-key management, Darwin TCP send throughput, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,

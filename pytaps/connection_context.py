@@ -30,7 +30,8 @@ class ConnectionContext:
         self.created_at = time.time()
         self.protocol_cache = {}
         self.path_cache = {}
-        self.resolution_cache = {}
+        self.resolution_cache = OrderedDict()
+        self._dns_epochs = {}
         self.event_counters = {}
         self.recent_events = []
         self.template_creations = 0
@@ -921,6 +922,7 @@ class ConnectionContext:
             "lastUpdated": time.time(),
         }
         self._mark_manual_policy_update()
+        self._invalidate_dns([interface_id], [])
         self._notify_subscribers("interface_policy_updated", interface=interface_id)
 
     def set_pvd_policy(self, pvd_id, *, available=True, preference_adjustment=0):
@@ -930,6 +932,7 @@ class ConnectionContext:
             "lastUpdated": time.time(),
         }
         self._mark_manual_policy_update()
+        self._invalidate_dns([], [pvd_id])
         self._notify_subscribers("pvd_policy_updated", pvd=pvd_id)
 
     def set_address_family_policy(self, family, preference_adjustment=0):
@@ -1114,6 +1117,7 @@ class ConnectionContext:
         for pvd_id, raw_policy in pvds.items():
             policy = dict(raw_policy)
             values = {
+                **({"dnsServers": deepcopy(policy["dnsServers"])} if "dnsServers" in policy else {}),
                 "available": self._policy_value(
                     policy,
                     "available",
@@ -1181,7 +1185,7 @@ class ConnectionContext:
         interfaces = policy.get("interfaces")
         if interfaces is not None:
             interfaces = {
-                interface_id: dict(values)
+                interface_id: deepcopy(dict(values))
                 for interface_id, values in interfaces.items()
             }
         protocols = policy.get("protocols")
@@ -1248,6 +1252,7 @@ class ConnectionContext:
                 self.address_family_policy[normalized] = adjustment
 
         changed = any(changes.values())
+        self._invalidate_dns(changes["interfaces"], changes["pvds"])
         self.system_policy_source = source
         self.system_policy_updated_at = now
         if not changed:
@@ -1693,51 +1698,45 @@ class ConnectionContext:
         self.alternate_remotes[base_remote] = retained
         return filtered
 
-    def record_resolution(
-        self,
-        path,
-        host_name,
-        protocol,
-        address_family,
-        addresses,
-        *,
-        duration,
-        error=None,
-    ):
-        key = (path, host_name, protocol, address_family)
-        self.resolution_cache[key] = {
-            "addresses": list(addresses),
-            "duration": duration,
-            "error": str(error) if error is not None else None,
-            "lastUpdated": time.time(),
-        }
+    def _invalidate_dns(self, interfaces, pvds):
+        if not interfaces and not pvds:
+            return
+        for kind, names in (("interface", interfaces), ("pvd", pvds)):
+            for name in names:
+                scope = kind, name
+                self._dns_epochs[scope] = self._dns_epochs.get(scope, 0) + 1
+        for key in list(self.resolution_cache):
+            view = key[0]
+            if view.interface in interfaces or view.pvd in pvds:
+                del self.resolution_cache[key]
+
+    def dns_view_epoch(self, interface, pvd):
+        return (self._dns_epochs.get(("interface", interface), 0), self._dns_epochs.get(("pvd", pvd), 0))
+
+    def record_resolution(self, key, addresses, *, ttl=None, duration=0, error=None):
+        view, host, protocol, family = key
+        if error is None:
+            self.resolution_cache.pop(key, None)
+        if addresses and ttl is not None and ttl > 0:
+            self.resolution_cache[key] = {
+                "addresses": list(addresses), "ttl": ttl,
+                "deadline": time.monotonic() + ttl, "lastUpdated": time.time(), "duration": duration,
+            }
+            if len(self.resolution_cache) > 256:
+                self.resolution_cache.popitem(last=False)
         self._notify_subscribers(
-            "resolution_recorded",
-            path=path,
-            host_name=host_name,
-            protocol=protocol,
-            address_family=address_family,
-            success=error is None,
+            "resolution_recorded", path=view.interface, network=view.network, host_name=host,
+            protocol=protocol, address_family=family, ttl=ttl, duration=duration, success=error is None,
         )
 
-    def get_cached_resolution(
-        self,
-        path,
-        host_name,
-        protocol,
-        address_family,
-        *,
-        max_age=30,
-    ):
-        key = (path, host_name, protocol, address_family)
+    def get_cached_resolution(self, key):
         entry = self.resolution_cache.get(key)
         if entry is None:
             return None
-        if (time.time() - entry["lastUpdated"]) > max_age:
+        if time.monotonic() >= entry["deadline"]:
             self.resolution_cache.pop(key, None)
             return None
-        if entry.get("error") is not None:
-            return None
+        self.resolution_cache.move_to_end(key)
         return list(entry["addresses"])
 
     def get_health_summary(self):
@@ -1894,18 +1893,23 @@ class ConnectionContext:
             ],
             "resolutionCache": [
                 {
-                    "path": path,
+                    "path": view.interface,
+                    "network": view.network,
+                    "pvd": view.pvd,
                     "hostName": host_name,
                     "protocol": protocol,
                     "addressFamily": address_family,
-                    **values,
+                    "addresses": list(values["addresses"]),
+                    "lastUpdated": values["lastUpdated"],
+                    "ttl": values["ttl"],
+                    "duration": values["duration"],
                 }
                 for (
-                    path,
+                    view,
                     host_name,
                     protocol,
                     address_family,
-                ), values in self.resolution_cache.items()
+                ), values in self.resolution_cache.items() if values["deadline"] > time.monotonic()
             ],
             "performanceCache": self.get_performance_cache_snapshot(),
             "quicSessionCache": self.get_quic_session_cache_snapshot(),
@@ -1917,6 +1921,7 @@ class ConnectionContext:
         for name in (
             "protocol_policy", "interface_policy", "pvd_policy", "address_family_policy",
             "system_policy_source", "system_policy_generation", "system_policy_updated_at",
+            "_dns_epochs",
         ):
             setattr(isolated, name, deepcopy(getattr(self, name)))
         return isolated
@@ -1932,13 +1937,13 @@ class ConnectionContext:
             key: dict(values)
             for key, values in self.path_cache.items()
         }
-        cloned.resolution_cache = {
+        cloned.resolution_cache.update({
             key: {
                 **values,
                 "addresses": list(values["addresses"]),
             }
             for key, values in self.resolution_cache.items()
-        }
+        })
         cloned.event_counters = dict(self.event_counters)
         cloned.recent_events = [dict(values) for values in self.recent_events]
         cloned.template_creations = self.template_creations

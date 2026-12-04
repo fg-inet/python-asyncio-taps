@@ -10,6 +10,7 @@ except ImportError:
     netifaces = None
 
 from .connection_group import ConnectionGroup
+from .resolver import lookup, resolver_view
 from .datagram_send import DatagramSends, PartialSeries
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .tls_sessions import client_key as tls_client_key, offer_session
@@ -2122,6 +2123,7 @@ class Connection:
         configured_address = remote_endpoint.effective_address()
         resolution_source = "configured"
         resolution_duration = 0.0
+        view = None
 
         if configured_address is not None:
             address_family = (
@@ -2131,65 +2133,12 @@ class Connection:
             )
             resolved_addresses = [(address_family, configured_address)]
         elif remote_endpoint.host_name is not None:
-            cache_key_family = int(requested_family)
-            cached = self.connection_context.get_cached_resolution(
-                branch.path,
-                remote_endpoint.host_name,
-                branch.protocol,
-                cache_key_family,
+            started = self.loop.time()
+            resolved_addresses, resolution_source, view = await lookup(
+                self, branch.local_endpoint, remote_endpoint.host_name, remote_endpoint.port,
+                branch.protocol, requested_family,
             )
-            if cached is not None:
-                resolved_addresses = cached
-                resolution_source = "cache"
-            else:
-                started = self.loop.time()
-                socket_type = (
-                    socket.SOCK_DGRAM
-                    if branch.protocol in {"udp", "quic"}
-                    else socket.SOCK_STREAM
-                )
-                try:
-                    remote_info = await self.loop.getaddrinfo(
-                        remote_endpoint.host_name,
-                        remote_endpoint.port,
-                        family=requested_family,
-                        type=socket_type,
-                    )
-                except BaseException as error:
-                    resolution_duration = self.loop.time() - started
-                    self.connection_context.record_resolution(
-                        branch.path,
-                        remote_endpoint.host_name,
-                        branch.protocol,
-                        cache_key_family,
-                        [],
-                        duration=resolution_duration,
-                        error=error,
-                    )
-                    raise
-                resolution_duration = self.loop.time() - started
-                resolved_addresses = []
-                seen = set()
-                for info in remote_info:
-                    if info[0] not in {
-                        socket.AddressFamily.AF_INET,
-                        socket.AddressFamily.AF_INET6,
-                    }:
-                        continue
-                    key = (info[0], info[4][0])
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    resolved_addresses.append(key)
-                self.connection_context.record_resolution(
-                    branch.path,
-                    remote_endpoint.host_name,
-                    branch.protocol,
-                    cache_key_family,
-                    resolved_addresses,
-                    duration=resolution_duration,
-                )
-                resolution_source = "dns"
+            resolution_duration = self.loop.time() - started
         else:
             raise ValueError(
                 "A Remote Endpoint needs a hostname, IP address, "
@@ -2266,6 +2215,7 @@ class Connection:
                     branch_id=branch.branch_id,
                     resolution_source=resolution_source,
                     resolution_duration=resolution_duration,
+                    dns_view=view,
                 )
             )
         if not candidates and checksum_error is not None:
@@ -2370,6 +2320,8 @@ class Connection:
             udp_multicast=candidate_remote.has_multicast_address if candidate.protocol == "udp" else None,
         )
         candidate_local = self._candidate_local_address(candidate)
+        if candidate.dns_view is not None and candidate.dns_view != resolver_view(self, candidate_local):
+            raise OSError("DNS network attachment changed before candidate attempt")
         if not path_satisfies_constraints(candidate_local, self.transport_properties, self.connection_context):
             raise ValueError("Candidate no longer satisfies the required path constraints")
         local_address_to_use = self._candidate_local_bind(candidate_local)

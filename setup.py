@@ -61,6 +61,7 @@ setup(
     },
     python_requires=">=3.10",
     install_requires=[
+        "dnspython>=2.7,<3",
         "netifaces>=0.11",
     ],
     extras_require={

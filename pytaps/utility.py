@@ -132,6 +132,7 @@ class Candidate:
     branch_id: str | None = None
     resolution_source: str = "configured"
     resolution_duration: float | None = None
+    dns_view: object | None = None
 
 
 @dataclass(frozen=True)

@@ -20,8 +20,8 @@ for n in 1 2; do
     nic=rx$n
     tx=tx$n
     case $n in
-        1) v4=192.0.2.1 ;;
-        2) v4=198.51.100.1 ;;
+        1) v4=192.0.2.1; dns=192.0.2.2 ;;
+        2) v4=198.51.100.1; dns=198.51.100.2 ;;
     esac
     v6=2001:db8:$n::1
     ip link add "$nic" type veth peer name "$tx" netns publishers
@@ -30,6 +30,8 @@ for n in 1 2; do
     ip link set "$nic" up
     ip -n publishers link set "$tx" up
     ip addr add "$v4/32" dev "$nic"
+    ip -n publishers addr add "$dns/32" dev "$tx"
+    ip route add "$dns/32" dev "$nic" src "$v4"
     ip -6 addr add "$v6/128" dev "$nic" nodad
     sysctl -qw "net.ipv4.conf.$nic.rp_filter=0"
     ip -n publishers route add "$v4/32" dev "$tx" src 192.0.2.254
@@ -60,11 +62,20 @@ for family, address, key in [(socket.AF_INET, "192.0.2.254", "PYTAPS_WILDCARD4_F
         handles.append(str(peer.fileno()))
         peers.append(peer)
     os.environ[key] = ",".join(handles)
+dns_fds = []
+for address in ("192.0.2.2", "198.51.100.2"):
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind((address, 0))
+    server.set_inheritable(True)
+    dns_fds.append(str(server.fileno()))
+    peers.append(server)
+os.environ["PYTAPS_DNS_FDS"] = ",".join(dns_fds)
 os.execvp("nsenter", ["nsenter", "--net=/run/netns/receiver", "--",
                       "setpriv", "--reuid=" + uid, "--regid=" + gid, "--init-groups", "--no-new-privs",
                       "env", "HOME=" + home, "LD_LIBRARY_PATH=" + library_path,
                       python, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rfP", "--tb=short",
                       "--show-capture=stdout", "-W", "error",
-                      "tests/test_udp_wildcard_throughput.py::test_wildcard_two_ingress_interfaces"])
+                      "tests/test_udp_wildcard_throughput.py::test_wildcard_two_ingress_interfaces",
+                      "tests/test_scoped_dns.py::test_two_network_dns_views_on_wire"])
 SOCKETS
 NAMESPACE

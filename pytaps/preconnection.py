@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import ssl
 from copy import deepcopy
+from dataclasses import replace
 from xml.etree.ElementTree import fromstring
 
 from .connection import Connection
@@ -9,6 +10,7 @@ from .connection_context import ConnectionContext
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import Framer
 from .listener import Listener
+from .resolver import endpoint_addresses
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
     MessageContext,
@@ -1021,7 +1023,7 @@ class Preconnection:
             return await self._resolve()
 
     async def _resolve(self):
-        async def resolve_endpoints(endpoints):
+        async def resolve_endpoints(endpoints, *, local=False):
             resolved = []
             for endpoint in endpoints:
                 if endpoint.host_name is None or endpoint.effective_address() is not None:
@@ -1032,24 +1034,15 @@ class Preconnection:
                         )
                     resolved.append(endpoint_copy)
                     continue
-                endpoint_port = (
-                    endpoint.port
-                    if endpoint.port is not None
-                    else endpoint.service
+                endpoint_port = endpoint.effective_port(endpoint.protocol) or 0
+                addresses = await endpoint_addresses(
+                    self, endpoint.host_name, endpoint_port, endpoint.protocol,
+                    [endpoint] if local else self.local_endpoints,
                 )
-                endpoint_info = await self.loop.getaddrinfo(
-                    endpoint.host_name,
-                    endpoint_port,
-                )
-                seen = set()
-                for info in endpoint_info:
-                    key = (info[4][0], info[4][1])
-                    if key in seen:
-                        continue
-                    seen.add(key)
+                for address in addresses:
                     endpoint_copy = endpoint.clone()
-                    endpoint_copy.address = info[4][0]
-                    endpoint_copy.port = info[4][1]
+                    endpoint_copy.address = address
+                    endpoint_copy.port = endpoint_port
                     resolved.append(endpoint_copy)
             return resolved
 
@@ -1058,7 +1051,7 @@ class Preconnection:
                 endpoint
                 for endpoint in self.local_endpoints
                 if not self._is_pure_stun_candidate(endpoint)
-            ]
+            ], local=True,
         )
         resolved_remotes = await resolve_endpoints(self.remote_endpoints)
         bindings = {}
@@ -1110,9 +1103,18 @@ class Preconnection:
                     continue
                 source = allowed[0]
             if source.host_name and not source.address:
-                infos = await self.loop.getaddrinfo(source.host_name, 0)
-                source = source.clone().with_address(infos[0][4][0])
+                addresses = await endpoint_addresses(self, source.host_name, 0, "udp", [source])
+                source = source.clone().with_address(addresses[0])
             try:
+                try:
+                    ipaddress.ip_address(stun_server.address)
+                except ValueError:
+                    addresses = await endpoint_addresses(self, stun_server.address, stun_server.port, "udp", [source])
+                    matches = [addr for addr in addresses if not source.address or
+                               ipaddress.ip_address(addr).version == ipaddress.ip_address(source.address).version]
+                    if not matches:
+                        raise StunError("No matching STUN server address on this path")
+                    stun_server = replace(stun_server, address=matches[0])
                 binding = await discover_reflexive_binding(
                     stun_server,
                     local_address=source.socket_address(),

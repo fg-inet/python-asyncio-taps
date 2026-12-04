@@ -798,25 +798,15 @@ async def test_tcp_connection_properties_apply_available_socket_options(
 
 
 @pytest.mark.asyncio
-async def test_resolution_cache_is_scoped_to_each_path(monkeypatch):
+async def test_system_lookup_runs_per_path_without_inventing_a_ttl(monkeypatch):
     context = taps.ConnectionContext()
     remote = taps.RemoteEndpoint().with_hostname("example.test").with_port(443)
     remote.with_protocol("tcp")
-    local_endpoints = [
-        (
-            taps.LocalEndpoint()
-            .with_address("192.0.2.10")
-            .with_interface("wifi")
-        ),
-        (
-            taps.LocalEndpoint()
-            .with_address("198.51.100.10")
-            .with_interface("cellular")
-        ),
-    ]
+    context.apply_system_policy({"interfaces": {
+        "wifi": {"addresses": ["192.0.2.10"]}, "cellular": {"addresses": ["198.51.100.10"]},
+    }})
     preconnection = taps.Preconnection(
         security_parameters=taps.SecurityParameters.disabled(),
-        local_endpoints=local_endpoints,
         remote_endpoint=remote,
         connection_context=context,
     )
@@ -842,8 +832,7 @@ async def test_resolution_cache_is_scoped_to_each_path(monkeypatch):
     assert {candidate.path for candidate in candidates} == {"wifi", "cellular"}
     assert {candidate.resolution_source for candidate in candidates} == {"dns"}
     assert len(calls) == 2
-    cache = context.get_snapshot()["resolutionCache"]
-    assert {entry["path"] for entry in cache} == {"wifi", "cellular"}
+    assert not context.get_snapshot()["resolutionCache"]
 
     cached_connection = taps.Connection(preconnection)
     monkeypatch.setattr(
@@ -853,10 +842,10 @@ async def test_resolution_cache_is_scoped_to_each_path(monkeypatch):
     )
     cached_candidates = await cached_connection._gather_candidate_leaves()
 
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert {
         candidate.resolution_source for candidate in cached_candidates
-    } == {"cache"}
+    } == {"dns"}
 
     connection._fail_initiate(RuntimeError("test cleanup"))
     cached_connection._fail_initiate(RuntimeError("test cleanup"))

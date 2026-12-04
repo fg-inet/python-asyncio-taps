@@ -12,6 +12,7 @@ from . import transports as transport_impl
 from .connection import Connection
 from .endpoint import RemoteEndpoint
 from .rendezvous_checks import peer_checks
+from .resolver import endpoint_addresses as resolve_addresses
 from .multicast import (
     do_join,
     do_leave,
@@ -1232,11 +1233,9 @@ class Listener:
             if endpoint.host_name is None:
                 resolved.append(endpoint.clone())
                 continue
-            endpoint_info = await self.loop.getaddrinfo(
-                endpoint.host_name,
-                endpoint.effective_port(endpoint.protocol) or 0,
-            )
-            for address in dict.fromkeys(info[4][0] for info in endpoint_info):
+            addresses = await resolve_addresses(self, endpoint.host_name, endpoint.effective_port(endpoint.protocol) or 0,
+                                                endpoint.protocol, self.local_endpoints, common=True)
+            for address in addresses:
                 constraint = endpoint.clone()
                 constraint.address = address
                 resolved.append(constraint)
@@ -1499,13 +1498,14 @@ class Listener:
             endpoint_addresses = []
             effective_address = endpoint.effective_address()
             if endpoint.host_name and effective_address is None:
-                endpoint_info = await self.loop.getaddrinfo(
-                    endpoint.host_name,
-                    endpoint.port or endpoint.service,
-                )
-                endpoint_addresses.extend(
-                    dict.fromkeys(info[4][0] for info in endpoint_info)
-                )
+                try:
+                    endpoint_addresses.extend(await resolve_addresses(
+                        self, endpoint.host_name, endpoint.effective_port(endpoint.protocol) or 0,
+                        endpoint.protocol, [endpoint],
+                    ))
+                except (ValueError, OSError) as error:
+                    self.last_error = error
+                    continue
                 logger.info(
                     "Resolved %s to %s",
                     endpoint.host_name,
