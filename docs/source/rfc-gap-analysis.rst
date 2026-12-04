@@ -45,9 +45,9 @@ Validation baseline
 
 At the time of this audit:
 
-- Current full run: ``python -m pytest -q -W error -rs`` on macOS with
+- Current full run: ``python -m pytest -q -W error`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **723 passed, 16 skipped** on 2026-12-02, including negotiated
+  peer: **754 passed, 18 skipped** on 2026-12-04, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -56,12 +56,13 @@ At the time of this audit:
   ``tests/test_cipher_policy.py``, ``tests/test_tcp_final.py``,
   ``tests/test_udp_checksums.py``, ``tests/test_udp_ecn.py``, ``tests/test_udp_fragmentation.py``,
   ``tests/test_quic_integration.py``, ``tests/test_udp_send_rate.py``,
-  ``tests/test_udp_recv_rate.py``, ``tests/test_framed_udp_rates.py``, ``tests/test_tcp_send_rate.py``,
+  ``tests/test_udp_recv_rate.py``, ``tests/test_udp_throughput.py``,
+  ``tests/test_framed_udp_rates.py``, ``tests/test_tcp_send_rate.py``,
   ``tests/test_group_bandwidth.py`` and the local controls in
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  seven Linux network-namespace RTT/throughput cases, and one Network.framework TLS
+  nine Linux network-namespace RTT/throughput cases, and one Network.framework TLS
   listener case requiring a keychain identity.
 - TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
   Linux populated the cache from kernel measurements. In a Linux namespace
@@ -82,6 +83,12 @@ At the time of this audit:
   the faster link an initiating TLS clone received 6,008,074 TCP bytes
   for 6,000,000 plaintext bytes; plain TCP received exactly 6,000,000.
   A trickling sibling did not publish a sample to their shared cache.
+- Unicast UDP receive throughput passed all eight combinations of endpoint role,
+  shaped rate (4/12 Mbit/s) and loss (none/every 97th packet) in the
+  `Linux wire run <https://github.com/fg-inet/python-asyncio-taps/actions/runs/47341921721/job/145071692695>`_.
+  The sampled payload byte count matched the application's numbered datagrams
+  exactly. The busy Listener peer did not populate the sparse peer's cache.
+  Sparse, capped and buffered-burst controls on each path produced no peak.
 - On the portable 4 and 12 Mbit/s forward queues with one in 97 packets
   dropped, a STREAM and a DATAGRAM channel shared one estimate (3.66 vs
   3.65 and 10.36 vs 10.17 Mbit/s, estimated vs received). The receiver was
