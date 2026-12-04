@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **764 passed, 18 skipped** on 2026-12-04, including negotiated
+  peer: **771 passed, 20 skipped** on 2026-12-04, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and
@@ -62,7 +62,7 @@ At the time of this audit:
   ``tests/test_udp_mapping_demo.py``.
 - All nine quic-go cases ran. The skips were five optional ``yang_glue``
   cases, two opt-in external tests, one Linux-specific STUN checksum case,
-  nine Linux network-namespace RTT/throughput cases, and one Network.framework TLS
+  eleven Linux network-namespace RTT/throughput cases, and one Network.framework TLS
   listener case requiring a keychain identity.
 - TCP and TLS/TCP RTT: active and accepted loopback sockets on macOS and
   Linux populated the cache from kernel measurements. In a Linux namespace

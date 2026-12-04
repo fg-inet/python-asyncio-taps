@@ -10,6 +10,7 @@ sudo unshare --net --mount --propagation private sh -eu -s -- \
 # Named namespaces and veths are private to this test, including on failure.
 mount -t tmpfs tmpfs /run
 ip netns add publishers
+ip netns attach receiver "$$"
 ip link set lo up
 ip -n publishers link set lo up
 ip -n publishers addr add 192.0.2.254/32 dev lo
@@ -42,12 +43,12 @@ ip -6 route add 2001:db8::ff/128 dev rx1
 # A socket keeps its creation namespace across exec. Open the four sender
 # sockets there, return to the receiver namespace and drop privileges before
 # importing the repository or running pytest. No privileged pytest fixture.
-ip netns exec publishers /usr/bin/python3 -I -S - "$$" "$@" <<'SOCKETS'
+ip netns exec publishers /usr/bin/python3 -I -S - "$@" <<'SOCKETS'
 import os
 import socket
 import sys
 
-receiver, python, uid, gid, home, library_path = sys.argv[1:]
+python, uid, gid, home, library_path = sys.argv[1:]
 peers = []
 for family, address, key in [(socket.AF_INET, "192.0.2.254", "PYTAPS_WILDCARD4_FDS"),
                              (socket.AF_INET6, "2001:db8::ff", "PYTAPS_WILDCARD6_FDS")]:
@@ -59,7 +60,7 @@ for family, address, key in [(socket.AF_INET, "192.0.2.254", "PYTAPS_WILDCARD4_F
         handles.append(str(peer.fileno()))
         peers.append(peer)
     os.environ[key] = ",".join(handles)
-os.execvp("nsenter", ["nsenter", "--net=/proc/" + receiver + "/ns/net", "--",
+os.execvp("nsenter", ["nsenter", "--net=/run/netns/receiver", "--",
                       "setpriv", "--reuid=" + uid, "--regid=" + gid, "--init-groups", "--no-new-privs",
                       "env", "HOME=" + home, "LD_LIBRARY_PATH=" + library_path,
                       python, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rfP", "--tb=short",
