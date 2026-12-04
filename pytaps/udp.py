@@ -169,6 +169,10 @@ def _enable_receive_path(sock):
             # Some CPython versions omit the constants from the OS headers.
             kind = getattr(socket, "IP_PKTINFO", 26 if sys.platform == "darwin" else 8)
             level, option, layout = socket.IPPROTO_IP, kind, _IN_PKTINFO
+        elif sock.family == socket.AF_INET6 and sys.platform == "darwin":
+            # Use XNU's RFC 3542 pair even for Python built with headers
+            # exposing only the older RFC 2292 IPV6_PKTINFO option.
+            level, option, kind, layout = socket.IPPROTO_IPV6, 61, 46, _IN6_PKTINFO
         elif sock.family == socket.AF_INET6:
             level, option = socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO
             kind, layout = socket.IPV6_PKTINFO, _IN6_PKTINFO

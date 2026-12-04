@@ -4,6 +4,7 @@ import os
 import socket
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,26 @@ from pytaps import transports, udp
 
 
 FAMILIES = [pytest.param(socket.AF_INET, id="ipv4"), pytest.param(socket.AF_INET6, id="ipv6")]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="needs native packet info and timestamps")
+def test_native_wildcard_metadata(family):
+    host, wildcard = ("127.0.0.1", "0.0.0.0") if family == socket.AF_INET else ("::1", "::")
+    with socket.socket(family, socket.SOCK_DGRAM) as receiver, socket.socket(family, socket.SOCK_DGRAM) as sender:
+        receiver.bind((wildcard, 0))
+        receiver.settimeout(2)
+        path = udp._enable_receive_path(receiver)
+        timestamp = udp._enable_receive_time(receiver)
+        sender.sendto(b"probe", (host, receiver.getsockname()[1]))
+        data, control, flags, _ = receiver.recvmsg(16, 512)
+    meta = [(level, kind, value.hex()) for level, kind, value in control]
+    decoded = udp._received_path(control, flags, path)
+    arrival = udp._received_time(control, flags, timestamp)
+    print(f"Native wildcard UDP: family={family.name} options={path and path[:2]} flags={flags} "
+          f"ancillary={meta} local={decoded} age={time.time()-arrival if arrival else None}")
+    assert data == b"probe" and decoded == (host, "lo0" if sys.platform == "darwin" else "lo")
+    assert arrival is not None
 
 
 @pytest.mark.parametrize("family", FAMILIES)
