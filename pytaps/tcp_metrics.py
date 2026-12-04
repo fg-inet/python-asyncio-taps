@@ -53,19 +53,13 @@ _APP_LIMITED_MASK = 1 if sys.byteorder == "little" else 0x80
 
 
 class DarwinDeliveryCounters(NamedTuple):
+    flags: int
     window: int
+    next_seq: int
     buffered: int
     transmitted: int
     retransmitted: int
     inflight: int
-
-    @property
-    def unique(self):
-        return self.transmitted - self.retransmitted
-
-    @property
-    def acked(self):
-        return self.unique - self.inflight
 
     @property
     def notsent(self):
@@ -74,7 +68,7 @@ class DarwinDeliveryCounters(NamedTuple):
 
 # XNU netinet/tcp_private.h: TCP_INFO, pack(4). The public
 # TCP_CONNECTION_INFO omits txunacked; txbytes alone is NOT delivery.
-_XNU_TCP_INFO = struct.Struct("=48xI12xI8xQQQ")
+_XNU_TCP_INFO = struct.Struct("=4xI40xII8xI8xQQQ")
 
 
 def read_delivery_counters(sock):
@@ -85,7 +79,7 @@ def read_delivery_counters(sock):
             data = sock.getsockopt(socket.IPPROTO_TCP, 0x200, _XNU_TCP_INFO.size)
             c = DarwinDeliveryCounters(*_XNU_TCP_INFO.unpack_from(data))
             # SYN and FIN consume sequence space but aren't payload bytes.
-            return c if data[0] == 4 and c.notsent >= 0 and c.acked >= 0 else None
+            return c if data[0] == 4 and c.notsent >= 0 else None
         if sys.platform != "linux":
             return None
         data = sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_INFO", 11), _DELIVERY.size)
@@ -120,26 +114,32 @@ class DarwinSendRateEstimator:
 
     def __init__(self):
         self.previous = self.start = self.previous_rate = None
+        self.window_bytes = 0
 
     def observe(self, scope, counters, now):
         previous, self.previous = self.previous, (scope, counters, now)
         if previous is not None:
             old_scope, old, then = previous
-            # Even without an app-limited bit, if fewer *new* bytes left
-            # TCP than were unsent at the start, the queue never emptied.
+            sent = (counters.next_seq - old.next_seq) & 0xffffffff
+            acked = sent - (counters.inflight - old.inflight)
+            # SND.NXT can rewind in recovery. Only use unambiguous forward
+            # sequence progress independently corroborated by TX byte deltas.
+            # Sending less than the initial unsent queue proves it never emptied.
             if (scope == old_scope and 0 < now - then <= 0.25
-                    and 0 <= counters.unique - old.unique < old.notsent and counters.notsent > 0
-                    and counters.retransmitted >= old.retransmitted and counters.acked >= old.acked
-                    and old.window > old.inflight and counters.window > counters.inflight):
-                acked, start = self.start
-                elapsed = now - start
+                    and not ((old.flags | counters.flags) & 1)  # TCPI_FLAG_LOSSRECOVERY
+                    and counters.retransmitted == old.retransmitted
+                    and sent == counters.transmitted - old.transmitted
+                    and sent < min(1 << 31, old.notsent) and counters.notsent > 0
+                    and old.window and counters.window and acked >= 0):
+                self.window_bytes += acked
+                elapsed = now - self.start
                 if elapsed < 0.5:
                     return None
-                rate = 8 * (counters.acked - acked) / elapsed
-                self.start = counters.acked, now
+                rate = 8 * self.window_bytes / elapsed
+                self.start, self.window_bytes = now, 0
                 last, self.previous_rate = self.previous_rate, rate or None
                 return min(last, rate) if last and rate else None
-        self.start, self.previous_rate = (counters.acked, now), None
+        self.start, self.window_bytes, self.previous_rate = now, 0, None
         return None
 
 

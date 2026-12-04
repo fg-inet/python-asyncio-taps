@@ -171,8 +171,10 @@ bytes or send samples. After restoring the link, the independent receiver
 checks the entire payload and times its delivery. TCP's unique ACKed byte
 count must match it exactly; TLS adds record overhead.
 
-Darwin send sampling probes the private XNU ``TCP_INFO`` prefix. It subtracts
-retransmissions and bytes still in flight from transmitted bytes. Two
+Darwin send sampling probes the private XNU ``TCP_INFO`` prefix. It measures
+forward send-sequence progress minus the change in bytes in flight, checks it
+against the transmit counter, and discards retransmission and recovery
+intervals rather than guessing which transmissions were unique. Two
 consecutive half-second windows must show continuous unsent kernel data;
 the application merely refilling an empty queue is not enough. Missing or
 inconsistent counters do not fall back to write or transmit counts. Run the
