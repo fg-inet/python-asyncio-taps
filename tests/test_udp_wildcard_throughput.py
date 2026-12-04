@@ -126,19 +126,25 @@ async def check_listener(monkeypatch, family, *, two_links=False):
         flows = [(0, paths[0], b"a" * 1000), (1, paths[-1], b"b" * 250)]
         if two_links:
             flows.append((0, paths[1], b"c" * 500))
+        sizes = {(*peers[i].getsockname()[:2], host, f"net-{iface}"): len(data)
+                 for i, (host, iface), data in flows}
         loop = asyncio.get_running_loop()
         start = loop.time()
-        for _ in range(75):
+        rounds = 0
+        while True:
             for i, (host, _), data in flows:
                 peers[i].sendto(data, (host, port))
                 assert (await conns[i].receive(timeout=2)).data == data
             await asyncio.sleep(.025)
+            rounds += 1
+            # A >100ms scheduler stall legitimately restarts a peer's meter.
+            # Give it time to collect two new samples, but fail if it never does.
+            if rounds >= 75:
+                samples = peaks(ctx)
+                if all(samples.get(key, (0, None))[0] >= 2 for key in sizes) or loop.time() - start >= 8:
+                    break
         elapsed = loop.time() - start
-        samples = peaks(ctx)
-        expected = {}
-        for i, (host, iface), data in flows:
-            key = (*peers[i].getsockname()[:2], host, f"net-{iface}")
-            expected[key] = 8 * 75 * len(data) / elapsed
+        expected = {key: 8 * rounds * size / elapsed for key, size in sizes.items()}
         assert samples.keys() == expected.keys()
         for key, app_rate in expected.items():
             count, peak = samples[key]
