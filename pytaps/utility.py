@@ -7,6 +7,7 @@ import socket
 import warnings
 from dataclasses import dataclass
 from enum import Enum
+from math import inf
 
 from .endpoint import LocalEndpoint
 from .system_policy import PortableInterfacePolicyProvider
@@ -484,26 +485,50 @@ def _streaming_capacity_hint(properties, context, local, remote, protocol, netwo
     return fit
 
 
-def _capacity_hint(properties, context, local, remote, protocol, network):
+_LATENCY_PROFILES = {"Low Latency/Interactive", "Low Latency/Non-Interactive"}
+
+
+def _profile_cost(properties, context, local, remote, protocol, network):
+    """Lower costs rank first; infinity means an unavailable latency measurement."""
     profile = properties.get("connCapacityProfile")
     if profile == "Constant-Rate Streaming":
-        return _streaming_capacity_hint(properties, context, local, remote, protocol, network)
-    if profile != "Capacity-Seeking":
-        return 0
-    metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
-              else "maxSendThroughputBps")
-    metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
-    return (metrics or {}).get(metric) or 0
+        return -_streaming_capacity_hint(properties, context, local, remote, protocol, network), 0
+    if profile == "Capacity-Seeking":
+        metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
+                  else "maxSendThroughputBps")
+        metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
+        return -((metrics or {}).get(metric) or 0), 0
+    if profile not in _LATENCY_PROFILES:
+        return 0, 0
+
+    metrics = None if None in remote else context.get_performance_metrics(local, remote, protocol, network_id=network)
+    if not metrics or metrics["matchCount"] != 1 or metrics["smoothedRtt"] is None:
+        return inf, inf
+    variation = metrics["rttVariation"] if profile == "Low Latency/Non-Interactive" else None
+    return metrics["smoothedRtt"], variation if variation is not None else inf
 
 
-def _break_capacity_ties(ranked, properties):
-    """Order (priority, capacity hint, candidate) triples, preserving input order on ties."""
+def _break_profile_ties(ranked, properties):
+    """Order (priority, profile cost, candidate) triples, preserving input order on ties."""
+    profile = properties.get("connCapacityProfile")
+    if profile in _LATENCY_PROFILES:
+        missing_rtt = {priority for priority, (rtt, _), _candidate in ranked if rtt == inf}
+        missing_variation = {(priority, rtt) for priority, (rtt, variation), _ in ranked if variation == inf}
+
+        def latency_key(item):
+            priority, (rtt, variation), _ = item
+            if priority in missing_rtt:
+                return priority, 0, 0
+            return priority, rtt, 0 if (priority, rtt) in missing_variation else variation
+
+        ranked.sort(key=latency_key)
+        return [candidate for _, _, candidate in ranked]
+
     incomplete = set()
-    if (properties.get("connCapacityProfile") == "Constant-Rate Streaming"
-            or properties.get("direction") == "Unidirectional Receive"):
+    if profile == "Constant-Rate Streaming" or properties.get("direction") == "Unidirectional Receive":
         # For streaming and receive-only races, don't penalize unknown capacity.
-        incomplete = {priority for priority, hint, _ in ranked if not hint}
-    ranked.sort(key=lambda item: (item[0], 0 if item[0] in incomplete else -item[1]))
+        incomplete = {priority for priority, (cost, _), _candidate in ranked if not cost}
+    ranked.sort(key=lambda item: (item[0], 0 if item[0] in incomplete else item[1][0]))
     return [candidate for _, _, candidate in ranked]
 
 
@@ -516,25 +541,26 @@ def _rank_path_candidate(
     if not path_satisfies_constraints(local_endpoint, transport_properties, connection_context):
         return None
 
-    def performance_score():
+    def performance_order():
+        neutral_cost = (inf, inf) if transport_properties.get("connCapacityProfile") in _LATENCY_PROFILES else (0, 0)
         if connection_context is None:
-            return (0, 0)
+            return 0, neutral_cost
         address = local_endpoint.effective_address() if local_endpoint is not None else None
         interface = local_endpoint.interface if local_endpoint is not None else None
         network = connection_context.get_network_id(interface, local_address=address)
         if performance_targets is None:  # standalone path ranking, no race
-            return (connection_context.get_network_performance_score(network), 0)
-        return max((
-            (connection_context.get_performance_score(address, remote, proto, network_id=network),
-             _capacity_hint(transport_properties, connection_context, address, remote, proto, network))
+            return -connection_context.get_network_performance_score(network), neutral_cost
+        return min((
+            (-connection_context.get_performance_score(address, remote, proto, network_id=network),
+             _profile_cost(transport_properties, connection_context, address, remote, proto, network))
             for remote, proto in performance_targets
             if local_endpoint is None or local_endpoint.protocol in (None, proto)
-        ), default=(0, 0))
+        ), default=(0, neutral_cost))
 
     def ranked(interface, prefer=0, avoid=0, system=0):
-        score, hint = performance_score()
-        priority = (-(prefer - avoid + system), -prefer, avoid, -score)
-        return priority, hint, (interface or "default", interface, local_endpoint)
+        performance, cost = performance_order()
+        priority = (-(prefer - avoid + system), -prefer, avoid, performance)
+        return priority, cost, (interface or "default", interface, local_endpoint)
 
     if local_endpoint is None or not local_endpoint.interface:
         return ranked(None)
@@ -642,7 +668,7 @@ def _rank_path_candidates_with_endpoints(
         )
         if candidate is not None:
             ranked.append(candidate)
-    return _break_capacity_ties(ranked, transport_properties)
+    return _break_profile_ties(ranked, transport_properties)
 
 
 def rank_path_candidates(local_endpoint, transport_properties, connection_context=None):
@@ -991,11 +1017,11 @@ def order_candidates_for_racing(connection, candidates):
             network_id=network_id,
         )
         priority = (path_order[candidate.path], protocol_order[candidate.protocol], -cache_score)
-        hint = _capacity_hint(connection.transport_properties, connection.connection_context,
-                              local_path, remote_path, candidate.protocol, network_id)
-        return priority, hint, candidate
+        cost = _profile_cost(connection.transport_properties, connection.connection_context,
+                             local_path, remote_path, candidate.protocol, network_id)
+        return priority, cost, candidate
 
-    return _break_capacity_ties([rank(candidate) for candidate in candidates], connection.transport_properties)
+    return _break_profile_ties([rank(candidate) for candidate in candidates], connection.transport_properties)
 
 
 # Define our own sleep function which keeps track of its running calls

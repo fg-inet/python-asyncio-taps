@@ -769,6 +769,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        establishment state feeds the cache, as do TCP and TLS/TCP kernel
        estimates. Candidate path/endpoint ordering and racing delays consume
        matching history without overriding required path constraints.
+       Both low-latency profiles use fresh smoothed RTT to break ties;
+       the non-interactive profile also prefers lower known variation at
+       equal RTT. Unknown variation is kept distinct from measured zero in
+       both cache summaries and ranking.
        Capacity-Seeking races use recent send peaks for send-only and
        bidirectional traffic. Receive-only races break ties between otherwise
        equivalent paths or resolved addresses using receive peaks, leaving

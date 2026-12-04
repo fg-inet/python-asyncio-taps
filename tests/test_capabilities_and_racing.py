@@ -228,6 +228,109 @@ async def test_performance_history_orders_equivalent_endpoints_and_paths():
     path_connection._fail_initiate(RuntimeError("test cleanup"))
 
 
+def test_unknown_rtt_variation_is_not_a_zero_observation(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    ctx = taps.ConnectionContext()
+    peer = ("203.0.113.1", 443)
+    a, b = "192.0.2.1", "192.0.2.2"
+
+    def observe(local, rtt, variation=None):
+        ctx.record_performance_observation(local, peer, "tcp", rtt=rtt, rtt_variation=variation,
+                                           rtt_lifetime=2, success=True)
+
+    def variation(local):
+        metrics = ctx.get_performance_metrics(local, peer, "tcp")
+        return metrics["rttVariation"], metrics["rttVariationSamples"]
+
+    observe(a, 0.025)
+    assert variation(a) == (None, 0)
+    assert ctx.get_performance_cache_snapshot()[0]["rttVariation"] is None
+    observe(b, 0.025, 0.010)
+    assert variation(None) == (0.010, 1)  # A doesn't dilute B's measurement
+    observe(a, 0.025, 0.0)
+    assert variation(a) == (0.0, 1)
+    assert variation(None) == (0.005, 2)
+    now[0] += 2
+    assert variation(None) == (None, 0)
+    observe(a, 0.030)
+    assert variation(a) == (None, 0)  # don't derive a delta from an expired sample
+    observe(a, 0.050)
+    assert variation(a) == (pytest.approx(0.020), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("profile", "first", "second", "reverse"), [
+    ("Default", (45, 0), (15, 5), False),
+    ("Low Latency/Interactive", (45, 0), (15, None), True),
+    ("Low Latency/Non-Interactive", (45, 0), (15, None), True),
+    ("Low Latency/Interactive", (25, 10), (25, 2), False),
+    ("Low Latency/Non-Interactive", (25, 10), (25, 2), True),
+    ("Low Latency/Non-Interactive", (25, 10), (25, 0), True),
+    ("Low Latency/Non-Interactive", (25, 10), (25, None), False),
+    ("Low Latency/Non-Interactive", (25, None), (25, 0), False),
+])
+async def test_low_latency_ranking_of_resolved_addresses(profile, first, second, reverse):
+    ctx = taps.ConnectionContext()
+    candidates = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
+    conn = taps.Connection(taps.Preconnection(remote_endpoint=candidates[0].remote_endpoint, connection_context=ctx))
+    conn.transport_properties.set_property("connCapacityProfile", profile)
+    for candidate, (rtt, variation) in zip(candidates, (first, second), strict=True):
+        ctx.record_performance_observation(None, (candidate.remote_address, 443), "quic", rtt=rtt / 1000,
+                                           rtt_variation=None if variation is None else variation / 1000)
+    assert order_candidates_for_racing(conn, candidates) == (candidates[::-1] if reverse else candidates)
+    conn._fail_initiate(RuntimeError("test cleanup"))
+
+
+@pytest.mark.asyncio
+async def test_unknown_variation_only_disables_the_tiebreak_among_equal_rtts():
+    ctx = taps.ConnectionContext()
+    a, b, c = [_candidate("quic", f"192.0.2.{i}") for i in range(1, 4)]
+    conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))
+    conn.transport_properties.set_property("connCapacityProfile", "Low Latency/Non-Interactive")
+    for candidate, rtt, variation in ((a, 0.020, None), (b, 0.025, 0.010), (c, 0.025, 0.0)):
+        ctx.record_performance_observation(None, (candidate.remote_address, 443), "quic", rtt=rtt, rtt_variation=variation)
+    assert order_candidates_for_racing(conn, [b, a, c]) == [a, c, b]
+    conn._fail_initiate(RuntimeError("test cleanup"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("profile", "first_rtt"), [("Low Latency/Interactive", 0.045),
+                                                    ("Low Latency/Non-Interactive", 0.015)])
+async def test_low_latency_path_branches_respect_scope_expiry_and_policy(monkeypatch, profile, first_rtt):
+    now = [100.0]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    ctx = taps.ConnectionContext()
+    peer = ("203.0.113.1", 443)
+    locals_ = []
+    for path, ip, rtt, var in (("cell", "192.0.2.1", first_rtt, 0.010), ("wifi", "192.0.2.2", 0.015, 0.0)):
+        locals_.append(taps.LocalEndpoint().with_address(ip).with_interface(path))
+        ctx.record_performance_observation(ip, peer, "tls-tcp", network_id=path, rtt=rtt, rtt_variation=var,
+                                           rtt_lifetime=2)
+    ctx.apply_system_policy(taps.SystemPolicySnapshot(interfaces={
+        ep.interface: {"addresses": [{"address": ep.address, "family": "ipv4"}], "networkId": ep.interface}
+        for ep in locals_
+    }))
+    pre = taps.Preconnection(local_endpoints=locals_, remote_endpoints=[_remote(*peer, "tcp"), _remote(*peer, "tls-tcp")],
+                             connection_context=ctx)
+    pre.set_property("connCapacityProfile", profile)
+    conn = taps.Connection(pre)
+
+    def branches():
+        return [(b.path, b.protocol) for b in conn._candidate_branches_for_racing()]
+
+    for remote, proto, network in ((peer, "tcp", "cell"), (peer, "tls-tcp", "previous"),
+                                   ((peer[0], 8443), "tls-tcp", "cell")):
+        ctx.record_performance_observation("192.0.2.1", remote, proto, network_id=network, rtt=0.001, rtt_variation=0)
+    assert branches() == [("wifi", "tls-tcp"), ("cell", "tls-tcp")]
+    now[0] += 2
+    assert branches() == [("cell", "tls-tcp"), ("wifi", "tls-tcp")]
+    ctx.record_performance_observation("192.0.2.2", peer, "tls-tcp", network_id="wifi", rtt=0.001)
+    conn.transport_properties.add_interface_preference("cell", taps.PreferenceLevel.REQUIRE)
+    assert branches() == [("cell", "tls-tcp")]
+    conn._fail_initiate(RuntimeError("test cleanup"))
+
+
 def test_send_capacity_peaks_age_independently_and_stay_scoped(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])

@@ -357,6 +357,16 @@ use this state to order network paths and resolved endpoints and to tune
 staggered-racing delays. Hard requirements and unavailable-path policy always
 take precedence.
 
+For ``Low Latency/Interactive`` and ``Low Latency/Non-Interactive``, lower
+fresh smoothed RTT breaks remaining ties between otherwise equivalent paths
+or resolved addresses. Only the non-interactive profile breaks an equal-RTT
+tie using lower RTT variation. It does so only when all candidates in that
+tie have variation data. A first RTT without a provider variation reports
+``rttVariation=None``, not zero. A later RTT can provide an estimate from
+its deviation from the previous smoothed RTT. A measured zero is valid;
+``rttVariationSamples`` counts the observations used for variation separately
+from the RTT observations. Both expire together.
+
 For ``connCapacityProfile="Capacity-Seeking"``, recent throughput can break
 a remaining tie. A ``Unidirectional Receive`` race compares receive peaks
 only if every candidate in the tied set has a fresh receive measurement.

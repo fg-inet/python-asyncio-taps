@@ -150,6 +150,7 @@ class ConnectionContext:
             "smoothedRtt": None,
             "minimumRtt": None,
             "rttVariation": None,
+            "rttVariationSamples": 0,
             "rttSamples": 0,
             "rttLastUpdated": None,
             "rttExpiresAt": None,
@@ -183,6 +184,7 @@ class ConnectionContext:
                     "smoothedRtt": None,
                     "minimumRtt": None,
                     "rttVariation": None,
+                    "rttVariationSamples": 0,
                     "rttSamples": 0,
                     "rttLastUpdated": None,
                     "rttExpiresAt": None,
@@ -336,11 +338,7 @@ class ConnectionContext:
             previous_variation = entry["rttVariation"]
             if previous_smoothed is None:
                 smoothed = rtt
-                variation = (
-                    rtt_variation
-                    if rtt_variation is not None
-                    else 0.0
-                )
+                variation = rtt_variation
                 minimum = rtt
             else:
                 delta = rtt - previous_smoothed
@@ -353,12 +351,12 @@ class ConnectionContext:
                     if rtt_variation is not None
                     else abs(delta)
                 )
-                variation = (
-                    previous_variation
-                    + PERFORMANCE_EWMA_ALPHA
-                    * (observed_variation - previous_variation)
+                variation = observed_variation if previous_variation is None else (
+                    previous_variation + PERFORMANCE_EWMA_ALPHA * (observed_variation - previous_variation)
                 )
                 minimum = min(entry["minimumRtt"], rtt)
+            if variation is not None:
+                entry["rttVariationSamples"] = min(PERFORMANCE_SAMPLE_LIMIT, entry["rttVariationSamples"] + 1)
             entry.update(
                 {
                     "latestRtt": rtt,
@@ -508,6 +506,8 @@ class ConnectionContext:
         rtt_samples = sum(
             entry["rttSamples"] for entry in rtt_entries
         )
+        variation_entries = [entry for entry in rtt_entries if entry["rttVariationSamples"]]
+        variation_samples = sum(entry["rttVariationSamples"] for entry in variation_entries)
         establishment_samples = sum(
             entry["establishmentSamples"]
             for entry in establishment_entries
@@ -543,13 +543,14 @@ class ConnectionContext:
             ),
             "rttVariation": (
                 sum(
-                    entry["rttVariation"] * entry["rttSamples"]
-                    for entry in rtt_entries
+                    entry["rttVariation"] * entry["rttVariationSamples"]
+                    for entry in variation_entries
                 )
-                / rtt_samples
-                if rtt_samples
+                / variation_samples
+                if variation_samples
                 else None
             ),
+            "rttVariationSamples": variation_samples,
             "rttSamples": rtt_samples,
             **self._throughput_summary(entries),
             "establishmentLatency": (
