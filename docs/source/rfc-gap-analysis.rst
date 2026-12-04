@@ -347,7 +347,9 @@ RFC 9621 audit
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
        contribute kernel RTT and variation on Linux and macOS, and measured
-       send throughput on Linux. QUIC associations contribute observed
+       send and receive throughput on Linux. Unicast UDP contributes observed
+       receive throughput separately for each peer on specifically bound
+       paths with kernel timestamps. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction. Authoritative DNS TTL,
        TLS/TCP tickets, TFO, persistence, and subnet
        aggregation are absent.
@@ -840,6 +842,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        rejects missing checksums; unsupported strict IPv4 candidates are
        excluded on macOS and for the native multicast receiver. Native IPv6
        sockets disallow mapped IPv4. See the checksum evidence below.
+       On Linux and Darwin, sustained kernel-timestamped arrivals can publish
+       a per-peer receive peak. Sparse or capped traffic and buffered drains
+       do not qualify. This measures received UDP payload, not offered link
+       capacity. Multicast and unidentified wildcard paths remain unknown.
    * - TLS over TCP
      - ``partial``
      - Real TLS handshakes, hostname identity, and exact certificate pinning
@@ -950,7 +956,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, UDP receive throughput, Darwin TCP throughput, pooling and
+   TLS/TCP resumption, Darwin TCP throughput, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

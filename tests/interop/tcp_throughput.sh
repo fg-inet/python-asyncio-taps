@@ -51,23 +51,30 @@ for handle in 10 20; do
 done
 
 receive_control() {
-    scenario=$1
-    shift
-    printf 'Control: receive %s\n' "$scenario"
+    protocol=$1
+    scenario=$2
+    shift 2
+    case "$protocol" in
+        quic) suite=tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate; selection=$scenario ;;
+        udp) suite=tests/test_udp_throughput.py::test_udp_receive_estimate_on_shaped_links; selection=udp ;;
+    esac
+    printf 'Control: %s receive %s\n' "$protocol" "$scenario"
     before=$(tc -s qdisc show dev lo)
     setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
         env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
+        PYTAPS_UDP_RECV_PORTS=19771,19772 PYTAPS_UDP_SCENARIO="$scenario" \
         "$1" -m pytest -p no:cacheprovider -q -rfP --tb=short --show-capture=stdout -W error \
-        tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate -k "$scenario"
+        "$suite" -k "$selection"
     after=$(tc -s qdisc show dev lo)
     for handle in 10 20; do
         test "$(printf '%s\n' "$after" | overlimits "$handle")" -gt "$(printf '%s\n' "$before" | overlimits "$handle")"
     done
 }
-receive_control clear "$@"
+receive_control quic clear "$@"
+receive_control udp clear "$@"
 
 # Preserve both token buckets and the unshaped reverse path. Only forward
-# packets to the two QUIC sinks are eligible for deterministic loss.
+# UDP packets to the two shaped ports are eligible for deterministic loss.
 tc qdisc add dev lo handle ffff: ingress
 for port in 19771 19772; do
     tc filter add dev lo parent ffff: protocol ip prio "$port" u32 \
@@ -89,8 +96,14 @@ drops() {
 }
 slow_drops=$(drops 19771)
 fast_drops=$(drops 19772)
-receive_control loss "$@"
+receive_control quic loss "$@"
 printf 'Control: receive loss filter deltas: %s to %s; %s to %s\n' "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
+test "$(drops 19771)" -gt "$slow_drops"
+test "$(drops 19772)" -gt "$fast_drops"
+slow_drops=$(drops 19771)
+fast_drops=$(drops 19772)
+receive_control udp loss "$@"
+printf 'Control: UDP loss filter deltas: %s to %s; %s to %s\n' "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
 test "$(drops 19771)" -gt "$slow_drops"
 test "$(drops 19772)" -gt "$fast_drops"
 printf 'Control: receive cap, buffer and handover\n'

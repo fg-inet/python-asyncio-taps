@@ -96,8 +96,8 @@ util-linux and iproute2 installed::
 The runner uses no external host or port. It logs receiver rates, kernel TCP
 statistics and traffic-control counters; pytest runs without root privileges.
 
-TCP and QUIC throughput
------------------------
+TCP, UDP and QUIC throughput
+----------------------------
 
 On Linux, compare the cached send and receive estimates with the receiver's application
 bytes divided by elapsed time on two separately shaped loopback paths::
@@ -122,6 +122,18 @@ there is no idle timer. As for QUIC, two consecutive half-second windows
 of sustained progress are required. The result is observed ingress, not
 proof that the remote sender was backlogged. Missing Linux counters or
 unsupported platforms leave it unknown.
+
+Ordinary unicast UDP uses the same two queues, first without loss and then
+with a deterministic drop every 97th packet. An independent sender numbers
+each datagram; the test compares bytes observed at socket ingress with the
+unique payloads delivered to the application, on both initiating Connections
+and accepted Listener peers. A second, sparse peer on the same Listener
+must not inherit the busy peer's peak. Kernel receive timestamps, not the
+time of a callback or application read, define each window. A finite receive
+cap, sparse arrivals, or slowly draining one buffered burst must not create
+a peak. Bytes received by the socket still count if PyTAPS subsequently
+drops them from a full application queue. Without a usable timestamp or a
+specific local path the estimate remains unknown.
 
 With the QUIC extra installed, the same runner directs UDP to those same
 queues and checks that both shapers record additional overlimits. Two cloned

@@ -128,7 +128,36 @@ def set_udp_reading(transport, *, paused):
             transport._add_reader(transport._sock_fd, transport._read_ready)
 
 
-def start_ecn_reader(loop, transport, protocol):
+def _enable_receive_time(sock):
+    # Linux SO_TIMESTAMPNS_NEW has two signed 64-bit fields even on 32-bit
+    # userspace. Darwin SO_TIMESTAMP delivers SCM_TIMESTAMP (native timeval).
+    if sys.platform == "linux" and socket.SOL_SOCKET == 1:
+        option = kind = 64
+        layout, scale = struct.Struct("=qq"), 1_000_000_000
+    elif sys.platform == "darwin":
+        option, kind = 0x0400, 0x02
+        layout, scale = struct.Struct("@li0l"), 1_000_000
+    else:
+        return None
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, option, 1)
+    except OSError:
+        return None
+    return kind, layout, scale
+
+
+def _received_time(ancillary, flags, spec):
+    if spec is not None and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+        kind, layout, scale = spec
+        for level, code, data in ancillary:
+            if level == socket.SOL_SOCKET and code == kind and len(data) == layout.size:
+                seconds, fraction = layout.unpack(data)
+                if seconds > 0 and 0 <= fraction < scale:
+                    return seconds + fraction / scale
+    return None
+
+
+def start_udp_metadata_reader(loop, transport, protocol):
     """Replace asyncio's recvfrom reader, or leave it unchanged if unsupported."""
     if not hasattr(socket.socket, "recvmsg") or not hasattr(transport, "pause_reading"):
         return None
@@ -140,8 +169,15 @@ def start_ecn_reader(loop, transport, protocol):
             # asyncio owns writes, and its fd cannot be passed to add_reader.
             # Pause recvfrom so exactly one reader consumes each datagram.
             reader = cleanup.enter_context(sock.dup())
-            _enable_receive_ecn(reader)
+            timestamp = _enable_receive_time(reader)
+            try:
+                _enable_receive_ecn(reader)
+            except (AttributeError, NotImplementedError, OSError):
+                if timestamp is None:
+                    return None
             control_size = 2 * socket.CMSG_SPACE(struct.calcsize("i"))
+            if timestamp is not None:
+                control_size += socket.CMSG_SPACE(timestamp[1].size)
 
             def read_ready():
                 if transport.is_closing():
@@ -153,7 +189,8 @@ def start_ecn_reader(loop, transport, protocol):
                 except OSError as error:
                     protocol.error_received(error)
                     return
-                protocol.datagram_received(data, addr, ecn=_received_ecn(ancillary, flags))
+                protocol.datagram_received(data, addr, ecn=_received_ecn(ancillary, flags),
+                                           arrival=_received_time(ancillary, flags, timestamp))
 
             loop.add_reader(reader.fileno(), read_ready)
             cleanup.callback(loop.remove_reader, reader.fileno())

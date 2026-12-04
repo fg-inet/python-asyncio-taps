@@ -17,7 +17,7 @@ from .tcp_metrics import (
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
-from .udp import send_with_controls, start_ecn_reader, unfragmented_payload_limit
+from .udp import send_with_controls, start_udp_metadata_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
     get_protocol_capabilities,
@@ -3966,11 +3966,17 @@ class UdpTransport(FramedDatagramTransport):
     def __init__(self, connection, local_endpoint=None, remote_endpoint=None, *, protocol_name="udp"):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self.protocol_name = protocol_name
-        self._stop_ecn_reader = None
+        self._stop_metadata_reader = None
+        self._ingress = SustainedReceiveRate()
+        self._uncapped_since = 0.0
         self.checksum_mode = None
 
     def apply_connection_properties(self, *, strict_property=None):
+        was_capped = self._recv_window.byte_limit is not None
         self._apply_datagram_rates()
+        if self._recv_window.byte_limit is not None or was_capped:
+            self._ingress.reset_window()
+            self._uncapped_since = time.time()
         if self.checksum_mode is not None:
             self.connection._protocol_capabilities["fullChecksumRecv"] = (
                 self.checksum_mode in {"native-ipv6", "kernel-filter"}
@@ -4114,15 +4120,36 @@ class UdpTransport(FramedDatagramTransport):
 
     def _start_udp_reader(self, transport):
         if self.transport is transport and not transport.is_closing():
-            self._stop_ecn_reader = start_ecn_reader(self.loop, transport, self)
+            self._stop_metadata_reader = start_udp_metadata_reader(self.loop, transport, self)
 
     """ ASYNCIO function that gets called when a new datagram
         is received. It stores the datagram in the recv_buffer
     """
 
-    def datagram_received(self, data, addr, *, ecn=None):
+    def _sample_ingress(self, size, addr, arrival):
+        conn = self.connection
+        if (arrival is None or self._recv_window.byte_limit is not None
+                or conn.state is not ConnectionState.ESTABLISHED or not conn.transports or conn.transports[0] is not self
+                or arrival < self._uncapped_since or not 0 <= time.time() - arrival <= 0.1):
+            self._ingress.reset_window()
+            return
+        local = self.transport.get_extra_info("sockname")
+        if not local or local[0] in ("0.0.0.0", "::"):
+            return  # A wildcard bind alone does not identify the ingress path.
+        network = conn._performance_network_id()
+        scope = local, addr, network
+        if self._ingress.last is not None and arrival < self._ingress.last:
+            self._ingress.reset_window()  # kernel receive timestamps use wall time
+        rate = self._ingress.observe(scope, size, arrival)
+        if rate is not None:
+            conn.connection_context.record_performance_observation(
+                local, addr, "udp", network_id=network, recv_throughput_bps=rate, source="udp-received-payload",
+            )
+
+    def datagram_received(self, data, addr, *, ecn=None, arrival=None):
         if self._input_closed or self.checksum_mode == "send-only" or self.connection._is_terminal():
             return
+        self._sample_ingress(len(data), addr, arrival)
         if self._receive_queue_full(len(data)):
             return
         self.connection._mark_first_message()
@@ -4136,9 +4163,9 @@ class UdpTransport(FramedDatagramTransport):
     def connection_lost(self, exc):
         self._stop_decoder()
         self._rate_changed.set()
-        if self._stop_ecn_reader is not None:
-            self._stop_ecn_reader()
-            self._stop_ecn_reader = None
+        if self._stop_metadata_reader is not None:
+            self._stop_metadata_reader()
+            self._stop_metadata_reader = None
         super().connection_lost(exc)
         self._clear_datagrams()
 
