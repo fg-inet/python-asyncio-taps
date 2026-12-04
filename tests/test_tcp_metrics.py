@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from tcp_stream_peer import stream_peer
+from tcp_stream_peer import receive_peers
 
 import pytaps as taps
 from pytaps import tcp_metrics, transports
@@ -44,12 +44,16 @@ def test_unknown_platform_never_probes_another_kernels_option(monkeypatch):
     sock.getsockopt.assert_not_called()
 
 
-def test_linux_received_counter_requires_complete_native_prefix(monkeypatch):
-    monkeypatch.setattr(tcp_metrics, "sys", SimpleNamespace(platform="linux"))
+@pytest.mark.parametrize(("platform", "offset", "option"), [("linux", 128, 11), ("darwin", 88, 0x106)])
+def test_received_counter_requires_complete_native_prefix(monkeypatch, platform, offset, option):
+    monkeypatch.setattr(tcp_metrics, "sys", SimpleNamespace(platform=platform))
     sock = Mock()
-    data = bytes(128) + struct.pack("=Q", 2**40 + 42)
+    data = bytes(offset) + struct.pack("=Q", 2**40 + 42)
     sock.getsockopt.return_value = data
     assert tcp_metrics.read_received_bytes(sock) == 2**40 + 42
+    sock.getsockopt.assert_called_once_with(socket.IPPROTO_TCP, option, 256)
+    sock.getsockopt.return_value = bytes(len(data))
+    assert tcp_metrics.read_received_bytes(sock) == 0
     sock.getsockopt.return_value = data[:-1]
     assert tcp_metrics.read_received_bytes(sock) is None
     sock.getsockopt.side_effect = OSError()
@@ -57,7 +61,7 @@ def test_linux_received_counter_requires_complete_native_prefix(monkeypatch):
 
 
 def test_receive_estimate_requires_continuous_socket_progress_in_one_scope():
-    meter = tcp_metrics.ReceiveRateEstimator()
+    meter = tcp_metrics.ReceiveRateEstimator(bound_by_payload=False)
     for i in range(40):
         assert meter.observe("A", i * 1000, i / 4) is None  # sparse
     rates = [meter.observe("A", 50000 + i * 100, 10 + i / 16) for i in range(26)]
@@ -66,6 +70,21 @@ def test_receive_estimate_requires_continuous_socket_progress_in_one_scope():
         assert meter.observe("B", 53000 + i * 100, 12 + i / 16) is None
     for i, count in enumerate([None, 42, 41, 41] * 8):
         assert meter.observe("B", count, 13 + i / 16) is None
+
+
+@pytest.mark.parametrize(("raw", "unique", "expected"), [
+    (300, 100, 12800), (100, 300, 12800), (300, 0, None), (0, 100, None), (None, 100, None),
+])
+def test_darwin_peaks_need_both_kernel_progress_and_new_stream_payload(raw, unique, expected):
+    meter = tcp_metrics.ReceiveRateEstimator(bound_by_payload=True)
+    rates = []
+    for i in range(49):
+        now = i / 16
+        if meter.should_poll(unique, now):
+            rate = meter.observe("wifi", i * raw if raw is not None else None, now)
+            if rate is not None:
+                rates.append(rate)
+    assert set(rates) == ({expected} if expected else set())
 
 
 def test_linux_delivery_counters_require_complete_native_prefix(monkeypatch):
@@ -287,24 +306,29 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
     assert receive_estimates[1] > 2 * receive_estimates[0]
 
 
-def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role):
+def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *, tolerance=0.30):
     tcp_bytes = tcp_metrics.read_received_bytes(sock) - before
     assert (tcp_bytes > size if conn.protocol == "tls-tcp" else tcp_bytes == size)
-    metrics = conn.connection_context.get_performance_metrics()
+    metrics = conn.connection_context.get_performance_metrics(
+        sock.getsockname(), sock.getpeername(), conn.protocol, network_id=conn._performance_network_id(),
+    )
     peak = metrics["maxRecvThroughputBps"]
     print(f"TCP receive: {conn.protocol} {role} link={link_bps} plaintext={size} tcp={tcp_bytes} "
           f"app={app_bps:.0f} estimate={peak} samples={metrics['recvThroughputSamples']}")
     assert metrics["recvThroughputSamples"] >= 2
     assert 0.6 * link_bps <= app_bps <= 1.15 * link_bps
-    assert 0.75 * app_bps <= peak <= 1.30 * app_bps
+    assert (1 - min(0.25, tolerance)) * app_bps <= peak <= (1 + tolerance) * app_bps
     return peak
 
 
-async def send_and_count(conn, writer, size):
-    payload = b"r" * 32768
+async def send_and_count(conn, writer, size, pace=None):
+    payload = b"r" * (pace // 800 if pace else 32768)  # 10ms writes for the unprivileged control
+    loop = asyncio.get_running_loop()
 
     async def send():
         for offset in range(0, size, len(payload)):
+            if pace:
+                await asyncio.sleep(max(0, start + 8 * offset / pace - loop.time()))
             writer.write(payload[:size - offset])
             await writer.drain()
 
@@ -316,7 +340,7 @@ async def send_and_count(conn, writer, size):
             count += len(chunk)
         assert count == size
 
-    start = asyncio.get_running_loop().time()
+    start = loop.time()
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(send())
         tasks.create_task(consume())
@@ -327,16 +351,25 @@ async def send_and_count(conn, writer, size):
 @pytest.mark.skipif(not os.getenv("PYTAPS_TCP_SOURCE_PORTS"), reason="requires isolated Linux shaped paths")
 @pytest.mark.parametrize("tls", [False, True], ids=["tcp", "tls-tcp"])
 async def test_active_clone_receive_estimate_on_shaped_links(monkeypatch, tls):
-    peaks = []
     ports = map(int, os.environ["PYTAPS_TCP_SOURCE_PORTS"].split(","))
+    await compare_receiver_links(monkeypatch, tls, False, ports, paced=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin TCP_CONNECTION_INFO")
+@pytest.mark.parametrize("tls", [False, True], ids=["tcp", "tls-tcp"])
+@pytest.mark.parametrize("passive", [False, True], ids=["initiating-clone", "accepted"])
+async def test_darwin_receive_estimate(monkeypatch, tls, passive):
+    configured = os.getenv("PYTAPS_DARWIN_TCP_SINK_PORTS" if passive else "PYTAPS_DARWIN_TCP_SOURCE_PORTS")
+    ports = map(int, configured.split(",")) if configured else (0, 0)
+    await compare_receiver_links(monkeypatch, tls, passive, ports, paced=not configured)
+
+
+async def compare_receiver_links(monkeypatch, tls, passive, ports, *, paced):
+    peaks = []
     for port, link in zip(ports, (4_000_000, 12_000_000), strict=True):
-        async with stream_peer("Unlimited", tls, receive=True, port=port) as (members, peers):
-            anchor, = members
-            sparse = await asyncio.wait_for(peers.get(), 3)
-            hot = await anchor.clone()
-            members.append(hot)
-            await hot.wait_ready(timeout=3)
-            writer = await asyncio.wait_for(peers.get(), 3)
+        pace = link if paced else None
+        async with receive_peers(tls, port, passive) as (hot, anchor, writer, sparse):
             writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
             context = hot.connection_context
             assert context is anchor.connection_context
@@ -344,7 +377,7 @@ async def test_active_clone_receive_estimate_on_shaped_links(monkeypatch, tls):
             monkeypatch.setattr(context, "record_performance_observation", observed)
 
             hot.set_property("maxRecvRate", 64_000_000)
-            await send_and_count(hot, writer, link // 4)  # two seconds, even though the cap is not binding
+            await send_and_count(hot, writer, link // 4, pace)  # two seconds, even with a nonbinding cap
             hot.default_property("maxRecvRate")
             # One arrival, then >1s of active reads with no new peer data.
             writer.write(b"b" * 16384)
@@ -352,7 +385,7 @@ async def test_active_clone_receive_estimate_on_shaped_links(monkeypatch, tls):
             for _ in range(32):
                 assert (await hot.receive(512, 512, timeout=3)).data == b"b" * 512
                 await asyncio.sleep(0.04)
-            assert context.get_performance_metrics()["maxRecvThroughputBps"] is None
+            assert not any(c.kwargs.get("recv_throughput_bps") is not None for c in observed.call_args_list)
 
             async def trickle():
                 for _ in range(12):
@@ -367,11 +400,13 @@ async def test_active_clone_receive_estimate_on_shaped_links(monkeypatch, tls):
             size = link // 2  # four seconds of bulk traffic
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(trickle())
-                bulk = tasks.create_task(send_and_count(hot, writer, size))
-            peaks.append(check_receive_estimate(hot, sock, before, size, bulk.result(), link, "initiating clone"))
+                bulk = tasks.create_task(send_and_count(hot, writer, size, pace))
+            role = "accepted" if passive else "initiating clone"
+            peaks.append(check_receive_estimate(hot, sock, before, size, bulk.result(), link, role,
+                                                tolerance=0.12 if sys.platform == "darwin" else 0.30))
             # Cache entries are shared by path, but only the bulk socket may publish a sample.
-            local = sock.getsockname()
-            assert local[1] != anchor.local_endpoint.port
-            assert {c.args[0] for c in observed.call_args_list if c.kwargs.get("recv_throughput_bps")} == {local}
+            samples = [c for c in observed.call_args_list if c.kwargs.get("recv_throughput_bps")]
+            assert {c.args[:2] for c in samples} == {(sock.getsockname(), sock.getpeername())}
+            assert {c.kwargs["source"] for c in samples} == {tcp_metrics.TCP_RECEIVE_SOURCE}
             assert context.get_performance_metrics()["sendThroughputSamples"] == 0
     assert peaks[1] > 2 * peaks[0]

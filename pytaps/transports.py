@@ -13,7 +13,7 @@ from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
 from .tcp_metrics import (
-    LINUX_DELIVERY_INFO, ReceiveRateEstimator, SendRateEstimator,
+    LINUX_DELIVERY_INFO, TCP_RECEIVE_SOURCE, ReceiveRateEstimator, SendRateEstimator,
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
@@ -5119,16 +5119,16 @@ class TcpTransport(FramedStreamTransport):
         self._delivery_estimator = None
         self._receive_estimator = None
 
-    def _sample_tcp_ingress(self):
+    def _sample_tcp_ingress(self, size):
         conn = self.connection
-        if (not LINUX_DELIVERY_INFO or self._recv_window.byte_limit is not None
+        if (TCP_RECEIVE_SOURCE is None or self._recv_window.byte_limit is not None
                 or conn.state is not ConnectionState.ESTABLISHED
                 or not conn.transports or conn.transports[0] is not self):
             return
         now = self.loop.time()
         if self._receive_estimator is None:
             self._receive_estimator = ReceiveRateEstimator()
-        elif now < self._receive_estimator.next_poll:
+        if not self._receive_estimator.should_poll(size, now):
             return
         received = read_received_bytes(self._transport_socket())
         if received is None:
@@ -5144,7 +5144,7 @@ class TcpTransport(FramedStreamTransport):
         if rate is not None:
             conn.connection_context.record_performance_observation(
                 local, remote, self.protocol_name, network_id=network,
-                recv_throughput_bps=rate, source="linux-tcp-received",
+                recv_throughput_bps=rate, source=TCP_RECEIVE_SOURCE,
             )
 
     def _sample_tcp_rtt(self):
@@ -5629,7 +5629,7 @@ class TcpTransport(FramedStreamTransport):
     def data_received(self, data):
         logger.info("Received %d bytes" % len(data))
         self._sample_tcp_rtt()
-        self._sample_tcp_ingress()
+        self._sample_tcp_ingress(len(data))
         if self.current_message_context is None:
             self.current_message_context = self._new_message_context(
                 end_of_message=False

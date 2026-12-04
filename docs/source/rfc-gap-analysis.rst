@@ -354,7 +354,8 @@ RFC 9621 audit
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
        contribute kernel RTT and variation on Linux and macOS, and measured
-       send and receive throughput on Linux. Unicast UDP contributes observed
+       send throughput on Linux and receive throughput on Linux and Darwin.
+       Unicast UDP contributes observed
        receive throughput separately for each peer on specifically bound
        paths with kernel timestamps. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction. Authoritative DNS TTL,
@@ -828,8 +829,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        reads. Two sustained ingress windows can populate ``maxRecvThroughputBps``;
        receive caps, sparse traffic and buffered drains do not qualify. TLS
        counts TCP payload including record overhead, not just plaintext.
-       There is no Darwin throughput reader or general link capacity
-       measurement. TCP Fast Open, RFC 5482 User Timeout
+       Darwin receive peaks use the public TCP byte counter bounded by newly
+       delivered stream bytes, so duplicate payload cannot increase the
+       estimate above delivered goodput. Darwin send throughput and general
+       link capacity are not measured. TCP Fast Open, RFC 5482 User Timeout
        advertisement and broader keepalive controls remain incomplete.
    * - UDP
      - ``partial``
@@ -963,7 +966,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, Darwin TCP throughput, pooling and
+   TLS/TCP resumption, Darwin TCP send throughput, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

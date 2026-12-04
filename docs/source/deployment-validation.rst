@@ -123,6 +123,25 @@ of sustained progress are required. The result is observed ingress, not
 proof that the remote sender was backlogged. Missing Linux counters or
 unsupported platforms leave it unknown.
 
+On macOS, run the unprivileged 4/12 Mbit/s sender-paced TCP and TLS controls::
+
+   python -m pytest -q -rP --show-capture=stdout tests/test_tcp_metrics.py::test_darwin_receive_estimate
+
+The ``darwin-receive`` CI job instead uses a backlogged asyncio sender and
+two kernel dummynet pipes on a disposable macOS VM. It checks initiating
+clones and accepted sockets, the independent receiver's byte count, a
+sparse sibling, a nonbinding receive cap, and draining a buffered burst.
+No PF reconfiguration is needed for the unprivileged test.
+
+Darwin's public ``TCP_CONNECTION_INFO.tcpi_rxbytes`` includes duplicate
+segments (see the duplicate receive paths in
+`XNU tcp_input.c <https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/tcp_input.c>`_).
+Each interval counts at most both its kernel byte delta and the newly
+delivered stream payload before PyTAPS buffering. For TLS the latter is
+plaintext, so this is a conservative goodput estimate, not the TLS record
+rate. Missing or truncated socket telemetry produces no estimate; Darwin
+send throughput is not inferred from bytes written.
+
 Ordinary unicast UDP uses the same two queues, first without loss and then
 with a deterministic drop every 97th packet. An independent sender numbers
 each datagram; the test compares bytes observed at socket ingress with the

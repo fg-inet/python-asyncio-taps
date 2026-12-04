@@ -1,7 +1,7 @@
 """An independent asyncio TCP or TLS peer for PyTAPS stream tests."""
 import asyncio
 import ssl
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import pytaps as taps
@@ -44,3 +44,43 @@ async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0):
             for writer in writers:
                 writer.close()
             await asyncio.gather(*(w.wait_closed() for w in writers), return_exceptions=True)
+
+
+@asynccontextmanager
+async def receive_peers(tls, port, passive):
+    """Provide one bulk and one sparse socket in a shared PyTAPS context."""
+    if not passive:
+        async with stream_peer("Unlimited", tls, receive=True, port=port) as (members, peers):
+            anchor, = members
+            sparse = await asyncio.wait_for(peers.get(), 3)
+            hot = await anchor.clone()
+            members.append(hot)
+            await hot.wait_ready(timeout=3)
+            yield hot, anchor, await asyncio.wait_for(peers.get(), 3), sparse
+        return
+
+    host = "127.0.0.1"
+    local = taps.LocalEndpoint().with_address(host).with_port(port).with_protocol("tls-tcp" if tls else "tcp")
+    security = taps.SecurityParameters.disabled()
+    ctx = None
+    if tls:
+        keys = Path(__file__).parent / "keys"
+        security = taps.SecurityParameters()
+        security.add_identity(str(keys / "localhost.pem"))
+        ctx = ssl.create_default_context(cafile=str(keys / "MyRootCA.pem"))
+    async with AsyncExitStack() as stack:
+        listener = await taps.Preconnection(local_endpoint=local, security_parameters=security).listen(timeout=3)
+        stack.push_async_callback(listener.stop)
+
+        async def open_peer():
+            _, writer = await asyncio.open_connection(host, listener.local_endpoint.port, ssl=ctx,
+                                                      server_hostname="localhost" if tls else None)
+            stack.push_async_callback(writer.wait_closed)
+            stack.callback(writer.close)
+            conn = await listener.accept(timeout=3)
+            stack.callback(conn.close)
+            return conn, writer
+
+        anchor, sparse = await open_peer()
+        hot, writer = await open_peer()
+        yield hot, anchor, writer, sparse

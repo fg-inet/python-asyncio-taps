@@ -5,6 +5,32 @@ on:
   pull_request:
 
 jobs:
+  darwin-receive:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -e '.[test]'
+      - name: Verify native TCP and TLS receive goodput on dummynet
+        shell: bash
+        run: |
+          set -o pipefail
+          sh tests/interop/darwin_tcp_receive.sh "$(command -v python)" 2>&1 | tee "$RUNNER_TEMP/darwin-receive.log"
+      - name: Report Darwin evidence
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/darwin-receive.log"
+          if [[ -f "$log" ]]; then
+            sed -n -e 's/^TCP receive: /::notice title=Darwin receiver goodput::/p' \
+                   -e 's/^FAILED /::error title=Darwin regression::/p' \
+                   -e 's/^E  *\(.*\)/::notice title=Darwin assertion::\1/p' "$log"
+            tail -25 "$log" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   test:
     runs-on: ubuntu-latest
     strategy:
