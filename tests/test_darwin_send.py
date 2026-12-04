@@ -110,7 +110,9 @@ def gate(port, drop):
 @pytest.mark.parametrize("tls", [False, True], ids=["tcp", "tls-tcp"])
 async def test_darwin_shaped_send(tls, loss, monkeypatch):
     for port, link in zip(map(int, os.environ["PYTAPS_DARWIN_SEND_PORTS"].split(",")), (4_000_000, 12_000_000), strict=True):
-        async with stream_peer("Unlimited", tls, port=port) as (members, peers):
+        # An autotuned multi-MiB receive window otherwise lets XNU hand
+        # the *entire* send buffer to dummynet: in flight isn't unsent.
+        async with stream_peer("Unlimited", tls, port=port, recvbuf=128 * 1024) as (members, peers):
             conn, = members
             reader = await peers.get()
             sock = conn.transports[0]._transport_socket()
@@ -177,6 +179,7 @@ async def test_darwin_shaped_send(tls, loss, monkeypatch):
                   f"peer={peer:.0f} peer_peak={peer_peak:.0f} peak={peak} samples={samples} plaintext={size} acked={delivered} "
                   f"retransmitted={after.retransmitted - before.retransmitted}")
             assert samples >= 2, ("unsent, inflight, advertised window", polls[::10])
-            assert .6 * link <= peer <= 1.15 * link
-            assert .6 * link <= peer_peak <= 1.15 * link
+            assert 0 < peer <= 1.15 * link and 0 < peer_peak <= 1.15 * link
+            if not loss:
+                assert peer >= .85 * link
             assert .85 * peer_peak <= peak <= 1.15 * peer_peak

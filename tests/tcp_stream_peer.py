@@ -1,5 +1,6 @@
 """An independent asyncio TCP or TLS peer for PyTAPS stream tests."""
 import asyncio
+import socket
 import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytaps as taps
 
 
 @asynccontextmanager
-async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0):
+async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, recvbuf=None):
     peers = asyncio.Queue()
     writers = []
     connections = []
@@ -26,6 +27,8 @@ async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0):
         security = taps.SecurityParameters()
         security.add_trust_ca(str(keys / "MyRootCA.pem"))
     async with await asyncio.start_server(accepted, "127.0.0.1", port, ssl=ctx) as server:
+        if recvbuf is not None:
+            server.sockets[0].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, recvbuf)
         port = server.sockets[0].getsockname()[1]
         remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(port)
         remote.with_protocol("tls-tcp" if tls else "tcp")
