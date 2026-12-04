@@ -49,6 +49,20 @@ Open field checks
        Record server authentication and a PyTAPS client round trip. Don't
        weaken the keychain ACL or count a reverse-direction pass.
 
+TLS/TCP session resumption: loopback control
+--------------------------------------------
+
+Run ``python -m pytest -q -W error tests/test_tls_sessions.py``. A PyTAPS
+client connects twice to the same TLS listener on separate TCP sockets.
+Both endpoints must report OpenSSL's ``session_reused`` flag as false then
+true, for TLS 1.2 and TLS 1.3. The tests use both a stock asyncio server
+and a PyTAPS listener; a fast handshake alone is not evidence of reuse.
+Changing to another valid identity on the same certificate, replacing a CA
+bundle at the same path or adding a matching pin requires a full handshake.
+An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
+establishment. Restarting the server checks full-handshake fallback without
+changing the address, port or certificate. These controls do not test 0-RTT.
+
 TCP contention: controlled results
 ----------------------------------
 

@@ -12,6 +12,7 @@ except ImportError:
 from .connection_group import ConnectionGroup
 from .datagram_send import DatagramSends, PartialSeries
 from .endpoint import LocalEndpoint, RemoteEndpoint
+from .tls_sessions import client_key as tls_client_key, offer_session
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
     MessageContext,
@@ -2452,22 +2453,33 @@ class Connection:
                 remote_endpoint=candidate_remote,
                 protocol_name=candidate.protocol,
             )
-            try:
-                return await _open_asyncio_candidate(
-                    self.loop.create_connection(
-                        lambda: transport,
-                        candidate_remote.socket_address(),
-                        candidate_remote.port,
-                        ssl=(
-                            self.security_context
-                            if candidate.protocol == "tls-tcp"
-                            else None
-                        ),
-                        server_hostname=server_hostname,
-                        local_addr=local_address_to_use,
-                    ),
-                    transport,
+            cached = None
+            if candidate.protocol == "tls-tcp":
+                transport._tls_session_key = tls_client_key(
+                    self.security_parameters, self.security_context, candidate_remote, server_hostname,
                 )
+                cached = self.connection_context._tls_client_sessions.take(transport._tls_session_key)
+                # OpenSSL requires the originating SSLContext even if the
+                # peer declines the ticket and performs a full handshake.
+                if cached and tls_client_key(
+                    self.security_parameters, cached[0], candidate_remote, server_hostname,
+                ) != transport._tls_session_key:
+                    cached = None
+                if cached:
+                    transport._tls_offered_id = cached[1].id
+            try:
+                with offer_session(self.security_context, server_hostname, cached):
+                    return await _open_asyncio_candidate(
+                        self.loop.create_connection(
+                            lambda: transport,
+                            candidate_remote.socket_address(),
+                            candidate_remote.port,
+                            ssl=self.security_context if candidate.protocol == "tls-tcp" else None,
+                            server_hostname=server_hostname,
+                            local_addr=local_address_to_use,
+                        ),
+                        transport,
+                    )
             except BaseException:
                 await self._discard_candidate_transport(transport)
                 raise

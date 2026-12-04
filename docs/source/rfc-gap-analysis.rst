@@ -349,7 +349,9 @@ RFC 9621 audit
      - ``partial``
      - ``ConnectionContext`` records protocol and path outcomes and influences
        future ordering. QUIC client and server session tickets use bounded,
-       expiring, policy-bound, single-use caches. A bounded performance cache
+       expiring, policy-bound, single-use caches. Authenticated TLS/TCP
+       clients likewise cache sessions by endpoint, identity and trust policy.
+       A bounded performance cache
        averages and separately expires per-network/path/endpoint/protocol RTT,
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
@@ -360,13 +362,13 @@ RFC 9621 audit
        On wildcard listeners each datagram also needs kernel evidence of
        its destination and incoming interface. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction. Authoritative DNS TTL,
-       TLS/TCP tickets, TFO, persistence, and subnet
+       TFO, persistence, and subnet
        aggregation are absent.
    * - Cache and session isolation
      - ``verified``
      - Independent Initiate calls with ``isolateSession`` receive separate
        PyTAPS-managed contexts, while clones and members of the same isolated
-       group continue to share that group's context. QUIC tickets are not
+       group continue to share that group's context. TLS/TCP and QUIC sessions are not
        copied into a newly isolated context, and neither is performance
        history. Session isolation preserves System Policy and the
        Preconnection's security constraints.
@@ -662,7 +664,8 @@ Security and transport-specific behavior
        signing callback. External-signer handles, external PSKs, and general
        group/signature algorithm controls are not wired into the handshakes.
        Explicit requests for these unsupported mechanisms are rejected.
-       QUIC session-cache capacity and lifetime do affect the live ticket cache.
+       Session-cache capacity and lifetime constrain both the TLS/TCP client
+       cache and the QUIC ticket caches.
    * - Multicast
      - ``partial``
      - Optional mcrx/mctx bindings provide real sender and receiver paths.
@@ -772,8 +775,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
    * - Protocol and performance caches
      - ``partial``
      - Generic success and failure histories influence ordering, and DNS
-       results are scoped by path, protocol, and address family. QUIC session
-       tickets are integrated with ConnectionContext isolation and security
+       results are scoped by path, protocol, and address family. TLS/TCP
+       client sessions and QUIC tickets respect ConnectionContext isolation and security
        policy. A bounded, expiring performance cache averages RTT,
        establishment latency, and establishment success per network, local
        address, Remote Endpoint, and protocol. Live QUIC acknowledgement and
@@ -794,7 +797,7 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        interfaces, secure protocol eligibility and below-target fallback.
        Rates expire independently (five minutes by default, at most 64 per
        cache entry). Subnet aggregation, persistent state, authoritative DNS
-       TTL, TLS/TCP tickets, and TFO are not integrated.
+       TTL and TFO are not integrated.
    * - Connection pooling
      - ``missing``
      - No general Pooled Connection abstraction or pool selection and reuse
@@ -867,7 +870,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        EstablishmentError, no Ready, and no queued data received by the peer.
        The stdlib TLS callback gates TAPS establishment, not OpenSSL's
        internal handshake. TLS key unlock is implemented.
-       Resumption state, external PSKs and external signers remain incomplete.
+       For TLS 1.2 and 1.3, both peers report a resumed second handshake.
+       Changing the verified name, trust anchors or pins prevents cross-policy
+       reuse. Dynamic trust callbacks and client certificates require full
+       handshakes. TLS early data, application-managed server ticket keys,
+       external PSKs and external signers are not implemented.
    * - QUIC
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
@@ -969,7 +976,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Per-PvD DNS, authoritative TTLs,
-   TLS/TCP resumption, Darwin TCP send throughput, pooling and
+   TLS/TCP server ticket-key management, Darwin TCP send throughput, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

@@ -526,6 +526,15 @@ transport-independent migration are not yet supplied.
 Session resumption and 0-RTT
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+TLS/TCP clients can resume a TLS 1.2 or TLS 1.3 session when two
+Connections share a ``ConnectionContext``, authenticated peer identity,
+destination and security policy. No application data is sent before Ready.
+A changed trust bundle (even at the same path), pin set or verification
+name requires a fresh handshake. A veto callback or local client identity
+also requires fresh authentication. Set the session cache capacity or
+lifetime to zero to disable reuse. The server may decline a ticket;
+the Connection then establishes with a full handshake under the same policy.
+
 QUIC session tickets are stored in the shared ``ConnectionContext``. Reusing
 the same Preconnection, or otherwise sharing its ConnectionContext, therefore
 allows a later association to resume the authenticated session. The cache is

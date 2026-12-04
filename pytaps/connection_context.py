@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 
 from .endpoint import LocalEndpoint
+from .tls_sessions import TlsClientSessions
 from .utility import EVENT_HISTORY_LIMIT, schedule_callback
 
 
@@ -60,6 +61,7 @@ class ConnectionContext:
         self.subscribers = []
         self._quic_client_session_tickets = OrderedDict()
         self._quic_server_session_tickets = OrderedDict()
+        self._tls_client_sessions = TlsClientSessions()
         self._performance_cache = OrderedDict()
         self._connections = weakref.WeakSet()
         self._listeners = weakref.WeakSet()

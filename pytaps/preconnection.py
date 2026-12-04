@@ -30,6 +30,7 @@ from .utility import (
     schedule_callback,
     setup_logger,
 )
+from .tls_sessions import trust_scope
 from .yang_validate import (
     YANG_FMT_JSON,
     YANG_FMT_XML,
@@ -226,7 +227,11 @@ class Preconnection:
         if is_listener:
             security_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         else:
+            scope = trust_scope(self.security_parameters) if self._security_role == "client" and any(
+                remote.protocol in {None, "tls-tcp"} for remote in self.remote_endpoints
+            ) else None
             security_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+            security_context._pytaps_trust_scope = scope
         versions = self.security_parameters.tls_versions()
         if self.security_parameters.cipher_suites is not None:
             policy = self.security_parameters.tcp_cipher_policy(security_context)

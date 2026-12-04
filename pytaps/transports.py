@@ -5143,6 +5143,7 @@ class TcpTransport(FramedStreamTransport):
         self._delivery_timer = None
         self._delivery_estimator = None
         self._receive_estimator = None
+        self._tls_session_key = self._tls_offered_id = self._pending_tls_ticket = None
 
     def _sample_tcp_ingress(self, size):
         conn = self.connection
@@ -5245,6 +5246,12 @@ class TcpTransport(FramedStreamTransport):
         logger.info("Connected successfully on TCP.")
         if not await self._activate_candidate():
             return
+        if self._tls_session_key is not None:
+            policy = self.connection.security_parameters
+            self._pending_tls_ticket = self.connection.connection_context._tls_client_sessions.store(
+                self._tls_session_key, transport.get_extra_info("ssl_object"),
+                policy.session_cache_capacity, policy.session_cache_lifetime, self._tls_offered_id,
+            )
         sockname = transport.get_extra_info("sockname")
         if sockname:
             self.connection.note_path_change(
@@ -5255,6 +5262,10 @@ class TcpTransport(FramedStreamTransport):
             )
         self.connection._mark_ready()
         self._sample_tcp_rtt()
+
+    def _capture_tls_ticket(self):
+        if self._pending_tls_ticket is not None and self._pending_tls_ticket.capture() is not None:
+            self._pending_tls_ticket = None
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         """ Send tcp data
@@ -5348,6 +5359,7 @@ class TcpTransport(FramedStreamTransport):
         self._arm_delivery_poll()
 
     def eof_received(self):
+        self._capture_tls_ticket()
         super().eof_received()
         if self._framer_eof_task is not None:
             self._framer_eof_task.add_done_callback(lambda _: self._wake_receive_waiter())
@@ -5480,6 +5492,7 @@ class TcpTransport(FramedStreamTransport):
 
     async def _close_raw(self):
         self._stop_delivery_poll()
+        self._capture_tls_ticket()
         self._discard_decoded()
         if self.transport is not None:
             self.transport.close()
@@ -5653,6 +5666,7 @@ class TcpTransport(FramedStreamTransport):
 
     def data_received(self, data):
         logger.info("Received %d bytes" % len(data))
+        self._capture_tls_ticket()
         self._sample_tcp_rtt()
         self._sample_tcp_ingress(len(data))
         if self.current_message_context is None:
