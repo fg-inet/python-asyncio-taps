@@ -31,7 +31,7 @@ jobs:
                  -e 's/^E  *\(.*\)/::notice title=Darwin UDP assertion::\1/p' \
                  -e 's/^FAILED /::error title=Darwin UDP regression::/p' "$log"
           exit "$status"
-      - name: Verify native TCP and TLS receive goodput on dummynet
+      - name: Verify native TCP and TLS send and receive goodput on dummynet
         shell: bash
         run: |
           set -o pipefail
@@ -43,6 +43,7 @@ jobs:
           log="$RUNNER_TEMP/darwin-receive.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^TCP receive: /::notice title=Darwin receiver goodput::/p' \
+                   -e 's/^Darwin TCP send: /::notice title=Darwin sender goodput::/p' \
                    -e 's/^Darwin pipe /::notice title=Dummynet counter::pipe /p' \
                    -e 's/^FAILED /::error title=Darwin regression::/p' \
                    -e 's/^E  *\(.*\)/::notice title=Darwin assertion::\1/p' "$log"

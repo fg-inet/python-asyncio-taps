@@ -358,7 +358,7 @@ RFC 9621 audit
        establishment latency, and success history; live QUIC feeds all three
        and equivalent future candidates use the result. TCP and TLS/TCP
        contribute kernel RTT and variation on Linux and macOS, and measured
-       send throughput on Linux and receive throughput on Linux and Darwin.
+       send and receive throughput on both where the kernel counters are available.
        Unicast UDP contributes observed
        receive throughput separately for each peer with kernel timestamps.
        On wildcard listeners each datagram also needs kernel evidence of
@@ -839,8 +839,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        counts TCP payload including record overhead, not just plaintext.
        Darwin receive peaks use the public TCP byte counter bounded by newly
        delivered stream bytes, so duplicate payload cannot increase the
-       estimate above delivered goodput. Darwin send throughput and general
-       link capacity are not measured. TCP Fast Open, RFC 5482 User Timeout
+       estimate above delivered goodput. Darwin send peaks use unique TCP
+       bytes acknowledged under sustained kernel backlog; they stay unknown
+       without usable extended XNU counters. Neither measures general link
+       capacity. TCP Fast Open, RFC 5482 User Timeout
        advertisement and broader keepalive controls remain incomplete.
    * - UDP
      - ``partial``
@@ -980,7 +982,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Native DNS-view discovery,
-   TLS/TCP server ticket-key management, Darwin TCP send throughput, pooling and
+   TLS/TCP server ticket-key management, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

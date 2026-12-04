@@ -13,7 +13,7 @@ from .framer import FramerFailed, FramerStack
 from .message import MessageContext
 from .rate_limit import PayloadRateWindow
 from .tcp_metrics import (
-    LINUX_DELIVERY_INFO, TCP_RECEIVE_SOURCE, ReceiveRateEstimator, SendRateEstimator,
+    SEND_POLL_INTERVAL, TCP_RECEIVE_SOURCE, DarwinDeliveryCounters, DarwinSendRateEstimator, ReceiveRateEstimator, SendRateEstimator,
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
@@ -5323,8 +5323,8 @@ class TcpTransport(FramedStreamTransport):
         self._arm_delivery_poll()
 
     def _arm_delivery_poll(self):
-        if LINUX_DELIVERY_INFO and self._delivery_timer is None and self._send_window.byte_limit is None:
-            self._delivery_timer = self.loop.call_later(0.5, self._poll_delivery)
+        if SEND_POLL_INTERVAL is not None and self._delivery_timer is None and self._send_window.byte_limit is None:
+            self._delivery_timer = self.loop.call_later(SEND_POLL_INTERVAL, self._poll_delivery)
 
     def _stop_delivery_poll(self):
         if self._delivery_timer is not None:
@@ -5356,12 +5356,14 @@ class TcpTransport(FramedStreamTransport):
         if not local or not remote:
             return
         network = conn._performance_network_id()
-        self._delivery_estimator = estimator or SendRateEstimator()
+        self._delivery_estimator = estimator or (
+            DarwinSendRateEstimator() if isinstance(counters, DarwinDeliveryCounters) else SendRateEstimator()
+        )
         rate = self._delivery_estimator.observe((local, remote, network), counters, now)
         if rate is not None:
             conn.connection_context.record_performance_observation(
                 local, remote, self.protocol_name, network_id=network,
-                send_throughput_bps=rate, source="linux-tcp-acked",
+                send_throughput_bps=rate, source=self._delivery_estimator.source,
             )
         self._arm_delivery_poll()
 

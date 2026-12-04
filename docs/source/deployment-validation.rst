@@ -163,6 +163,23 @@ plaintext, so this is a conservative goodput estimate, not the TLS record
 rate. Missing or truncated socket telemetry produces no estimate; Darwin
 send throughput is not inferred from bytes written.
 
+The same CI job measures TCP and TLS send goodput on both dummynet pipes.
+It first runs a clear transfer, then repeats with all data dropped after
+the handshake for longer than a sampling window. While delivery is blocked,
+the kernel must report buffered bytes and retransmissions but no new ACKed
+bytes or send samples. After restoring the link, the independent receiver
+checks the entire payload and times its delivery. TCP's unique ACKed byte
+count must match it exactly; TLS adds record overhead.
+
+Darwin send sampling probes the private XNU ``TCP_INFO`` prefix. It subtracts
+retransmissions and bytes still in flight from transmitted bytes. Two
+consecutive half-second windows must show continuous unsent kernel data;
+the application merely refilling an empty queue is not enough. Missing or
+inconsistent counters do not fall back to write or transmit counts. Run the
+counter, estimator and sparse live-transfer controls without PF privileges::
+
+   python -m pytest -q tests/test_darwin_send.py
+
 Ordinary unicast UDP uses the same two queues, first without loss and then
 with a deterministic drop every 97th packet. An independent sender numbers
 each datagram; the test compares bytes observed at socket ingress with the

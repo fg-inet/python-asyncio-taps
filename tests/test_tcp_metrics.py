@@ -220,7 +220,7 @@ async def test_unavailable_rtt_is_not_establishment_time_and_polls_are_bounded(m
 
 @pytest.mark.asyncio
 async def test_application_cap_and_close_discard_pending_delivery_interval(monkeypatch):
-    monkeypatch.setattr(transports, "LINUX_DELIVERY_INFO", True)
+    monkeypatch.setattr(transports, "SEND_POLL_INTERVAL", 0.5)
     async with tcp_pair("tcp") as (client, accepted):
         tx = client.transports[0]
         tx.pause_writing()
@@ -242,7 +242,7 @@ async def test_empty_send_queue_restarts_warmup_while_writer_is_paused(monkeypat
         clock = Mock()
         with monkeypatch.context() as patch:
             patch.setattr(tx, "loop", SimpleNamespace(call_later=timer, time=clock))
-            patch.setattr(transports, "LINUX_DELIVERY_INFO", True)
+            patch.setattr(transports, "SEND_POLL_INTERVAL", 0.5)
             read = Mock()
             patch.setattr(transports, "read_delivery_counters", read)
             tx.pause_writing()

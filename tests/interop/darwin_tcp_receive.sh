@@ -3,6 +3,19 @@
 set -eu
 test "$(uname -s)" = Darwin
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+if [ "${1:-}" = --loss ]; then
+    case "$2" in
+        19771) bw=4Mbit/s ;;
+        19772) bw=12Mbit/s ;;
+        *) exit 2 ;;
+    esac
+    case "$3" in
+        on) plr=1 ;;
+        off) plr=0 ;;
+        *) exit 2 ;;
+    esac
+    exec sudo -n dnctl pipe "$2" config bw "$bw" queue 50 plr "$plr"
+fi
 python=${1:?expected Python executable}
 anchor=com.apple/pytaps-receive
 token=$(sudo pfctl -E 2>&1 | awk '/Token/ {print $NF}')
@@ -34,8 +47,8 @@ stats=$(mktemp "${RUNNER_TEMP:?}/darwin-pipes.XXXXXX")
     done
 ) > "$stats" &
 monitor=$!
-PYTAPS_DARWIN_TCP_SINK_PORTS=19771,19772 PYTAPS_DARWIN_TCP_SOURCE_PORTS=19773,19774 \
-    "$python" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_metrics.py
+PYTAPS_DARWIN_SEND_PORTS=19771,19772 PYTAPS_DARWIN_TCP_SINK_PORTS=19771,19772 PYTAPS_DARWIN_TCP_SOURCE_PORTS=19773,19774 \
+    "$python" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_metrics.py tests/test_darwin_send.py
 kill "$monitor"
 wait "$monitor" || :
 monitor=

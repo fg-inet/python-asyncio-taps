@@ -48,14 +48,46 @@ _RX_LAYOUTS = {
     "darwin": (struct.Struct("=88xQ"), "darwin-tcp-received"),  # tcpi_rxbytes
 }
 TCP_RECEIVE_SOURCE = _RX_LAYOUTS[sys.platform][1] if sys.platform in _RX_LAYOUTS else None
-LINUX_DELIVERY_INFO = sys.platform == "linux"
+SEND_POLL_INTERVAL = {"linux": 0.5, "darwin": 0.05}.get(sys.platform)
 _APP_LIMITED_MASK = 1 if sys.byteorder == "little" else 0x80
 
 
+class DarwinDeliveryCounters(NamedTuple):
+    window: int
+    buffered: int
+    transmitted: int
+    retransmitted: int
+    inflight: int
+
+    @property
+    def unique(self):
+        return self.transmitted - self.retransmitted
+
+    @property
+    def acked(self):
+        return self.unique - self.inflight
+
+    @property
+    def notsent(self):
+        return self.buffered - self.inflight
+
+
+# XNU netinet/tcp_private.h: TCP_INFO, pack(4). The public
+# TCP_CONNECTION_INFO omits txunacked; txbytes alone is NOT delivery.
+_XNU_TCP_INFO = struct.Struct("=48xI12xI8xQQQ")
+
+
 def read_delivery_counters(sock):
-    if sys.platform != "linux" or sock is None:
+    if sock is None:
         return None
     try:
+        if sys.platform == "darwin":
+            data = sock.getsockopt(socket.IPPROTO_TCP, 0x200, _XNU_TCP_INFO.size)
+            c = DarwinDeliveryCounters(*_XNU_TCP_INFO.unpack_from(data))
+            # SYN and FIN consume sequence space but aren't payload bytes.
+            return c if data[0] == 4 and c.notsent >= 0 and c.acked >= 0 else None
+        if sys.platform != "linux":
+            return None
         data = sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_INFO", 11), _DELIVERY.size)
         return DeliveryCounters(*_DELIVERY.unpack_from(data), bool(data[7] & _APP_LIMITED_MASK))
     except (AttributeError, OSError, TypeError, struct.error):
@@ -77,8 +109,38 @@ def backlogged_send_bps(before, after, elapsed):
 
 
 class SendRateEstimator(SustainedSendRate):
+    source = "linux-tcp-acked"
+
     def __init__(self):
         super().__init__(backlogged_send_bps)
+
+
+class DarwinSendRateEstimator:
+    source = "darwin-tcp-acked"
+
+    def __init__(self):
+        self.previous = self.start = self.previous_rate = None
+
+    def observe(self, scope, counters, now):
+        previous, self.previous = self.previous, (scope, counters, now)
+        if previous is not None:
+            old_scope, old, then = previous
+            # Even without an app-limited bit, if fewer *new* bytes left
+            # TCP than were unsent at the start, the queue never emptied.
+            if (scope == old_scope and 0 < now - then <= 0.25
+                    and 0 <= counters.unique - old.unique < old.notsent and counters.notsent > 0
+                    and counters.retransmitted >= old.retransmitted and counters.acked >= old.acked
+                    and old.window > old.inflight and counters.window > counters.inflight):
+                acked, start = self.start
+                elapsed = now - start
+                if elapsed < 0.5:
+                    return None
+                rate = 8 * (counters.acked - acked) / elapsed
+                self.start = counters.acked, now
+                last, self.previous_rate = self.previous_rate, rate or None
+                return min(last, rate) if last and rate else None
+        self.start, self.previous_rate = (counters.acked, now), None
+        return None
 
 
 def read_received_bytes(sock):
