@@ -154,6 +154,24 @@ a peak. Bytes received by the socket still count if PyTAPS subsequently
 drops them from a full application queue. Without a usable timestamp or a
 specific local path the estimate remains unknown.
 
+On wildcard IPv4 and IPv6 Listeners, packet info supplies the IP destination
+and incoming interface for *that datagram*. The receiver keeps independent
+measurement windows per peer and path, even if a single source socket sends
+to multiple local addresses. Missing, truncated or ambiguous metadata does
+not prevent delivery, start a sample, or refresh a previously measured peak.
+It is not used to change peer admission or choose a source for replies.
+Run the portable loopback checks with::
+
+   python -m pytest -q -rP --show-capture=stdout tests/test_udp_wildcard_throughput.py
+
+The Linux CI control adds two veth links between disposable network
+namespaces. A second publisher shares the wildcard socket, and the bulk
+publisher uses the same source tuple on both links. The test checks the exact
+remote tuple, local destination, policy network identity, and independently
+measured payload rate for every cache entry, for both address families::
+
+   sh tests/interop/wildcard_udp.sh "$(command -v python)"
+
 With the QUIC extra installed, the same runner directs UDP to those same
 queues and checks that both shapers record additional overlimits. Two cloned
 QUIC streams send distinguishable payloads to one aioquic peer. Compare

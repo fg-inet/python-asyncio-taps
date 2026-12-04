@@ -1710,7 +1710,7 @@ class DatagramHandler(asyncio.DatagramProtocol):
             connection.transports[0].connection_lost(exc)
         self.remotes.clear()
 
-    def datagram_received(self, data, addr, *, ecn=None, arrival=None):
+    def datagram_received(self, data, addr, *, ecn=None, arrival=None, ingress_path=None):
         if self.binding is not None and self.binding.is_discovery_response(data, addr):
             return
         check = self._peer_checks.get(addr)
@@ -1720,7 +1720,7 @@ class DatagramHandler(asyncio.DatagramProtocol):
             check.stop()  # Application data won this path, even if a check reply is still in flight.
         logger.info("Received new datagram")
         if addr in self.remotes:
-            self.remotes[addr].transports[0].datagram_received(data, addr, ecn=ecn, arrival=arrival)
+            self.remotes[addr].transports[0].datagram_received(data, addr, ecn=ecn, arrival=arrival, ingress_path=ingress_path)
             return
         if not self.accepting:
             return
@@ -1746,7 +1746,7 @@ class DatagramHandler(asyncio.DatagramProtocol):
         new_udp.checksum_mode = self.checksum_mode
         self.remotes[addr] = new_connection
         if new_udp.framer_stack is not None:
-            new_udp.datagram_received(data, addr, ecn=ecn, arrival=arrival)
+            new_udp.datagram_received(data, addr, ecn=ecn, arrival=arrival, ingress_path=ingress_path)
             task = new_connection.loop.create_task(
                 new_udp.passive_open(peer, self.preconnection)
             )
@@ -1758,7 +1758,7 @@ class DatagramHandler(asyncio.DatagramProtocol):
             peer.close()
             return
         logger.info("Delivered new connection to listener.")
-        new_udp.datagram_received(data, addr, ecn=ecn, arrival=arrival)
+        new_udp.datagram_received(data, addr, ecn=ecn, arrival=arrival, ingress_path=ingress_path)
         return
 
     def _passive_open_done(self, task, peer, connection):

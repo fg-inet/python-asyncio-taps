@@ -157,6 +157,58 @@ def _received_time(ancillary, flags, spec):
     return None
 
 
+_IN_PKTINFO = struct.Struct("=I4s4s")  # ifindex, local routing address, IP destination
+_IN6_PKTINFO = struct.Struct("=16sI")  # IPv6 destination, ifindex
+
+
+def _enable_receive_path(sock):
+    try:
+        if sock.getsockname()[0] not in ("0.0.0.0", "::"):
+            return None
+        if sock.family == socket.AF_INET and sys.platform in {"darwin", "linux"}:
+            # Some CPython versions omit the constants from the OS headers.
+            kind = getattr(socket, "IP_PKTINFO", 26 if sys.platform == "darwin" else 8)
+            level, option, layout = socket.IPPROTO_IP, kind, _IN_PKTINFO
+        elif sock.family == socket.AF_INET6:
+            level, option = socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO
+            kind, layout = socket.IPV6_PKTINFO, _IN6_PKTINFO
+        else:
+            return None
+        sock.setsockopt(level, option, 1)
+        return level, kind, layout
+    except (AttributeError, NotImplementedError, OSError):
+        return None
+
+
+def _received_path(ancillary, flags, spec):
+    if spec is None:
+        return None
+    invalid = socket.MSG_CTRUNC | socket.MSG_TRUNC | getattr(socket, "MSG_BCAST", 0) | getattr(socket, "MSG_MCAST", 0)
+    if flags & invalid:
+        return None
+    level, kind, layout = spec
+    values = [value for lev, code, value in ancillary if (lev, code) == (level, kind)]
+    if len(values) != 1 or len(values[0]) != layout.size:
+        return None
+    if level == socket.IPPROTO_IP:
+        index, route_addr, destination = layout.unpack(values[0])
+        if route_addr != bytes(4) and route_addr != destination:
+            return None  # e.g. a subnet broadcast, not the unicast local address
+    else:
+        destination, index = layout.unpack(values[0])
+    address = ipaddress.ip_address(destination)
+    if (not index or address.is_unspecified or address.is_multicast or destination == b"\xff" * 4
+            or getattr(address, "ipv4_mapped", None) is not None):
+        return None
+    try:
+        interface = socket.if_indextoname(index)
+    except (AttributeError, OSError, ValueError, OverflowError):
+        return None
+    if address.version == 6 and address.is_link_local:
+        return f"{address}%{interface}", interface
+    return str(address), interface
+
+
 def start_udp_metadata_reader(loop, transport, protocol):
     """Replace asyncio's recvfrom reader, or leave it unchanged if unsupported."""
     if not hasattr(socket.socket, "recvmsg") or not hasattr(transport, "pause_reading"):
@@ -170,14 +222,17 @@ def start_udp_metadata_reader(loop, transport, protocol):
             # Pause recvfrom so exactly one reader consumes each datagram.
             reader = cleanup.enter_context(sock.dup())
             timestamp = _enable_receive_time(reader)
+            path = _enable_receive_path(reader)
             try:
                 _enable_receive_ecn(reader)
             except (AttributeError, NotImplementedError, OSError):
-                if timestamp is None:
+                if timestamp is None and path is None:
                     return None
             control_size = 2 * socket.CMSG_SPACE(struct.calcsize("i"))
             if timestamp is not None:
                 control_size += socket.CMSG_SPACE(timestamp[1].size)
+            if path is not None:
+                control_size += socket.CMSG_SPACE(path[2].size)
 
             def read_ready():
                 if transport.is_closing():
@@ -190,7 +245,8 @@ def start_udp_metadata_reader(loop, transport, protocol):
                     protocol.error_received(error)
                     return
                 protocol.datagram_received(data, addr, ecn=_received_ecn(ancillary, flags),
-                                           arrival=_received_time(ancillary, flags, timestamp))
+                                           arrival=_received_time(ancillary, flags, timestamp),
+                                           ingress_path=_received_path(ancillary, flags, path))
 
             loop.add_reader(reader.fileno(), read_ready)
             cleanup.callback(loop.remove_reader, reader.fileno())

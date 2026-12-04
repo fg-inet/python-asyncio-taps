@@ -356,8 +356,9 @@ RFC 9621 audit
        contribute kernel RTT and variation on Linux and macOS, and measured
        send throughput on Linux and receive throughput on Linux and Darwin.
        Unicast UDP contributes observed
-       receive throughput separately for each peer on specifically bound
-       paths with kernel timestamps. QUIC associations contribute observed
+       receive throughput separately for each peer with kernel timestamps.
+       On wildcard listeners each datagram also needs kernel evidence of
+       its destination and incoming interface. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction. Authoritative DNS TTL,
        TLS/TCP tickets, TFO, persistence, and subnet
        aggregation are absent.
@@ -853,7 +854,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        excluded on macOS and for the native multicast receiver. Native IPv6
        sockets disallow mapped IPv4. See the checksum evidence below.
        On Linux and Darwin, sustained kernel-timestamped arrivals can publish
-       a per-peer receive peak. Sparse or capped traffic and buffered drains
+       a per-peer receive peak. Wildcard IPv4 and IPv6 sockets attribute
+       arrivals to the packet's destination and incoming network attachment,
+       not to the bind address or the last identifiable path. Sparse or capped traffic and buffered drains
        do not qualify. This measures received UDP payload, not offered link
        capacity. Multicast and unidentified wildcard paths remain unknown.
    * - TLS over TCP

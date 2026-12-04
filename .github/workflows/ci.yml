@@ -126,6 +126,24 @@ jobs:
               "$2" -m pytest -q -W error tests/test_udp_fragmentation.py
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
+      - name: Verify wildcard UDP receive paths across two veth links
+        if: matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          set -o pipefail
+          sh tests/interop/wildcard_udp.sh "$(command -v python)" 2>&1 | tee "$RUNNER_TEMP/udp-paths.log"
+      - name: Report wildcard UDP path evidence
+        if: always() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/udp-paths.log"
+          if [[ -f "$log" ]]; then
+            sed -n -e 's/^Wildcard UDP: /::notice title=Wildcard UDP path::/p' \
+                   -e 's/^E  *\(.*\)/::notice title=Wildcard UDP assertion::\1/p' \
+                   -e 's/^FAILED /::error title=Wildcard UDP regression::/p' "$log"
+            tail -15 "$log" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Measure TCP group contention with symmetric and impaired paths
         if: matrix.python-version == '3.14'
         shell: bash
