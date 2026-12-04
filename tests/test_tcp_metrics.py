@@ -260,7 +260,7 @@ async def test_netem_delay_visible_in_kernel_rtt(protocol):
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("PYTAPS_TCP_RATE_PORTS"), reason="requires isolated Linux shaped paths")
 @pytest.mark.parametrize("protocol", ["tcp", "tls-tcp"])
-async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
+async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol, monkeypatch):
     estimates = []
     receive_estimates = []
     for port, link_bps in zip(map(int, os.environ["PYTAPS_TCP_RATE_PORTS"].split(",")), (4_000_000, 12_000_000), strict=True):
@@ -276,6 +276,16 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
             receiver = accepted.transports[0]._transport_socket()
             before = tcp_metrics.read_received_bytes(receiver)
             assert before is not None
+            polls = []
+            loop = asyncio.get_running_loop()
+
+            def trace_poll(probed):
+                counters = tcp_metrics.read_delivery_counters(probed)
+                if probed.fileno() == sock.fileno():
+                    polls.append((loop.time(), counters))
+                return counters
+
+            monkeypatch.setattr(transports, "read_delivery_counters", trace_poll)
             payload = b"x" * 65536
             # Give consecutive backlogged windows room on a shared runner;
             # startup, receiver stalls and the drained tail are not samples.
@@ -293,7 +303,9 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
             peer_bps = received * 8 / elapsed
             [entry] = client.connection_context.get_performance_cache_snapshot()
             estimate = entry["maxSendThroughputBps"]
-            print(f"{protocol} link={link_bps} peer={peer_bps:.0f} kernel-estimate={estimate} bit/s")
+            print(f"TCP send: {protocol} link={link_bps} peer={peer_bps:.0f} estimate={estimate} "
+                  f"samples={entry['sendThroughputSamples']} sndbuf={sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)} "
+                  f"polls(notsent,app_limited,span_ms,ack_bytes,busy_ms,rwnd_ms)={delivery_trace(polls)}")
             assert entry["sendThroughputSamples"] >= 2
             assert 0.6 * link_bps <= peer_bps <= 1.15 * link_bps
             assert peer_bps * 0.75 <= estimate <= peer_bps * 1.30
@@ -304,6 +316,23 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
             estimates.append(estimate)
     assert estimates[1] > 2 * estimates[0]
     assert receive_estimates[1] > 2 * receive_estimates[0]
+
+
+def delivery_trace(polls):
+    rows = []
+    previous = None
+    for now, counters in polls:
+        if counters is None:
+            rows.append(None)
+        else:
+            delta = () if previous is None else (
+                round(1000 * (now - previous[0])), counters.acked - previous[1].acked,
+                (counters.busy_us - previous[1].busy_us) // 1000,
+                (counters.rwnd_limited_us - previous[1].rwnd_limited_us) // 1000,
+            )
+            rows.append((counters.notsent, int(counters.app_limited), *delta))
+        previous = (now, counters) if counters is not None else None
+    return rows
 
 
 def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *, tolerance=0.30):
