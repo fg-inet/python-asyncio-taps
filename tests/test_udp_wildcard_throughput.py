@@ -123,34 +123,38 @@ async def check_listener(monkeypatch, family, *, two_links=False):
 
         # Two peers share the socket. On the veth topology the first peer
         # also interleaves a second destination from the exact same tuple.
-        flows = [(0, paths[0], b"a" * 1000), (1, paths[-1], b"b" * 250)]
+        flows = [(0, paths[0], b"a", 8000), (1, paths[-1], b"b", 2000)]  # payload bytes/s
         if two_links:
-            flows.append((0, paths[1], b"c" * 500))
-        sizes = {(*peers[i].getsockname()[:2], host, f"net-{iface}"): len(data)
-                 for i, (host, iface), data in flows}
+            flows.append((0, paths[1], b"c", 4000))
+        expected = {(*peers[i].getsockname()[:2], host, f"net-{iface}"): 8 * rate
+                    for i, (host, iface), _, rate in flows}
         loop = asyncio.get_running_loop()
         start = loop.time()
+        last = [start - .025] * len(flows)
         rounds = 0
         while True:
-            for i, (host, _), data in flows:
+            for idx, (i, (host, _), marker, rate) in enumerate(flows):
+                now = loop.time()
+                # Generate a known rate in each active window, independently
+                # of the receiver. Don't catch up with a burst after a stall.
+                data = marker * max(1, round(rate * min(.1, now - last[idx])))
+                last[idx] = now
                 peers[i].sendto(data, (host, port))
                 assert (await conns[i].receive(timeout=2)).data == data
-            await asyncio.sleep(.025)
+            await asyncio.sleep(.2 if rounds == 30 else .025)
             rounds += 1
             # A >100ms scheduler stall legitimately restarts a peer's meter.
             # Give it time to collect two new samples, but fail if it never does.
             if rounds >= 75:
                 samples = peaks(ctx)
-                if all(samples.get(key, (0, None))[0] >= 2 for key in sizes) or loop.time() - start >= 8:
+                if all(samples.get(key, (0, None))[0] >= 2 for key in expected) or loop.time() - start >= 8:
                     break
-        elapsed = loop.time() - start
-        expected = {key: 8 * rounds * size / elapsed for key, size in sizes.items()}
         assert samples.keys() == expected.keys()
         for key, app_rate in expected.items():
             count, peak = samples[key]
             assert count >= 2 and .85 * app_rate < peak < 1.15 * app_rate
             print(f"Wildcard UDP: peer={key[:2]} local={key[2]} network={key[3]} "
-                  f"estimate={peak:.0f} app={app_rate:.0f} samples={count}")
+                  f"estimate={peak:.0f} offered={app_rate:.0f} samples={count}")
 
         monkeypatch.setattr(udp, "_received_path", lambda *args: None)
         for _ in range(48):
