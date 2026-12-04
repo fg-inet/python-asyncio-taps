@@ -47,7 +47,7 @@ At the time of this audit:
 
 - Current full run: ``python -m pytest -q -W error`` on macOS with
   Python 3.14.5 and ``PYTAPS_QUIC_GO_PEER`` set to the compiled interop
-  peer: **754 passed, 18 skipped** on 2026-12-04, including negotiated
+  peer: **764 passed, 18 skipped** on 2026-12-04, including negotiated
   retained-socket UDP Rendezvous checks, native multicast send- and
   receive-rate enforcement with and without Framers on IPv4 loopback, framed TCP/TLS send and
   receive pacing, framed unicast UDP pacing on IPv4 and IPv6 loopback, and

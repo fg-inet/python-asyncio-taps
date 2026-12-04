@@ -26,9 +26,13 @@ jobs:
           log="$RUNNER_TEMP/darwin-receive.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^TCP receive: /::notice title=Darwin receiver goodput::/p' \
+                   -e 's/^Darwin pipe /::notice title=Dummynet counter::pipe /p' \
                    -e 's/^FAILED /::error title=Darwin regression::/p' \
                    -e 's/^E  *\(.*\)/::notice title=Darwin assertion::\1/p' "$log"
-            tail -25 "$log" >> "$GITHUB_STEP_SUMMARY"
+            tail -35 "$log" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "${{ job.status }}" == failure ]]; then
+              tail -35 "$log" | tr '\n' '|' | sed 's/^/::warning title=Darwin wire diagnostics::/'
+            fi
           fi
 
   test:
