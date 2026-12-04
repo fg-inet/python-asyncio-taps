@@ -308,7 +308,14 @@ async def test_backlogged_send_estimate_tracks_receiver_goodput(protocol):
 
 def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *, tolerance=0.30):
     tcp_bytes = tcp_metrics.read_received_bytes(sock) - before
-    assert (tcp_bytes > size if conn.protocol == "tls-tcp" else tcp_bytes == size)
+    if conn.protocol == "tls-tcp":
+        assert tcp_bytes > size  # includes TLS record overhead
+    elif sys.platform == "darwin":
+        # XNU's tcpi_rxbytes includes duplicate segments. send_and_count
+        # independently checked exactly size bytes of application payload.
+        assert tcp_bytes >= size
+    else:
+        assert tcp_bytes == size
     metrics = conn.connection_context.get_performance_metrics(
         sock.getsockname(), sock.getpeername(), conn.protocol, network_id=conn._performance_network_id(),
     )
