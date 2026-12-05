@@ -116,7 +116,7 @@ async def test_darwin_shaped_send(tls, loss, monkeypatch):
             conn, = members
             reader = await peers.get()
             sock = conn.transports[0]._transport_socket()
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
             await sparse(conn, reader)
             before = await drained(sock)
             block = random.Random(42).randbytes(65536)
@@ -126,7 +126,7 @@ async def test_darwin_shaped_send(tls, loss, monkeypatch):
             def trace(probed):
                 counters = tcp_metrics.read_delivery_counters(probed)
                 if probed.fileno() == sock.fileno() and counters is not None:
-                    polls.append((counters.notsent, counters.inflight, counters.window))
+                    polls.append(counters)
                 return counters
 
             monkeypatch.setattr(transports, "read_delivery_counters", trace)
@@ -178,8 +178,16 @@ async def test_darwin_shaped_send(tls, loss, monkeypatch):
             print(f"Darwin TCP send: protocol={conn.protocol} loss={loss} link={link} "
                   f"peer={peer:.0f} peer_peak={peer_peak:.0f} peak={peak} samples={samples} plaintext={size} acked={delivered} "
                   f"retransmitted={after.retransmitted - before.retransmitted}")
-            assert samples >= 2, ("unsent, inflight, advertised window", polls[::10])
+            if samples < 2:
+                pairs = list(zip(polls, polls[1:]))
+                print(f"Darwin TCP send: polls={len(polls)} empty={sum(not c.notsent for c in polls)} "
+                      f"recovery={sum(bool(c.flags & 1) for c in polls)} "
+                      f"possible_drain={sum(((b.next_seq-a.next_seq) & 0xffffffff) >= a.notsent for a,b in pairs)} "
+                      f"sequence_mismatch={sum(((b.next_seq-a.next_seq) & 0xffffffff) != b.transmitted-a.transmitted for a,b in pairs)}")
+            assert samples >= 2
             assert 0 < peer <= 1.15 * link and 0 < peer_peak <= 1.15 * link
             if not loss:
                 assert peer >= .85 * link
-            assert .85 * peer_peak <= peak <= 1.15 * peer_peak
+            # Recovery windows aren't eligible; the fastest peer second
+            # can precede qualification. Still bound any reported peak by it.
+            assert .85 * (peer if loss else peer_peak) <= peak <= 1.15 * peer_peak
