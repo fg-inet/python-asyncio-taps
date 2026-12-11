@@ -18,6 +18,18 @@ jobs:
         run: python -m pytest -q -W error tests/test_tls_sessions.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
+      - name: Verify native Darwin DNS with a measured default resolver
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/darwin-dns.log"
+          status=0
+          sh tests/interop/darwin_dns.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
+          sed -n -e 's/^Darwin DNS: /::notice title=Darwin DNS evidence::/p' "$log"
+          if [[ "$status" != 0 ]]; then
+            tail -30 "$log" | tr '\n' '|' | sed 's/^/::error title=Darwin DNS diagnostics::/'
+          fi
+          exit "$status"
       - name: Verify wildcard UDP loopback and missing-metadata controls
         shell: bash
         run: |

@@ -180,7 +180,8 @@ Cross-RFC status
        advisories, and automatic validated QUIC handover. Native Linux netlink
        and BSD routing-socket events drive policy refreshes. Policy-supplied
        DNS views are interface-bound on Linux and macOS. Linux also discovers
-       plain DNS views from systemd-resolved. Darwin resolver discovery, pooling, concurrent multipath,
+       plain DNS views from systemd-resolved and Darwin reads configd's
+       interface-scoped unicast resolver table. Pooling, concurrent multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -735,8 +736,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        fallback. Unconstrained system lookups expose no TTL to PyTAPS.
        For a required Linux path without an explicit view, systemd-resolved's
        per-link servers, domains and effective security policy are checked
-       before use. Discovery of Darwin views and scoped native DNS with DoT
-       or DNSSEC remain open.
+       before use. Darwin checks the interface-scoped resolver table on
+       discovery and revalidation, without borrowing the system default.
+       Managed DNS, per-app VPN views and scoped DNS with DoT or DNSSEC
+       remain open.
    * - Protocol gathering and filtering
      - ``partial``
      - Selection Properties filter mode-specific capability descriptions and
@@ -984,7 +987,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    socket marking nor a capacity profile guarantees priority at a router.
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
-   handshake tests before enabling them. Darwin DNS-view discovery,
+   handshake tests before enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,

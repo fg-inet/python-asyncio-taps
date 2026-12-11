@@ -11,7 +11,7 @@ import dns.exception
 import dns.nameserver
 import dns.resolver
 
-from . import resolved
+from . import darwin_dns, resolved
 from .transportProperties import PreferenceLevel
 from .utility import constrained_bindings, has_path_constraints, path_satisfies_constraints
 
@@ -69,20 +69,19 @@ async def resolver_view(owner, local, host):
     view, strict = _policy_view(owner, local)
     if view.servers is not None or not strict:
         return view
-    if sys.platform != "linux" or not view.interface:
+    provider = {"linux": resolved, "darwin": darwin_dns}.get(sys.platform)
+    if provider is None or not view.interface:
         raise OSError("No scoped DNS server for required path; system DNS is not permitted")
     ctx = owner.connection_context
     try:
-        link = await resolved.discover(view.interface)
+        link = await provider.discover(view.interface)
     except OSError:
         ctx.observe_link_dns(view.interface, None)
         raise
     if _policy_view(owner, local) != (view, strict):
         raise OSError("DNS network attachment changed during discovery")
     ctx.observe_link_dns(view.interface, link)
-    if not link.permits(host):
-        raise OSError("Name is outside the selected link's DNS routing domains")
-    return replace(view, servers=link.servers, epoch=ctx.dns_view_epoch(view.interface, view.pvd))
+    return replace(view, servers=link.servers_for(host), epoch=ctx.dns_view_epoch(view.interface, view.pvd))
 
 
 class _Socket(dns.asyncbackend.Socket):

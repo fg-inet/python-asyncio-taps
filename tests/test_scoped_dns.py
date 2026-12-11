@@ -63,9 +63,9 @@ class Authority(asyncio.DatagramProtocol):
 
 
 @asynccontextmanager
-async def authority(sock=None):
+async def authority(sock=None, *, factory=Authority):
     transport, server = await asyncio.get_running_loop().create_datagram_endpoint(
-        Authority, local_addr=None if sock else ("127.0.0.1", 0), sock=sock)
+        factory, local_addr=None if sock else ("127.0.0.1", 0), sock=sock)
     try:
         yield server
     finally:

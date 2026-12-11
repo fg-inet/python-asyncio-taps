@@ -23,6 +23,11 @@ class LinkDNS:
         return any(not suffix or name == suffix or name.endswith("." + suffix) for suffix in self.domains) or (
             self.default_route and not name.endswith(".local"))
 
+    def servers_for(self, host):
+        if not self.permits(host):
+            raise OSError("Name is outside the selected link's DNS routing domains")
+        return self.servers
+
 
 async def _call(path, interface, method, signature, arg):
     proc = await asyncio.create_subprocess_exec(

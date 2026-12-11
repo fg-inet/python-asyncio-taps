@@ -545,7 +545,12 @@ sets ``dnsServers``, PyTAPS reads that link's DNS servers and routing domains
 from systemd-resolved using ``busctl`` on the system bus. It never substitutes
 global or fallback servers. Discovery supports plain unicast DNS for qualified
 names; unavailable settings, DNS-over-TLS, or DNSSEC validation requirements
-are not silently downgraded. macOS still needs explicit scoped servers.
+are not silently downgraded. On macOS, PyTAPS reads the interface-scoped
+section of ``scutil --dns``, requiring both interface name and index to match.
+Only ordinary numeric unicast DNS endpoints qualify. The longest matching
+routing domain wins; search domains do not grant routing scope. Default,
+service-specific, ambiguous and unsupported entries are not substitutes.
+This is not a provider for managed encrypted DNS or per-app VPN policy.
 
 On Linux and macOS, both UDP queries and TCP retries for truncated replies
 are bound to the selected interface. Without a usable scoped resolver, a
