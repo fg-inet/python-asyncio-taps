@@ -24,10 +24,14 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(
     reason="requires disposable Darwin configd fixture")]
 
 
-class DefaultAuthority(Authority):
+class WireAuthority(Authority):
     def datagram_received(self, data, addr):
         query = dns.message.from_wire(data)
-        if str(query.question[0].name).lower().endswith(".split.test."):
+        question = query.question[0]
+        name = str(question.name).lower()
+        # Publishing a resolver also triggers mDNSResponder's own DNS-SD PTR
+        # and resolver.arpa SVCB discovery. Neither is an application lookup.
+        if name.endswith(".split.test.") and not (question.rdtype.name == "PTR" and "._dns-sd._udp." in name):
             return super().datagram_received(data, addr)
         # Never point unrelated runner traffic at a synthetic address.
         reply = dns.message.make_response(query)
@@ -43,7 +47,7 @@ async def tunnel_authorities():
     os.set_blocking(fd, False)
     family = struct.pack("!I", socket.AF_INET)
     client, peer = (socket.inet_aton(s) for s in ("192.0.2.249", "192.0.2.250"))
-    servers = {15353: Authority(), 15354: Authority()}
+    servers = {15353: WireAuthority(), 15354: WireAuthority()}
 
     def sendto(wire, ports):
         src, dst = ports
@@ -112,7 +116,7 @@ async def test_native_vpn_dns_lifecycle():
     vpn_key = f"State:/Network/Service/{vpn_id}/DNS"
     interface = os.environ["PYTAPS_DARWIN_DNS_IF"]
     address = "192.0.2.250"
-    async with authority(factory=DefaultAuthority) as public, tunnel_authorities() as (vpn, new):
+    async with authority(factory=WireAuthority) as public, tunnel_authorities() as (vpn, new):
         vpn.ipv4, new.ipv4 = "203.0.113.41", "203.0.113.42"
         await publish(os.environ["PYTAPS_DARWIN_DNS_PRIMARY"], public.server)
         # Wait for configd publication, not an arbitrary settling delay.
