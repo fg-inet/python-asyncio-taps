@@ -11,8 +11,8 @@ test -n "$primary"
 vpn=$(/usr/bin/uuidgen)
 key=Setup:/Network/Service/$primary/DNS
 backup=State:/PyTAPS/$vpn/PrimaryDNS
-alias_ip=192.0.2.253
-if /sbin/ifconfig lo0 | grep -Fq "inet $alias_ip "; then exit 1; fi
+nic=
+peer=
 had_dns=false
 if printf 'show %s\n' "$key" | "$sc" | grep -q '<dictionary>'; then
     printf 'get %s\nset %s\n' "$key" "$backup" | sudo -n "$sc"
@@ -25,13 +25,20 @@ cleanup() {
     else
         printf 'remove %s\n' "$key"
     fi | sudo -n "$sc"
-    printf 'remove State:/Network/Service/%s/DNS\nremove State:/Network/Service/%s/IPv4\n' "$vpn" "$vpn" | sudo -n "$sc"
-    sudo -n /sbin/ifconfig lo0 -alias "$alias_ip"
+    printf 'remove State:/Network/Service/%s/DNS\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s\n' "$vpn" "$vpn" "$vpn" | sudo -n "$sc"
+    if [ -n "$nic" ]; then sudo -n /sbin/ifconfig "$nic" destroy; fi
+    if [ -n "$peer" ]; then sudo -n /sbin/ifconfig "$peer" destroy; fi
 }
-sudo -n /sbin/ifconfig lo0 alias "$alias_ip" 255.255.255.255
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-printf 'd.init\nd.add InterfaceName lo0\nd.add Addresses * %s\nd.add SubnetMasks * 255.255.255.255\nset State:/Network/Service/%s/IPv4\n' \
-    "$alias_ip" "$vpn" | sudo -n "$sc"
-PYTAPS_DARWIN_DNS_PRIMARY="$key" PYTAPS_DARWIN_DNS_VPN="$vpn" \
+nic=$(sudo -n /sbin/ifconfig feth create)
+peer=$(sudo -n /sbin/ifconfig feth create)
+sudo -n /sbin/ifconfig "$nic" peer "$peer"
+sudo -n /sbin/ifconfig "$nic" inet 192.0.2.249/30 up
+sudo -n /sbin/ifconfig "$peer" inet 192.0.2.250/30 up
+# Configd requires a routable service to publish scoped DNS. Keep its
+# default route scoped to the virtual link, never the runner's primary path.
+printf 'd.init\nd.add PrimaryRank Scoped\nset State:/Network/Service/%s\nd.init\nd.add InterfaceName %s\nd.add Addresses * 192.0.2.249\nd.add SubnetMasks * 255.255.255.252\nd.add Router 192.0.2.250\nset State:/Network/Service/%s/IPv4\n' \
+    "$vpn" "$nic" "$vpn" | sudo -n "$sc"
+PYTAPS_DARWIN_DNS_PRIMARY="$key" PYTAPS_DARWIN_DNS_VPN="$vpn" PYTAPS_DARWIN_DNS_IF="$nic" \
     "$python" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_darwin_dns_wire.py

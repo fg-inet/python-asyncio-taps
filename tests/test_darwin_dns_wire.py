@@ -8,7 +8,7 @@ import sys
 import dns.message
 import dns.rcode
 import pytest
-from test_scoped_dns import HOST, Authority, attachment, authority, leaves, template
+from test_scoped_dns import HOST, Authority, authority, leaves, template
 
 import pytaps as taps
 from pytaps import darwin_dns
@@ -41,27 +41,34 @@ async def publish(key, server, service=None):
     commands = (f"d.init\nd.add ServerAddresses * {server['address']}\n"
                 f"d.add ServerPort # {server['port']}\n")
     if service:
-        commands += f"d.add InterfaceName lo0\nd.add ConfirmedServiceID {service}\nd.add SupplementalMatchDomains * split.test\n"
+        commands += (f"d.add InterfaceName {os.environ['PYTAPS_DARWIN_DNS_IF']}\nd.add ConfirmedServiceID {service}\n"
+                     "d.add SupplementalMatchDomains * split.test\n")
     await scutil(commands + f"set {key}\n")
 
 
 async def wait_scoped(expected):
-    async with asyncio.timeout(8):
-        while True:
-            try:
-                settings = await darwin_dns.discover("lo0")
-                servers = settings.servers_for(HOST)
-            except OSError:
-                servers = ()
-            if servers == expected:
-                return
-            await asyncio.sleep(.05)
+    interface = os.environ["PYTAPS_DARWIN_DNS_IF"]
+    end = asyncio.get_running_loop().time() + 8
+    while asyncio.get_running_loop().time() < end:
+        try:
+            settings = await darwin_dns.discover(interface)
+            servers = settings.servers_for(HOST)
+        except OSError as error:
+            servers, reason = (), str(error)
+        else:
+            reason = str(servers)
+        if servers == expected:
+            return
+        await asyncio.sleep(.05)
+    table = subprocess.check_output(["/usr/sbin/scutil", "--dns"], text=True).partition("(for scoped queries)")[2]
+    pytest.fail(f"{interface}: expected {expected}, got {reason}; scoped table: {table.splitlines()}")
 
 
 async def test_native_vpn_dns_lifecycle():
     vpn_id = os.environ["PYTAPS_DARWIN_DNS_VPN"]
     vpn_key = f"State:/Network/Service/{vpn_id}/DNS"
-    address = "192.0.2.253"
+    interface = os.environ["PYTAPS_DARWIN_DNS_IF"]
+    address = "192.0.2.250"
     def vpn_socket():
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind((address, 0))
@@ -85,13 +92,14 @@ async def test_native_vpn_dns_lifecycle():
         public.queries.clear()
         await publish(vpn_key, vpn.server, vpn_id)
         await wait_scoped(((address, vpn.server["port"]),))
-        attachment(pre, "same-network", None)
+        pre.connection_context.apply_system_policy({"interfaces": {
+            interface: {"addresses": ["192.0.2.249"], "networkId": "same-network", "pvdId": "vpn"}}})
         pre.transport_properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
         first, = await leaves(pre)
         assert first.remote_address == vpn.ipv4
         assert (await leaves(pre))[0].resolution_source == "cache" and len(vpn.queries) == 1
 
-        path = taps.LocalEndpoint().with_address(address).with_interface("lo0")
+        path = taps.LocalEndpoint().with_address("192.0.2.249").with_interface(interface)
         vpn.hold = True
         vpn.arrived.clear()
         pending = asyncio.create_task(lookup(pre, path, "late.split.test", 80, "tcp", socket.AF_INET))
