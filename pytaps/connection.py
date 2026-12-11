@@ -2320,7 +2320,7 @@ class Connection:
             udp_multicast=candidate_remote.has_multicast_address if candidate.protocol == "udp" else None,
         )
         candidate_local = self._candidate_local_address(candidate)
-        if candidate.dns_view is not None and candidate.dns_view != resolver_view(self, candidate_local):
+        if candidate.dns_view is not None and candidate.dns_view != await resolver_view(self, candidate_local, candidate_remote.host_name):
             raise OSError("DNS network attachment changed before candidate attempt")
         if not path_satisfies_constraints(candidate_local, self.transport_properties, self.connection_context):
             raise ValueError("Candidate no longer satisfies the required path constraints")

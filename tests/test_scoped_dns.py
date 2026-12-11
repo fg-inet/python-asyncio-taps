@@ -236,3 +236,66 @@ async def test_two_network_dns_views_on_wire(monkeypatch):
         pre.remote_endpoint.with_hostname("another.split.test")
         assert not await leaves(pre)
         assert len(public.queries) == 1 and len(vpn.queries) == 3
+
+
+@pytest.mark.skipif(not os.getenv("PYTAPS_DNS_NEXT_FD"), reason="requires private Linux systemd-resolved and two veths")
+async def test_resolved_vpn_on_wire(monkeypatch):
+    fds = [*os.environ["PYTAPS_DNS_FDS"].split(","), os.environ["PYTAPS_DNS_NEXT_FD"]]
+    sockets = [socket.fromfd(int(fd), socket.AF_INET, socket.SOCK_DGRAM) for fd in fds]
+
+    def change(action):
+        with open("/run/change-vpn", "w") as command:
+            print(action, file=command)
+        with open("/run/changed-vpn") as reply:
+            assert reply.readline().strip() == "ok"
+
+    async with authority(sockets[0]) as public, authority(sockets[1]) as vpn, authority(sockets[2]) as new:
+        vpn.ipv4, new.ipv4 = "203.0.113.41", "203.0.113.42"
+        pre = template()
+        pre.connection_context.apply_system_policy({"interfaces": {
+            "rx1": {"addresses": ["192.0.2.1"], "pvdId": "public"},
+            "rx2": {"addresses": ["198.51.100.1"], "pvdId": "vpn", "networkId": "unchanged"},
+        }})
+        def forbidden(*args, **kwargs):
+            pytest.fail("Required lookup invoked system DNS")
+        monkeypatch.setattr(pre.loop, "getaddrinfo", forbidden)
+        pre.transport_properties.add_pvd_preference("public", taps.PreferenceLevel.REQUIRE)
+        assert (await leaves(pre))[0].remote_address == public.ipv4
+        pre.transport_properties = taps.TransportProperties()
+        pre.transport_properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
+        public.queries.clear()
+        leaf, = await leaves(pre)
+        assert leaf.remote_address == vpn.ipv4
+        assert (await leaves(pre))[0].resolution_source == "cache"
+        assert not public.queries and len(vpn.queries) == 1
+
+        path = taps.LocalEndpoint().with_address("198.51.100.1").with_interface("rx2")
+        vpn.hold = True
+        vpn.arrived.clear()
+        pending = asyncio.create_task(lookup(pre, path, "late.split.test", 80, "tcp", socket.AF_INET))
+        try:
+            await asyncio.wait_for(vpn.arrived.wait(), 5)
+            await asyncio.to_thread(change, "switch")
+            fresh, = await leaves(pre)
+            assert fresh.remote_address == new.ipv4 and fresh.resolution_source == "dns"
+            vpn.transport.sendto(*vpn.pending)
+            with pytest.raises(OSError, match="changed"):
+                await pending
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        conn = taps.Connection(pre)
+        try:
+            with pytest.raises(OSError, match="changed"):
+                await conn._open_candidate(leaf)
+        finally:
+            conn._fail_initiate(RuntimeError("test cleanup"))
+
+        new.hold = True
+        with pytest.raises(OSError):
+            await lookup(pre, path, "timeout.split.test", 80, "tcp", socket.AF_INET)
+        assert any(q[1] == "timeout.split.test." for q in new.queries)
+        await asyncio.to_thread(change, "remove")
+        assert not await leaves(pre)  # even a still-valid cached VPN answer is forbidden
+        assert not public.queries
+        print("Resolved DNS: split views, same-interface change, late reply, timeout and removal; public fallback queries=0")

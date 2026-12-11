@@ -179,8 +179,8 @@ Cross-RFC status
        future path gathering, live Listener bindings, active-Connection
        advisories, and automatic validated QUIC handover. Native Linux netlink
        and BSD routing-socket events drive policy refreshes. Policy-supplied
-       DNS views are interface-bound on Linux and macOS. Native resolver-view
-       discovery, pooling, concurrent multipath,
+       DNS views are interface-bound on Linux and macOS. Linux also discovers
+       plain DNS views from systemd-resolved. Darwin resolver discovery, pooling, concurrent multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -733,7 +733,10 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        TTLs apply per record family and attachment; an attachment change
        discards stale results. A hard DNS path constraint has no system
        fallback. Unconstrained system lookups expose no TTL to PyTAPS.
-       Native discovery of per-network resolver settings remains open.
+       For a required Linux path without an explicit view, systemd-resolved's
+       per-link servers, domains and effective security policy are checked
+       before use. Discovery of Darwin views and scoped native DNS with DoT
+       or DNSSEC remain open.
    * - Protocol gathering and filtering
      - ``partial``
      - Selection Properties filter mode-specific capability descriptions and
@@ -981,7 +984,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    socket marking nor a capacity profile guarantees priority at a router.
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
-   handshake tests before enabling them. Native DNS-view discovery,
+   handshake tests before enabling them. Darwin DNS-view discovery,
    TLS/TCP server ticket-key management, pooling and
    concurrent multipath are separate projects; ordinary QUIC clone reuse
    and validated handover are not substitutes for them. Missing MPTCP,

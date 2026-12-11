@@ -32,6 +32,7 @@ class ConnectionContext:
         self.path_cache = {}
         self.resolution_cache = OrderedDict()
         self._dns_epochs = {}
+        self._link_dns = {}
         self.event_counters = {}
         self.recent_events = []
         self.template_creations = 0
@@ -1713,6 +1714,12 @@ class ConnectionContext:
     def dns_view_epoch(self, interface, pvd):
         return (self._dns_epochs.get(("interface", interface), 0), self._dns_epochs.get(("pvd", pvd), 0))
 
+    def observe_link_dns(self, interface, settings):
+        if self._link_dns.get(interface) != settings:
+            if interface in self._link_dns:
+                self._invalidate_dns({interface}, set())
+            self._link_dns[interface] = settings
+
     def record_resolution(self, key, addresses, *, ttl=None, duration=0, error=None):
         view, host, protocol, family = key
         if error is None:
@@ -1921,7 +1928,7 @@ class ConnectionContext:
         for name in (
             "protocol_policy", "interface_policy", "pvd_policy", "address_family_policy",
             "system_policy_source", "system_policy_generation", "system_policy_updated_at",
-            "_dns_epochs",
+            "_dns_epochs", "_link_dns",
         ):
             setattr(isolated, name, deepcopy(getattr(self, name)))
         return isolated

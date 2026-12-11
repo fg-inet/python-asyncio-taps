@@ -92,7 +92,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          sh tests/interop/wildcard_udp.sh "$(command -v python)" 2>&1 | tee "$RUNNER_TEMP/udp-paths.log"
+          sh tests/interop/wildcard_udp.sh "$(command -v python)" --resolved 2>&1 | tee "$RUNNER_TEMP/udp-paths.log"
       - name: Report wildcard UDP path evidence
         if: always() && matrix.python-version == '3.14'
         shell: bash
@@ -100,6 +100,7 @@ jobs:
           log="$RUNNER_TEMP/udp-paths.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^Wildcard UDP: /::notice title=Wildcard UDP path::/p' \
+                   -e 's/^Resolved DNS: /::notice title=Scoped DNS evidence::/p' \
                    -e 's/^E  *\(.*\)/::notice title=Wildcard UDP assertion::\1/p' \
                    -e 's/^FAILED /::error title=Wildcard UDP regression::/p' "$log"
             if [[ "${{ job.status }}" == failure ]]; then

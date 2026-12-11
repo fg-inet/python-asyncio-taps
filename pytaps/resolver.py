@@ -3,7 +3,7 @@ import asyncio
 import ipaddress
 import socket
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import dns.asyncbackend
 import dns.asyncresolver
@@ -11,6 +11,7 @@ import dns.exception
 import dns.nameserver
 import dns.resolver
 
+from . import resolved
 from .transportProperties import PreferenceLevel
 from .utility import constrained_bindings, has_path_constraints, path_satisfies_constraints
 
@@ -42,7 +43,7 @@ def _servers(entries):
     return tuple(values)
 
 
-def resolver_view(owner, local):
+def _policy_view(owner, local):
     ctx = owner.connection_context
     props = owner.transport_properties
     interface = (local.interface or ctx.get_interface_for_address(local.address)) if local else None
@@ -59,11 +60,29 @@ def resolver_view(owner, local):
         servers = _servers(policy.get("dnsServers", domain.get("dnsServers")))
         if not servers or not interface:
             raise OSError("No usable scoped DNS server")
-    elif strict:
-        raise OSError("No scoped DNS server for required path; system DNS is not permitted")
     else:
         servers = None
-    return View(interface, ctx.get_network_id(interface), pvd, servers, ctx.dns_view_epoch(interface, pvd))
+    return View(interface, ctx.get_network_id(interface), pvd, servers, ctx.dns_view_epoch(interface, pvd)), strict
+
+
+async def resolver_view(owner, local, host):
+    view, strict = _policy_view(owner, local)
+    if view.servers is not None or not strict:
+        return view
+    if sys.platform != "linux" or not view.interface:
+        raise OSError("No scoped DNS server for required path; system DNS is not permitted")
+    ctx = owner.connection_context
+    try:
+        link = await resolved.discover(view.interface)
+    except OSError:
+        ctx.observe_link_dns(view.interface, None)
+        raise
+    if _policy_view(owner, local) != (view, strict):
+        raise OSError("DNS network attachment changed during discovery")
+    ctx.observe_link_dns(view.interface, link)
+    if not link.permits(host):
+        raise OSError("Name is outside the selected link's DNS routing domains")
+    return replace(view, servers=link.servers, epoch=ctx.dns_view_epoch(view.interface, view.pvd))
 
 
 class _Socket(dns.asyncbackend.Socket):
@@ -107,7 +126,7 @@ class _BoundDNS(dns.asyncbackend.Backend):
 
     async def make_socket(self, af, socktype, proto=0, source=None, destination=None,
                           timeout=None, ssl_context=None, server_hostname=None):
-        self.check_view()
+        await self.check_view()
         loop = asyncio.get_running_loop()
         sock = socket.socket(af, socktype, proto)
         try:
@@ -123,7 +142,7 @@ class _BoundDNS(dns.asyncbackend.Backend):
             if source:
                 sock.bind(source)
             await asyncio.wait_for(loop.sock_connect(sock, destination), timeout)
-            self.check_view()
+            await self.check_view()
             return _Socket(sock, loop)
         except BaseException:
             sock.close()
@@ -132,10 +151,10 @@ class _BoundDNS(dns.asyncbackend.Backend):
 
 async def lookup(owner, local, host, port, protocol, family=socket.AF_UNSPEC):
     ctx = owner.connection_context
-    view = resolver_view(owner, local)
+    view = await resolver_view(owner, local, host)
 
-    def check_view():
-        if view != resolver_view(owner, local):
+    async def check_view():
+        if view != await resolver_view(owner, local, host):
             raise OSError("DNS network attachment changed during resolution")
 
     if view.servers is None:
@@ -148,7 +167,7 @@ async def lookup(owner, local, host, port, protocol, family=socket.AF_UNSPEC):
         except OSError as error:
             ctx.record_resolution(key, [], duration=owner.loop.time() - start, error=error)
             raise
-        check_view()
+        await check_view()
         # getaddrinfo includes OS hosts/search policy, but exposes no TTL.
         rows = list(dict.fromkeys((f, sa[0]) for f, _, _, _, sa in infos if f in (socket.AF_INET, socket.AF_INET6)))
         ctx.record_resolution(key, rows, duration=owner.loop.time() - start)
@@ -170,14 +189,14 @@ async def lookup(owner, local, host, port, protocol, family=socket.AF_UNSPEC):
         except (dns.exception.DNSException, OSError) as error:
             ctx.record_resolution(key, [], duration=owner.loop.time() - start, error=error)
             raise
-        check_view()
+        await check_view()
         addresses = [(af, item.address) for item in answer]
         ctx.record_resolution(key, addresses, ttl=answer.chaining_result.minimum_ttl, duration=owner.loop.time() - start)
         return addresses, "dns"
 
     families = (socket.AF_INET6, socket.AF_INET) if family == socket.AF_UNSPEC else (family,)
     results = await asyncio.gather(*(query(af) for af in families), return_exceptions=True)
-    check_view()
+    await check_view()
     addresses = []
     source = "cache"
     for result in results:

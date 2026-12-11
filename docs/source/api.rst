@@ -540,7 +540,12 @@ Use the actual interface, attachment identity and addresses from your policy
 provider. A server may also be specified as ``{"address": "10.8.0.53", "port": 53}``.
 Interface settings override the PvD's list. An empty list disables lookup on
 that view. Only numeric servers are accepted; a resolver never needs public
-DNS to bootstrap itself. PyTAPS does not automatically discover VPN servers.
+DNS to bootstrap itself. On Linux, if a path is required and neither level
+sets ``dnsServers``, PyTAPS reads that link's DNS servers and routing domains
+from systemd-resolved using ``busctl`` on the system bus. It never substitutes
+global or fallback servers. Discovery supports plain unicast DNS for qualified
+names; unavailable settings, DNS-over-TLS, or DNSSEC validation requirements
+are not silently downgraded. macOS still needs explicit scoped servers.
 
 On Linux and macOS, both UDP queries and TCP retries for truncated replies
 are bound to the selected interface. Without a usable scoped resolver, a
