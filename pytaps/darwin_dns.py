@@ -53,10 +53,10 @@ def parse_scoped(snapshot, interface, index):
             for key, value in fields.items():
                 if not re.fullmatch(r"nameserver\[\d+\]", key):
                     continue
-                address, _, zone = value.partition("%")
+                address, separator, zone = value.partition("%")
                 ip = ipaddress.ip_address(address)
                 if (ip.is_unspecified or ip.is_multicast or ip.is_loopback or getattr(ip, "ipv4_mapped", None)
-                        or zone and zone not in (interface, str(index))):
+                        or separator and not (ip.version == 6 and ip.is_link_local and zone in (interface, str(index)))):
                     raise ValueError("unusable server")
                 servers.append((value if zone else str(ip), port))
             domain = fields.get("domain", "").rstrip(".").lower()

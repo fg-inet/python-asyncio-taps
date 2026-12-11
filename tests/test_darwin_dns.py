@@ -23,7 +23,8 @@ def test_darwin_uses_only_matching_interface_scoped_resolvers():
 
 @pytest.mark.parametrize("records", [
     "", record("192.0.2.1", index="7 (other)"), record("192.0.2.1", index="9 (utun2)"),
-    record("127.0.0.1"), record("fe80::1%en0"), record("192.0.2.1", flags="Supplemental"),
+    record("127.0.0.1"), record("fe80::1%en0"), record("192.0.2.1%utun2"), record("fe80::1%"),
+    record("192.0.2.1", flags="Supplemental"),
     record("192.0.2.1") + "  options : mdns\n", record("192.0.2.1") + record("198.51.100.2"),
 ])
 def test_darwin_never_borrows_a_default_or_ambiguous_view(records):

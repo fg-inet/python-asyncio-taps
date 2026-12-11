@@ -2,8 +2,11 @@
 import asyncio
 import os
 import socket
+import struct
 import subprocess
 import sys
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import dns.message
 import dns.rcode
@@ -30,6 +33,46 @@ class DefaultAuthority(Authority):
         reply = dns.message.make_response(query)
         reply.set_rcode(dns.rcode.REFUSED)
         self.transport.sendto(reply.to_wire(), addr)
+
+
+@asynccontextmanager
+async def tunnel_authorities():
+    # Consume only IPv4 DNS from our fixed client to our two test ports.
+    # Returning a reply to utun injects it on the same interface as the query.
+    fd = int(os.environ["PYTAPS_DNS_TUN"])
+    os.set_blocking(fd, False)
+    family = struct.pack("!I", socket.AF_INET)
+    client, peer = (socket.inet_aton(s) for s in ("192.0.2.249", "192.0.2.250"))
+    servers = {15353: Authority(), 15354: Authority()}
+
+    def sendto(wire, ports):
+        src, dst = ports
+        udp = struct.pack("!HHHH", dst, src, 8 + len(wire), 0) + wire
+        header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, peer, client)
+        total = sum(struct.unpack("!10H", header))
+        checksum = ~((total & 0xffff) + (total >> 16)) & 0xffff
+        os.write(fd, family + header[:10] + struct.pack("!H", checksum) + header[12:] + udp)
+
+    def read():
+        packet = os.read(fd, 65536)
+        ip = packet[4:]
+        if packet[:4] != family or len(ip) < 28 or ip[9] != 17 or ip[12:20] != client + peer:
+            return
+        offset = (ip[0] & 15) * 4
+        src, dst, length, _ = struct.unpack_from("!4H", ip, offset)
+        if dst in servers:
+            servers[dst].datagram_received(ip[offset+8:offset+length], (src, dst))
+
+    for port, server in servers.items():
+        server.server = {"address": "192.0.2.250", "port": port}
+        server.transport = SimpleNamespace(sendto=sendto)
+    loop = asyncio.get_running_loop()
+    loop.add_reader(fd, read)
+    try:
+        yield servers.values()
+    finally:
+        loop.remove_reader(fd)
+        os.close(fd)
 
 
 async def scutil(commands):
@@ -69,12 +112,7 @@ async def test_native_vpn_dns_lifecycle():
     vpn_key = f"State:/Network/Service/{vpn_id}/DNS"
     interface = os.environ["PYTAPS_DARWIN_DNS_IF"]
     address = "192.0.2.250"
-    def vpn_socket():
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind((address, 0))
-        return sock
-
-    async with authority(factory=DefaultAuthority) as public, authority(vpn_socket()) as vpn, authority(vpn_socket()) as new:
+    async with authority(factory=DefaultAuthority) as public, tunnel_authorities() as (vpn, new):
         vpn.ipv4, new.ipv4 = "203.0.113.41", "203.0.113.42"
         await publish(os.environ["PYTAPS_DARWIN_DNS_PRIMARY"], public.server)
         # Wait for configd publication, not an arbitrary settling delay.
@@ -95,11 +133,13 @@ async def test_native_vpn_dns_lifecycle():
         pre.connection_context.apply_system_policy({"interfaces": {
             interface: {"addresses": ["192.0.2.249"], "networkId": "same-network", "pvdId": "vpn"}}})
         pre.transport_properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
+        path = taps.LocalEndpoint().with_address("192.0.2.249").with_interface(interface)
+        rows, _, _ = await lookup(pre, path, HOST, 80, "tcp", socket.AF_INET)
+        assert rows == [(socket.AF_INET, vpn.ipv4)]
         first, = await leaves(pre)
         assert first.remote_address == vpn.ipv4
         assert (await leaves(pre))[0].resolution_source == "cache" and len(vpn.queries) == 1
 
-        path = taps.LocalEndpoint().with_address("192.0.2.249").with_interface(interface)
         vpn.hold = True
         vpn.arrived.clear()
         pending = asyncio.create_task(lookup(pre, path, "late.split.test", 80, "tcp", socket.AF_INET))

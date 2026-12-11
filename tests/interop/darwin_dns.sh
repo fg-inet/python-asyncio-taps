@@ -11,8 +11,6 @@ test -n "$primary"
 vpn=$(/usr/bin/uuidgen)
 key=Setup:/Network/Service/$primary/DNS
 backup=State:/PyTAPS/$vpn/PrimaryDNS
-nic=
-peer=
 had_dns=false
 if printf 'show %s\n' "$key" | "$sc" | grep -q '<dictionary>'; then
     printf 'get %s\nset %s\n' "$key" "$backup" | sudo -n "$sc"
@@ -26,19 +24,36 @@ cleanup() {
         printf 'remove %s\n' "$key"
     fi | sudo -n "$sc"
     printf 'remove State:/Network/Service/%s/DNS\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s\n' "$vpn" "$vpn" "$vpn" | sudo -n "$sc"
-    if [ -n "$nic" ]; then sudo -n /sbin/ifconfig "$nic" destroy; fi
-    if [ -n "$peer" ]; then sudo -n /sbin/ifconfig "$peer" destroy; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-nic=$(sudo -n /sbin/ifconfig feth create)
-peer=$(sudo -n /sbin/ifconfig feth create)
-sudo -n /sbin/ifconfig "$nic" peer "$peer"
-sudo -n /sbin/ifconfig "$nic" inet 192.0.2.249/30 up
-sudo -n /sbin/ifconfig "$peer" inet 192.0.2.250/30 up
-# Configd requires a routable service to publish scoped DNS. Keep its
-# default route scoped to the virtual link, never the runner's primary path.
-printf 'd.init\nd.add PrimaryRank Scoped\nset State:/Network/Service/%s\nd.init\nd.add InterfaceName %s\nd.add Addresses * 192.0.2.249\nd.add SubnetMasks * 255.255.255.252\nd.add Router 192.0.2.250\nset State:/Network/Service/%s/IPv4\n' \
-    "$vpn" "$nic" "$vpn" | sudo -n "$sc"
-PYTAPS_DARWIN_DNS_PRIMARY="$key" PYTAPS_DARWIN_DNS_VPN="$vpn" PYTAPS_DARWIN_DNS_IF="$nic" \
-    "$python" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_darwin_dns_wire.py
+# A utun far end has its own packet queue, unlike an address also owned by
+# the local TCP/IP stack. Only open the device and configure its route as root.
+sudo -n /usr/bin/python3 -I -S - "$python" "$key" "$vpn" "$(id -u)" "$(id -g)" "$HOME" <<'TUNNEL'
+import os
+import pwd
+import socket
+import subprocess
+import sys
+
+python, primary, service, uid, gid, home = sys.argv[1:]
+tun = socket.socket(socket.AF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
+tun.connect("com.apple.net.utun_control")
+nic = tun.getsockopt(socket.SYSPROTO_CONTROL, 2, 64).split(b"\0")[0].decode()
+subprocess.run(["/sbin/ifconfig", nic, "inet", "192.0.2.249", "192.0.2.250", "up"], check=True)
+subprocess.run(["/usr/sbin/scutil"], input=(
+    f"d.init\nd.add PrimaryRank Scoped\nset State:/Network/Service/{service}\n"
+    f"d.init\nd.add InterfaceName {nic}\nd.add Addresses * 192.0.2.249\nd.add DestAddresses * 192.0.2.250\n"
+    f"d.add Router 192.0.2.250\nset State:/Network/Service/{service}/IPv4\n"), text=True, check=True)
+tun.set_inheritable(True)
+user = pwd.getpwuid(int(uid)).pw_name
+os.initgroups(user, int(gid))
+os.setgid(int(gid))
+os.setuid(int(uid))
+assert os.getuid() != 0
+os.environ.update(HOME=home, USER=user, LOGNAME=user, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                  PYTAPS_DARWIN_DNS_PRIMARY=primary, PYTAPS_DARWIN_DNS_VPN=service,
+                  PYTAPS_DARWIN_DNS_IF=nic, PYTAPS_DNS_TUN=str(tun.fileno()))
+os.execv(python, [python, "-m", "pytest", "-q", "-rfP", "--tb=short", "--show-capture=stdout",
+                  "-W", "error", "tests/test_darwin_dns_wire.py"])
+TUNNEL
