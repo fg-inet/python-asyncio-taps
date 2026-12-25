@@ -128,17 +128,27 @@ jobs:
           set -o pipefail
           sh tests/interop/tcp_throughput.sh "$(command -v python)" | tee "$RUNNER_TEMP/throughput.log"
 
-      - name: Report throughput controls
+      # The TCP measurements alone can exhaust a step's annotation budget.
+      - name: Report TCP measurements
+        if: always() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/throughput.log"
+          if [[ -f "$log" ]]; then
+            sed -n -e 's/^TCP send: /::notice title=TCP sender qualification::/p' \
+                   -e 's/^TCP receive: /::notice title=TCP receiver goodput::/p' "$log"
+          fi
+
+      - name: Report QUIC measurements and throughput controls
         if: always() && matrix.python-version == '3.14'
         shell: bash
         run: |
           log="$RUNNER_TEMP/throughput.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^QUIC receive: /::notice title=QUIC receiver goodput::/p' \
-                   -e 's/^TCP send: /::notice title=TCP sender qualification::/p' \
-                   -e 's/^TCP receive: /::notice title=TCP receiver goodput::/p' \
                    -e 's/^FAILED tests\//::error title=Throughput regression::tests\//p' \
-                   -e 's/^E  *\(.*\)/::notice title=Throughput assertion::\1/p' \
+                   -e 's/^E  *\(.*\)/::warning title=Throughput assertion::\1/p' \
+                   -e 's|^\(tests/test_group_bandwidth.py:[0-9][0-9]*:.*\)|::warning title=Throughput failure location::\1|p' \
                    -e 's/^Control: /::notice title=Kernel control::/p' "$log"
           fi
 
