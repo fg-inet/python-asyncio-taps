@@ -2845,13 +2845,16 @@ class QuicAssociationManager:
 
     def apply_keep_alive(self, transport):
         default = QUIC_DEFAULT_KEEP_ALIVE
-        remote_idle = getattr(self.protocol._quic, "_remote_max_idle_timeout", None)
+        # A buffered Receive can outlive the provider and still have its
+        # rate limit changed. Do not require a live QUIC protocol here.
+        quic = getattr(self.protocol, "_quic", None)
+        remote_idle = getattr(quic, "_remote_max_idle_timeout", None)
         if remote_idle:
             default = min(default, remote_idle / 2)
         interval, disabled = _keep_alive_interval(transport.connection.transport_properties, default)
         for prop in ("keepAlive", "keepAliveTimeout"):
             transport._record_property_effect(prop, disabled or "applied:QUIC_PING")
-        if interval == self._keep_alive_interval or self._closing or self._terminated:
+        if quic is None or interval == self._keep_alive_interval or self._closing or self._terminated:
             return
         self._stop_keep_alive()
         if interval is not None:

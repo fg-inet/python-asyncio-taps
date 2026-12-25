@@ -939,11 +939,12 @@ async def test_quic_listener_datagram_receive_budget_and_impossible_message(fram
 
 
 def _wire_pings(log):
+    # aioquic's qlog event namespace changed from transport to quic.
     return [
         event["time"]
         for trace in log.to_dict()["traces"]
-        for event in trace["events"] if event["name"] == "transport:packet_received"
-        for frame in event["data"]["frames"] if frame["frame_type"] == "ping"
+        for event in trace["events"] if event["name"] in {"transport:packet_received", "quic:packet_received"}
+        for frame in event["data"].get("frames", ()) if frame["frame_type"] == "ping"
     ]
 
 
