@@ -368,7 +368,7 @@ CONNECTION_PROPERTY_SUPPORT = {
         "connTimeout": "enforced",
         "keepAliveTimeout": "enforced",
         "connScheduler": "sender-side",
-        "connCapacityProfile": "advisory",
+        "connCapacityProfile": "advisory:dscp",
         "multipathPolicy": "handover-only",
         "minSendRate": "advisory",
         "minRecvRate": "advisory",

@@ -718,6 +718,25 @@ On ordinary UDP, ``msgCapacityProfile`` overrides the connection's DSCP
 for that datagram only, including on a shared Listener socket. The marking
 is observable by the receiver on loopback; a network may change or ignore it.
 
+On QUIC, set ``connCapacityProfile`` before establishment to mark the handshake,
+or change it on any stream or DATAGRAM channel to mark subsequent packets
+on the entire association. For example::
+
+    stream.set_property("connCapacityProfile", "Low Latency/Interactive")
+    clone = await stream.clone()
+    clone.default_property("connCapacityProfile")  # Restore Default for both.
+
+The mapping is Default (0), Scavenger (1), Capacity-Seeking (10),
+Low Latency/Non-Interactive (18), Constant-Rate Streaming (26), and
+Low Latency/Interactive (34). PyTAPS preserves the ECN bits. Each peer on
+a shared Listener has its own outbound profile. A QUIC packet may contain
+frames from several Connections, so ``msgCapacityProfile`` is advisory and
+does not override that packet's marking. Check
+``connection.get_property("propertyEffects")["connCapacityProfile"]``
+for the socket or per-packet setting, or ``unsupported``. If marking is
+unavailable, delivery can still proceed. A marking does not guarantee
+priority at a router.
+
 TCP, TLS/TCP and QUIC streams without custom Framers enforce ``maxSendRate`` before
 handing payload to the transport. For example,
 ``connection.set_property("maxSendRate", 8192)`` admits at most 1024
@@ -931,8 +950,8 @@ explicit interval does not change the negotiated QUIC idle timeout; choose
 an interval short enough to precede it. Ordinary UDP does not send probes.
 
 TCP local reliable-delivery timeout requests use operating-system socket
-options where available. Capacity profiles map to the RFC-recommended
-DSCP classes on ordinary TCP and UDP sockets. Priority, minimum-rate, sender
+options where available. Capacity profiles map to DSCP classes on ordinary
+TCP, TLS/TCP and UDP sockets and on QUIC associations. Priority, minimum-rate, sender
 checksum length, fragmentation, and segmentation requests remain advisory where
 the selected backend cannot enforce them. The read-only ``propertySupport``
 and ``propertyEffects`` values distinguish enforced, advisory,

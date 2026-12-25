@@ -1,7 +1,9 @@
 import asyncio
+import errno
 import ipaddress
 import socket
 import ssl
+import struct
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager
@@ -149,6 +151,42 @@ class QuicAssociationError(ConnectionError):
         if reason_phrase:
             detail = f"{detail}: {reason_phrase}"
         super().__init__(detail)
+
+
+def _traffic_class_option(family):
+    if family == socket.AF_INET6:
+        return socket.IPPROTO_IPV6, "IPV6_TCLASS"
+    return socket.IPPROTO_IP, "IP_TOS"
+
+
+class _QuicListenerTransport:
+    """Send marked packets without changing a socket shared by other peers."""
+
+    def __init__(self, transport, association):
+        self._transport = transport
+        self._association = association
+
+    def get_extra_info(self, name, default=None):
+        return self._transport.get_extra_info(name, default)
+
+    def sendto(self, data, addr):
+        association = self._association
+        sender = association.parent._listener_sender
+        if sender is not None and association._dscp and association._capacity_effect != "unsupported":
+            try:
+                level, name = _traffic_class_option(sender.family)
+                option = getattr(socket, name)
+                value = (association._dscp << 2) | (sender.getsockopt(level, option) & 3)
+                sender.sendmsg([data], [(level, option, struct.pack("=i", value))], 0, addr)
+                return
+            except (AttributeError, NotImplementedError):
+                association._set_capacity_effect("unsupported")
+            except OSError as error:
+                # Don't permanently disable marking on transient backpressure.
+                if error.errno in (errno.EINVAL, errno.ENOPROTOOPT, errno.ENOTSUP, errno.EPERM, errno.EACCES):
+                    association._set_capacity_effect("unsupported")
+        # Leave queuing and ordinary socket error handling to asyncio.
+        self._transport.sendto(data, addr)
 
 
 class _QuicMigrationTransport:
@@ -331,7 +369,11 @@ class PytapsQuicProtocol(
         return reader, writer
 
     def connection_made(self, transport):
-        super().connection_made(transport)
+        if self._quic._is_client:
+            super().connection_made(transport)
+        else:
+            super().connection_made(_QuicListenerTransport(transport, self.association))
+        self.association.configure_capacity_socket(transport)
         if self._initial_transport is None:
             self._initial_transport = transport
             if self._quic._is_client:
@@ -471,6 +513,7 @@ class QuicAssociationManager:
         self._listener_accepting = False
         self._listener_draining = False
         self._listener_datagram_received = None
+        self._listener_sender = None
         self.child_associations = set()
         self.stream_transports = set()
         self._timed_streams = set()
@@ -478,6 +521,8 @@ class QuicAssociationManager:
         self._keep_alive_interval = None
         self._keep_alive_pending = False
         self._last_packet_sent = None
+        self._dscp = None
+        self._capacity_effect = "unsupported"
         self.streams_by_id = {}
         self.datagram_transport = None
         self.pending_datagrams = []
@@ -631,6 +676,46 @@ class QuicAssociationManager:
         if self._active_client_transport is None:
             self._active_client_transport = transport
             self._active_client_transport_token = token
+
+    def _set_capacity_effect(self, effect):
+        self._capacity_effect = effect
+        for transport in self.stream_transports:
+            transport._record_property_effect("connCapacityProfile", effect)
+        if self.datagram_transport is not None:
+            self.datagram_transport._record_property_effect("connCapacityProfile", effect)
+
+    def configure_capacity_socket(self, transport):
+        # The handshake (including 0-RTT) precedes the first TAPS member.
+        if self._dscp is None:
+            properties = self._handshake_owner.transport_properties
+            self._dscp = CAPACITY_PROFILE_DSCP[properties.get("connCapacityProfile")]
+        try:
+            sock = transport.get_extra_info("socket")
+            level, name = _traffic_class_option(sock.family)
+            option = getattr(socket, name)
+            if self.parent is None:
+                value = (self._dscp << 2) | (sock.getsockopt(level, option) & 3)
+                sock.setsockopt(level, option, value)
+                mode = "applied"
+            else:
+                # asyncio's TransportSocket hides sendmsg. Duplicate lazily,
+                # once for the listener, not once per association or packet.
+                if self._dscp and self.parent._listener_sender is None:
+                    self.parent._listener_sender = sock.dup()
+                mode = "per-packet"
+        except (AttributeError, NotImplementedError, OSError):
+            self._set_capacity_effect("unsupported")
+        else:
+            self._set_capacity_effect(f"{mode}:{name}:DSCP={self._dscp}")
+
+    def apply_capacity_profile(self, transport):
+        profile = transport.connection.transport_properties.get("connCapacityProfile")
+        dscp = CAPACITY_PROFILE_DSCP[profile]
+        # Group updates visit every member, but there is only one packetizer.
+        if dscp != self._dscp:
+            self._dscp = dscp
+            self.configure_capacity_socket(getattr(self.protocol, "_transport", None))
+        transport._record_property_effect("connCapacityProfile", self._capacity_effect)
 
     def _association_context(self):
         owner = (
@@ -1252,6 +1337,7 @@ class QuicAssociationManager:
             self._migration_transport_token = token
             self._migration_waiter = self.loop.create_future()
             protocol._transport = candidate_transport
+            self.configure_capacity_socket(candidate_transport)
             self._record_association_event(
                 "quic_path_validation_started",
                 previousPath=self.current_path.copy(),
@@ -1316,6 +1402,7 @@ class QuicAssociationManager:
             except BaseException as error:
                 self.path_validation_failures += 1
                 protocol._transport = old_transport
+                self.configure_capacity_socket(old_transport)
                 network_path.is_validated = saved_network_state[
                     "is_validated"
                 ]
@@ -3077,6 +3164,9 @@ class QuicAssociationManager:
         ):
             return False
         self.server.close()
+        if self._listener_sender is not None:
+            self._listener_sender.close()
+            self._listener_sender = None
         self.server = None
         self._listener_draining = False
         drain_completed = getattr(
@@ -3389,14 +3479,8 @@ class TransportLayer(asyncio.Protocol):
                 if address is not None and ":" in address
                 else socket.AF_INET
             )
-        if family == socket.AF_INET6:
-            level = socket.IPPROTO_IPV6
-            option = getattr(socket, "IPV6_TCLASS", None)
-            option_name = "IPV6_TCLASS"
-        else:
-            level = socket.IPPROTO_IP
-            option = getattr(socket, "IP_TOS", None)
-            option_name = "IP_TOS"
+        level, option_name = _traffic_class_option(family)
+        option = getattr(socket, option_name, None)
         if option is None:
             self._record_property_effect(
                 "connCapacityProfile",
@@ -4581,6 +4665,7 @@ class QuicTransport(FramedStreamTransport):
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
         self.association.apply_keep_alive(self)
+        self.association.apply_capacity_profile(self)
         timeout = self.connection.transport_properties.get("connTimeout")
         if timeout != self._delivery_timeout:
             self._delivery_timeout = timeout
@@ -5118,6 +5203,7 @@ class QuicDatagramTransport(FramedDatagramTransport):
         previous_limit = self._send_window.byte_limit
         self._apply_datagram_rates()
         self.association.apply_keep_alive(self)
+        self.association.apply_capacity_profile(self)
         self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._reset_datagram_delivery_window()

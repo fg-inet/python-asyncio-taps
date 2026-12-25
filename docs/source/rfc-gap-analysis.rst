@@ -491,8 +491,8 @@ Properties and groups
      - The complete Sections 8.1 and 8.2 tables, defaults, types, and enum
        values are represented and tested. TCP keepalive and reliable-delivery
        timeout requests are applied to OS socket options where available, and
-       capacity profiles apply the recommended DSCP classes to ordinary TCP
-       and UDP sockets. Unframed TCP, TLS/TCP and QUIC streams enforce maximum send and
+       capacity profiles map to DSCP on TCP, TLS/TCP, ordinary UDP and
+       QUIC associations. Unframed TCP, TLS/TCP and QUIC streams enforce maximum send and
        receive rates on application bytes in rolling one-second intervals.
        The receive measurement is admission into an outstanding Receive, not
        IP ingress or the size of an indivisible callback. Controlled clock
@@ -913,7 +913,12 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        accepted and rejected replay-safe 0-RTT over streams and DATAGRAMs are
        integration-tested. Validated ``Handover`` migration and failure
        rollback are integration-tested across mixed stream and DATAGRAM
-       groups. Live RTT and congestion state are exposed, and migration-aware
+       groups. IPv4 and IPv6 loopback relays read the received traffic class
+       of encrypted QUIC packets in both directions. Tests cover handshake
+       markings, live changes and reset across cloned streams and DATAGRAMs,
+       ECN preservation, independent peers on one Listener, handover,
+       rollback and delivery without OS marking support.
+       Live RTT and congestion state are exposed, and migration-aware
        RTT plus fresh-association latency and success feed future candidate
        selection without counting cloned streams as new handshakes.
        Two consecutive intervals with ACK progress and sustained uncapped
@@ -998,8 +1003,10 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    in its active direction. These are maximum rates, not bandwidth
    reservations. Stream transports cannot promise
    a single IP packet per Message; a QUIC DATAGRAM size limit is not a DF
-   capture. Per-Message DSCP is verified for ordinary UDP only; neither a
-   socket marking nor a capacity profile guarantees priority at a router.
+   capture. Per-Message DSCP is verified for ordinary UDP only. QUIC uses
+   one outgoing profile per association, not per multiplexed Message
+   (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
+   Neither marking nor a capacity profile guarantees priority at a router.
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Managed DNS views,
