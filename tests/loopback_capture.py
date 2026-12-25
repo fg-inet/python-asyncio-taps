@@ -9,16 +9,24 @@ import pytest
 
 
 @asynccontextmanager
-async def capture_loopback(protocol, port, *options):
+async def capture_loopback(protocol, port, *options, host="127.0.0.1", bidirectional=False):
     required = os.environ.get(f"PYTAPS_REQUIRE_{protocol.upper()}_CAPTURE") == "1"
     tcpdump = shutil.which("tcpdump")
     if not tcpdump or sys.platform not in {"linux", "darwin"}:
         if required:
             pytest.fail("required loopback capture is unavailable")
-        pytest.skip("IPv4 wire check requires tcpdump on Linux or macOS")
+        pytest.skip("wire check requires tcpdump on Linux or macOS")
+    family = "ip6" if ":" in host else "ip"
+    direction = "" if bidirectional else "dst "
+    packet_filter = f"{family} and {protocol} and {direction}host {host} and {direction}port {port}"
+    if family == "ip6" and bidirectional and protocol == "udp":
+        # A UDP port filter alone misses the first IPv6 fragment. Include it
+        # explicitly so a fragmented send cannot escape the header assertions.
+        packet_filter += (f" or (ip6 and host {host} and ip6[6] == 44 and ip6[40] == 17"
+                          f" and ip6[42:2] & 0xfff8 == 0 and (ip6[48:2] == {port} or ip6[50:2] == {port}))")
     capture = await asyncio.create_subprocess_exec(
         tcpdump, "-p", "-i", "lo0" if sys.platform == "darwin" else "lo",
-        "-nn", "-l", *options, f"ip and {protocol} and dst host 127.0.0.1 and dst port {port}",
+        "-nn", "-l", *options, packet_filter,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env={**os.environ, "LC_ALL": "C"},
     )

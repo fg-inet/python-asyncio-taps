@@ -918,6 +918,13 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        markings, live changes and reset across cloned streams and DATAGRAMs,
        ECN preservation, independent peers on one Listener, handover,
        rollback and delivery without OS marking support.
+       QUIC requests IPv4 DF or IPv6 source-fragmentation prevention on
+       initial, Listener and migration sockets. ``tests/test_quic_fragmentation.py``
+       checks both directions on mixed groups before and after handover.
+       Linux CI captures headers at loopback MTUs 1500 and 1280, checking
+       IPv4 DF and offset, absence of IPv6 Fragment headers and UDP payload
+       size. Tests also cover Message-local failure, recovery, unavailable
+       socket controls and rejection of an unprotected replacement path.
        Live RTT and congestion state are exposed, and migration-aware
        RTT plus fresh-association latency and success feed future candidate
        selection without counting cloned streams as new handshakes.
@@ -1002,8 +1009,11 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    unicast UDP, QUIC streams and QUIC DATAGRAMs. Multicast supports the cap
    in its active direction. These are maximum rates, not bandwidth
    reservations. Stream transports cannot promise
-   a single IP packet per Message; a QUIC DATAGRAM size limit is not a DF
-   capture. Per-Message DSCP is verified for ordinary UDP only. QUIC uses
+   a single IP packet per Message; QUIC streams explicitly reject
+   ``noSegmentation``. QUIC DATAGRAMs enforce a single-frame limit and
+   check fragmentation protection for both flags. The 1,200-byte UDP
+   budget is conservative, not adaptive path MTU discovery.
+   Per-Message DSCP is verified for ordinary UDP only. QUIC uses
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.

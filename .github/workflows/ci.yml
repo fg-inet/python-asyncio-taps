@@ -14,8 +14,8 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -m pip install -e '.[test,quic]'
-      - name: Verify IPv4 and IPv6 QUIC DSCP on loopback
-        run: python -m pytest -q -W error tests/test_quic_dscp.py
+      - name: Verify IPv4 and IPv6 QUIC DSCP and fragmentation controls
+        run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py -k 'not capture'
       - name: Verify TLS/TCP resumption and trust boundaries
         run: python -m pytest -q -W error tests/test_tls_sessions.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
@@ -173,7 +173,7 @@ jobs:
           sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 
-      - name: Verify UDP DF, MTU and TCP/TLS keep-alive on isolated IPv4 loopback
+      - name: Verify UDP DF, TCP/TLS keep-alive and dual-stack QUIC at MTU 1500 and 1280
         if: matrix.python-version == '3.14'
         shell: bash
         run: |
@@ -186,10 +186,17 @@ jobs:
           sudo setcap cap_net_raw=ep "$capture_dir/tcpdump"
           sudo unshare --net sh -ec '
             ip link set dev lo mtu 1500 up
-            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+            setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
               PYTAPS_REQUIRE_TCP_CAPTURE=1 "$2" -m pytest -q -W error tests/test_udp_fragmentation.py \
                 tests/test_tcp_metrics.py::test_tcp_keep_alive_on_wire
+            for mtu in 1500 1280; do
+              ip link set dev lo mtu "$mtu"
+              echo "QUIC IPv4 and IPv6 capture: MTU $mtu"
+              setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+                env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
+                PYTAPS_QUIC_TEST_MTU="$mtu" "$2" -m pytest -q -W error tests/test_quic_fragmentation.py -k capture
+            done
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
       - name: Measure TCP group contention with symmetric and impaired paths

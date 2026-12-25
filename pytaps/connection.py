@@ -1129,6 +1129,12 @@ class Connection:
         if self.transports and isinstance(self.transports[0], MulticastSendTransport):
             support["message"].update(noFragmentation="unsupported", noSegmentation="unsupported",
                                       msgCapacityProfile="unsupported")
+        if self.protocol == "quic" and "noFragmentation" in self._backend_property_effects:
+            effect = self._backend_property_effects["noFragmentation"]
+            status = "unsupported" if effect == "unsupported" else "enforced"
+            support["message"]["noFragmentation"] = status
+            if self._uses_datagrams():
+                support["message"]["noSegmentation"] = status
         if self.protocol == "udp":
             for prop in self._unsupported_multicast_rates():
                 support["connection"][prop] = "unsupported-multicast"

@@ -275,6 +275,19 @@ def _df_option(family):
     raise NotImplementedError("No UDP source-fragmentation control on this platform")
 
 
+def prevent_fragmentation(sock):
+    """Apply a persistent no-fragment policy to a QUIC UDP socket."""
+    try:
+        sock.setsockopt(*_df_option(sock.family))
+        if (sock.family == socket.AF_INET6 and sys.platform == "linux"
+                and not sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)):
+            # A dual-stack Listener can also send mapped IPv4 traffic.
+            sock.setsockopt(*_df_option(socket.AF_INET))
+    except (AttributeError, NotImplementedError, OSError):
+        return "unsupported"
+    return "applied:IPV6_DONTFRAG" if sock.family == socket.AF_INET6 else "applied:IPv4-DF"
+
+
 def _packet_family(sock, destination=None):
     family = getattr(sock, "family", None)
     if family == socket.AF_INET6:

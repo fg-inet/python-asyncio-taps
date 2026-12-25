@@ -690,6 +690,25 @@ this control. Connected UDP sockets on Linux report a payload limit derived
 from the kernel path MTU; without an estimate, ordinary UDP reports
 ``singularTransmissionMsgMaxLen=0`` and the kernel checks the actual write.
 
+On QUIC, IP fragmentation protection is a socket policy, not a per-Message
+toggle. PyTAPS requests IPv4 DF or IPv6 source-fragmentation prevention
+before the handshake and on replacement paths. It uses a conservative
+1,200-byte UDP payload budget, not a measurement of path MTU. A protected
+association will not migrate to a socket without the protection.
+
+* Streams support ``noFragmentation`` by allowing QUIC to divide a large
+  Message across protected packets. They reject ``noSegmentation`` with
+  ``SendError``, even for small Messages, because a stream cannot guarantee
+  that a write will stay in one packet.
+* Use a QUIC DATAGRAM channel for a single-packet Message. Both flags
+  require protection. Check ``singularTransmissionMsgMaxLen`` for the
+  current conservative payload limit after protocol overhead and peer
+  limits. Framed output must fit after encoding. An oversized Send fails
+  without closing the channel or affecting sibling streams.
+* If the socket control is unavailable, ``propertySupport["message"]``
+  reports the limitation. Explicit protection requests fail rather than
+  silently sending unprotected data. Ordinary Sends remain available.
+
 On ordinary unicast UDP Connections, ``message.get("ecn")`` on a received
 Message returns the ECN codepoint from that datagram's IPv4 or IPv6 header:
 ``0`` (Not-ECT), ``1`` (ECT(1)), ``2`` (ECT(0)), or ``3`` (CE). If the

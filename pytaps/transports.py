@@ -19,7 +19,7 @@ from .tcp_metrics import (
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
-from .udp import send_with_controls, start_udp_metadata_reader, unfragmented_payload_limit
+from .udp import prevent_fragmentation, send_with_controls, start_udp_metadata_reader, unfragmented_payload_limit
 from .transportProperties import (
     PreferenceLevel,
     get_protocol_capabilities,
@@ -70,6 +70,9 @@ except ImportError:
 logger = setup_logger(__name__, "blue")
 
 QUIC_DATAGRAM_FRAME_SIZE = 65536
+# RFC 9000 Section 14: do not carry a larger path's packet budget across
+# a local rebind. This is a UDP payload limit, not a measured path MTU.
+QUIC_UDP_PAYLOAD_LIMIT = 1200
 QUIC_DATAGRAM_PACKET_OVERHEAD = 64
 QUIC_DATAGRAM_QUEUE_LIMIT = 64
 QUIC_ASSOCIATION_WRITE_BUFFER_HIGH_WATER = 4 * 1024 * 1024
@@ -286,6 +289,7 @@ def _build_quic_configuration(owner, *, is_client):
             else ["taps"]
         ),
         max_datagram_frame_size=QUIC_DATAGRAM_FRAME_SIZE,
+        max_datagram_size=QUIC_UDP_PAYLOAD_LIMIT,
     )
 
     if security_parameters:
@@ -369,6 +373,11 @@ class PytapsQuicProtocol(
         return reader, writer
 
     def connection_made(self, transport):
+        parent = self.association.parent
+        self.association.fragmentation_effect = (
+            parent.fragmentation_effect if parent is not None and parent.server is not None
+            else prevent_fragmentation(transport.get_extra_info("socket"))
+        )
         if self._quic._is_client:
             super().connection_made(transport)
         else:
@@ -523,6 +532,7 @@ class QuicAssociationManager:
         self._last_packet_sent = None
         self._dscp = None
         self._capacity_effect = "unsupported"
+        self.fragmentation_effect = "unsupported"
         self.streams_by_id = {}
         self.datagram_transport = None
         self.pending_datagrams = []
@@ -716,6 +726,12 @@ class QuicAssociationManager:
             self._dscp = dscp
             self.configure_capacity_socket(getattr(self.protocol, "_transport", None))
         transport._record_property_effect("connCapacityProfile", self._capacity_effect)
+
+    def check_fragmentation(self, transport, context):
+        if context.no_segmentation and isinstance(transport, QuicTransport):
+            raise NotImplementedError("QUIC streams cannot guarantee noSegmentation; use a DATAGRAM channel")
+        if (context.no_fragmentation or context.no_segmentation) and self.fragmentation_effect == "unsupported":
+            raise NotImplementedError("This QUIC socket cannot prevent IP fragmentation")
 
     def _association_context(self):
         owner = (
@@ -1009,6 +1025,7 @@ class QuicAssociationManager:
             members = []
 
         for index, connection in enumerate(members):
+            connection._backend_property_effects["noFragmentation"] = self.fragmentation_effect
             connection.note_path_change(
                 **self._path_arguments(self.current_path),
                 _record_transition=index == 0,
@@ -1302,6 +1319,9 @@ class QuicAssociationManager:
                     local_endpoint,
                     self.current_path.get("remote"),
                 )
+                candidate_effect = prevent_fragmentation(sock)
+                if candidate_effect == "unsupported" and self.fragmentation_effect != "unsupported":
+                    raise NotImplementedError("Cannot preserve QUIC fragmentation protection on the new path")
                 migration_protocol = _QuicMigrationProtocol(
                     self,
                     token,
@@ -1385,6 +1405,7 @@ class QuicAssociationManager:
                 self.path_validation_successes += 1
                 self._active_client_transport = candidate_transport
                 self._active_client_transport_token = token
+                self.fragmentation_effect = candidate_effect
                 self._migration_transport = None
                 self._migration_transport_token = None
                 self._commit_validated_path(
@@ -2233,6 +2254,9 @@ class QuicAssociationManager:
             session_ticket_handler=store_session_ticket,
             stream_handler=None,
         )
+        transport = getattr(self.server, "_transport", None)
+        if transport is not None:
+            self.fragmentation_effect = prevent_fragmentation(transport.get_extra_info("socket"))
         self._listener_datagram_received = self.server.datagram_received
         return self.server
 
@@ -2300,6 +2324,11 @@ class QuicAssociationManager:
             protocol_details=details,
         )
         if validation_error is not None:
+            return False
+        try:
+            self.check_fragmentation(transport, context)
+        except NotImplementedError:
+            # Let the committed Connection report a message-local SendError.
             return False
         context.is_early_data = True
         await transport._start_framers()
@@ -2803,11 +2832,13 @@ class QuicAssociationManager:
         quic = self.protocol._quic
         remote_limit = quic._remote_max_datagram_frame_size
         configuration = getattr(quic, "_configuration", None)
-        packet_limit = getattr(configuration, "max_datagram_size", None)
-        if packet_limit is None:
-            packet_limit = getattr(quic, "_max_datagram_size", None)
-        if packet_limit is None:
-            packet_limit = 1200
+        configured = getattr(configuration, "max_datagram_size", None)
+        packet_limit = getattr(quic, "_max_datagram_size", None) or configured or QUIC_UDP_PAYLOAD_LIMIT
+        if configured is not None:
+            packet_limit = min(packet_limit, configured)
+        peer_limit = getattr(quic, "_remote_max_udp_payload_size", None)
+        if peer_limit is not None:
+            packet_limit = min(packet_limit, peer_limit)
         return max(
             0,
             min(
@@ -2823,11 +2854,6 @@ class QuicAssociationManager:
                 "The QUIC peer did not negotiate RFC 9221 DATAGRAM support"
             )
         data = bytes(data)
-        if len(data) > self.max_datagram_payload:
-            raise ValueError(
-                "Message exceeds the negotiated QUIC DATAGRAM payload limit "
-                f"of {self.max_datagram_payload} bytes"
-            )
         while True:
             waiter = None
             async with self._write_budget_lock:
@@ -2836,6 +2862,10 @@ class QuicAssociationManager:
                     raise ConnectionError("The QUIC datagram channel is closed")
                 if context is not None and context.is_expired():
                     return False
+                # The provider's packet budget may change while admission waits.
+                limit = self.max_datagram_payload
+                if len(data) > limit:
+                    raise ValueError(f"Message exceeds the negotiated QUIC DATAGRAM payload limit of {limit} bytes")
                 delay = transport._datagram_send_delay(payload_size)
                 pending = self.protocol._quic._datagrams_pending
                 if delay:
@@ -4666,6 +4696,7 @@ class QuicTransport(FramedStreamTransport):
         self._apply_stream_rates()
         self.association.apply_keep_alive(self)
         self.association.apply_capacity_profile(self)
+        self._record_property_effect("noFragmentation", self.association.fragmentation_effect)
         timeout = self.connection.transport_properties.get("connTimeout")
         if timeout != self._delivery_timeout:
             self._delivery_timeout = timeout
@@ -4832,6 +4863,7 @@ class QuicTransport(FramedStreamTransport):
         remaining = self._remaining_lifetime(message_context)
         if remaining is not None and remaining <= 0:
             return False
+        self.association.check_fragmentation(self, message_context)
         # Enqueue synchronously: an expiring write must not overtake, or be
         # overtaken by, an unlimited-lifetime write on this reliable stream.
         turn = self.loop.create_future()
@@ -5204,6 +5236,7 @@ class QuicDatagramTransport(FramedDatagramTransport):
         self._apply_datagram_rates()
         self.association.apply_keep_alive(self)
         self.association.apply_capacity_profile(self)
+        self._record_property_effect("noFragmentation", self.association.fragmentation_effect)
         self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._reset_datagram_delivery_window()
@@ -5288,6 +5321,7 @@ class QuicDatagramTransport(FramedDatagramTransport):
             raise ValueError(
                 "QUIC DATAGRAM does not support partial Message sends"
             )
+        self.association.check_fragmentation(self, message_context)
         prepared = await self._prepare_datagram_send(data, message_context, end_of_message)
         if prepared is None:
             return False

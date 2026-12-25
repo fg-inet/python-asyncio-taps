@@ -525,6 +525,7 @@ def get_backend_property_support(protocol_name, transport_properties=None):
         message_support["noFragmentation"] = "platform-dependent"
         message_support["noSegmentation"] = "platform-dependent"
     elif protocol_name == "quic":
+        message_support["noFragmentation"] = "platform-dependent"
         message_support["noSegmentation"] = "unsupported-for-stream"
         message_support["safelyReplayable"] = "enforced-for-0rtt"
         if (
@@ -533,7 +534,7 @@ def get_backend_property_support(protocol_name, transport_properties=None):
             == "Datagram"
         ):
             connection_support["connTimeout"] = "not-applicable"
-            message_support["noSegmentation"] = "datagram-size-limit"
+            message_support["noSegmentation"] = "platform-dependent"
     elif protocol_name in {"tcp", "tls-tcp"}:
         message_support["noSegmentation"] = "unsupported-for-stream"
     return {
