@@ -352,8 +352,9 @@ class PytapsQuicProtocol(
         arrival = self._loop.time()
         super().datagram_received(data, addr)
         # ACK-only packets do not generate a QUIC event.
-        for stream in tuple(self.association._timed_streams):
-            stream._update_delivery_timeout()
+        if self.association._timed_streams:
+            for stream in tuple(self.association._timed_streams):
+                stream._update_delivery_timeout()
         self.association.transport_state_changed()
         self.association.observe_protocol_path(
             received_on=transport_token,
@@ -1802,7 +1803,8 @@ class QuicAssociationManager:
                     transport.writer.write(
                         data[offset : offset + chunk_length]
                     )
-                    transport._update_delivery_timeout()
+                    if transport._delivery_timeout != "Disabled":
+                        transport._update_delivery_timeout()
                     if transport.framer_stack is None:
                         transport._send_window.record(now, chunk_length)
                     elif not offset and message_context is not None:

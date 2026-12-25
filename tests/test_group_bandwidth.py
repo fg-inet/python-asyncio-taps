@@ -565,10 +565,15 @@ async def test_mixed_quic_receive_estimate(bps, index, loss, caplog):
             await asyncio.sleep(0.05)
             datagrams.cancel()
 
-        assert len(set(ids)) == len(ids)
         missing = count - len(ids)
+        snapshot = assoc.resource_snapshot()
+        observed = snapshot["receivedPayload"]
+        print(f"QUIC receive: link={bps}, drop_every={loss}, stream bytes={received.totals[0]}, "
+              f"datagrams={len(ids)}/{count}, samples={snapshot['recvThroughputSamplesRecorded']}, "
+              f"timed streams={len(assoc._timed_streams)}")
+        assert not assoc._timed_streams
+        assert len(set(ids)) == len(ids)
         assert (missing > 0) if loss else (missing == 0)
-        observed = assoc.resource_snapshot()["receivedPayload"]
         assert observed["streamBytes"] - before["streamBytes"] == sum(map(len, stream_payloads))
         assert observed["datagramBytes"] - before["datagramBytes"] == sum(len(packets[i]) for i in ids)
         counts, duration = received.concurrent_window()
