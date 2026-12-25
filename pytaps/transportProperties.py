@@ -365,7 +365,7 @@ CONNECTION_PROPERTY_SUPPORT = {
     "quic": {
         "recvChecksumLen": "enforced",
         "connPriority": "advisory",
-        "connTimeout": "unsupported-for-stream",
+        "connTimeout": "enforced",
         "keepAliveTimeout": "no-op",
         "connScheduler": "sender-side",
         "connCapacityProfile": "advisory",
@@ -647,6 +647,7 @@ class TransportProperties:
             if value != "Disabled" and (
                 not isinstance(value, (int, float))
                 or isinstance(value, bool)
+                or (isinstance(value, float) and not math.isfinite(value))
                 or value <= 0
             ):
                 raise ValueError(f"{prop} must be positive or Disabled")

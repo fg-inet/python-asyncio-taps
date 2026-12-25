@@ -1256,15 +1256,6 @@ class Connection:
                 "This implementation supports only the Handover "
                 "multipathPolicy"
             )
-        if (
-            canonical == "connTimeout"
-            and value != "Disabled"
-            and selected_protocol == "quic"
-            and properties.get("_pytaps.quicTransportMode") != "Datagram"
-        ):
-            raise NotImplementedError(
-                "connTimeout is not configurable on QUIC streams"
-            )
 
     def _validate_connection_configuration(self, protocol, *, udp_multicast=None):
         for canonical in (

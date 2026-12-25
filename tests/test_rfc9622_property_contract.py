@@ -273,13 +273,14 @@ def test_custom_framer_advertises_rate_shaping_only_on_supported_transports(prot
         loop.close()
 
 
-@pytest.mark.parametrize("rate", [float("nan"), float("inf")])
-def test_max_send_rate_must_be_finite_or_unlimited(rate):
+@pytest.mark.parametrize("prop", ["maxSendRate", "connTimeout", "keepAliveTimeout"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_numeric_rates_and_timeouts_must_be_finite(prop, value):
     with pytest.raises(ValueError):
-        taps.TransportProperties().set_property("maxSendRate", rate)
+        taps.TransportProperties().set_property(prop, value)
 
 
-def test_preestablishment_configuration_rejects_unsupported_backend_effects():
+def test_preestablishment_configuration_accepts_reliable_delivery_timeouts():
     properties = taps.TransportProperties()
     properties.set_property("connTimeout", 2)
     loop = asyncio.new_event_loop()
@@ -291,9 +292,7 @@ def test_preestablishment_configuration_rejects_unsupported_backend_effects():
         )
     )
 
-    with pytest.raises(NotImplementedError, match="QUIC streams"):
-        connection._validate_connection_configuration("quic")
-
+    connection._validate_connection_configuration("quic")
     connection._validate_connection_configuration("tcp")
     loop.close()
 

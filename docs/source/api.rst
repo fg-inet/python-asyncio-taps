@@ -887,7 +887,7 @@ Changing an unsupported property on an established Connection raises
 partially changing an entangled Connection Group. This includes
 a receive cap on a multicast publisher,
 a send cap on a multicast receiver, RFC 5482 TCP User
-Timeout advertisement, QUIC stream Connection timeouts, and concurrent
+Timeout advertisement, and concurrent
 multipath policies. Handover is the currently supported active multipath
 policy.
 
@@ -896,6 +896,21 @@ QUIC stream Sends, Fair Capacity and Weighted Fair Queueing also divide
 the available send window; WFQ uses weights of ``1 / (1 + connPriority)``.
 This regulates admission of new stream bytes, not retransmissions or
 already-buffered bytes, and is not an end-to-end minimum-rate guarantee.
+
+On QUIC, ``connection.set_property("connTimeout", 5)`` allows five seconds
+without reliable delivery progress. The duration is shared by the Connection
+Group, but each stream has its own timer. It starts when aioquic accepts
+stream bytes or a FIN and stops when they are acknowledged. Only advances
+in the contiguous acknowledged byte offset restart the timer. More writes,
+retransmissions and traffic on other streams do not. Idle streams, waits
+solely for a local rate limit and QUIC DATAGRAMs do not arm it.
+
+Changing the duration during a stall counts from the last progress, not the
+property change. ``Disabled`` (the default) cancels the timer; enabling it
+with outstanding data starts a fresh interval. Expiry aborts only that
+stream, including during graceful Close, and reports a ConnectionError
+with a Python ``TimeoutError`` as its reason. It does not configure QUIC's
+association idle timeout.
 
 TCP keepalive and local reliable-delivery timeout requests use operating-system
 socket options where available. Capacity profiles map to the RFC-recommended

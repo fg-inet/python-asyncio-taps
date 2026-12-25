@@ -351,6 +351,9 @@ class PytapsQuicProtocol(
         established = self.association.handshake_complete
         arrival = self._loop.time()
         super().datagram_received(data, addr)
+        # ACK-only packets do not generate a QUIC event.
+        for stream in tuple(self.association._timed_streams):
+            stream._update_delivery_timeout()
         self.association.transport_state_changed()
         self.association.observe_protocol_path(
             received_on=transport_token,
@@ -442,6 +445,7 @@ class QuicAssociationManager:
         self._listener_datagram_received = None
         self.child_associations = set()
         self.stream_transports = set()
+        self._timed_streams = set()
         self.streams_by_id = {}
         self.datagram_transport = None
         self.pending_datagrams = []
@@ -1798,6 +1802,7 @@ class QuicAssociationManager:
                     transport.writer.write(
                         data[offset : offset + chunk_length]
                     )
+                    transport._update_delivery_timeout()
                     if transport.framer_stack is None:
                         transport._send_window.record(now, chunk_length)
                     elif not offset and message_context is not None:
@@ -4453,6 +4458,10 @@ class QuicTransport(FramedStreamTransport):
         self.can_send = can_send
         self.can_receive = can_receive
         self._sender = None
+        self._delivery_timeout = "Disabled"
+        self._delivery_timer = None
+        self._delivery_progress_at = None
+        self._acked_offset = 0
         self._initial_data_is_early = initial_data_is_early
         self._reader_task = None
         self._write_turns = deque()
@@ -4476,6 +4485,11 @@ class QuicTransport(FramedStreamTransport):
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
+        timeout = self.connection.transport_properties.get("connTimeout")
+        if timeout != self._delivery_timeout:
+            self._delivery_timeout = timeout
+            self._update_delivery_timeout()
+        self._record_property_effect("connTimeout", "disabled" if timeout == "Disabled" else "applied:stream-ack")
         self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._delivery.reset_window()
@@ -4677,6 +4691,7 @@ class QuicTransport(FramedStreamTransport):
                 return False
             if message_context.final and end_of_message:
                 self.writer.write_eof()
+                self._update_delivery_timeout()
                 if self.association.protocol is not None:
                     self.association.protocol.transmit()
             return True
@@ -4772,6 +4787,7 @@ class QuicTransport(FramedStreamTransport):
             if self._raw_closed:
                 return
             self._raw_closed = True
+            self._cancel_delivery_timeout()
             self._signal_stream_shutdown(
                 abort=abort,
                 error_code=error_code,
@@ -4807,6 +4823,7 @@ class QuicTransport(FramedStreamTransport):
             return
         if self._sender is not None and not self._raw_closed and self._peer_event_task is None:
             self.writer.write_eof()
+            self._update_delivery_timeout()
             self.association.protocol.transmit()
             # Sent only hands data to aioquic. Keep the stream registered so
             # it can retransmit until the contiguous data and FIN are ACKed.
@@ -4831,6 +4848,45 @@ class QuicTransport(FramedStreamTransport):
             or (sender._buffer_fin is not None and not sender._acked_fin)
         )
 
+    def _cancel_delivery_timeout(self):
+        if self._delivery_timer is not None:
+            self._delivery_timer.cancel()
+            self._delivery_timer = None
+            self._delivery_progress_at = None
+            self.association._timed_streams.discard(self)
+
+    def _update_delivery_timeout(self):
+        if (self._delivery_timeout == "Disabled" or self._raw_closed or self._peer_event_task is not None
+                or not self._delivery_pending() or self._sender._reset_error_code is not None
+                or self.connection._is_terminal()):
+            self._cancel_delivery_timeout()
+            return
+        # Only contiguous stream ACKs advance the clock, not new writes,
+        # retransmissions, or acknowledgments beyond a gap.
+        offset = self._sender._buffer_start
+        if self._delivery_progress_at is None or offset != self._acked_offset:
+            self._acked_offset = offset
+            self._delivery_progress_at = self.loop.time()
+        deadline = self._delivery_progress_at + self._delivery_timeout
+        if self._delivery_timer is not None:
+            # Defer extensions until the existing timer fires rather than
+            # allocating a new timer for every ACK.
+            if self._delivery_timer.when() <= deadline:
+                return
+            self._delivery_timer.cancel()
+        self.association._timed_streams.add(self)
+        self._delivery_timer = self.loop.call_at(deadline, self._check_delivery_timeout)
+
+    def _check_delivery_timeout(self):
+        deadline = self._delivery_progress_at + self._delivery_timeout
+        if self.loop.time() < deadline:
+            self._delivery_timer = self.loop.call_at(deadline, self._check_delivery_timeout)
+            return
+        self._cancel_delivery_timeout()
+        self.connection.abort(TimeoutError(
+            f"QUIC stream {self.stream_id} delivery stalled for {self._delivery_timeout}s (connTimeout)"
+        ))
+
     async def abort(self, reason="QUIC stream aborted"):
         await self._close_raw(
             abort=True,
@@ -4842,6 +4898,7 @@ class QuicTransport(FramedStreamTransport):
     def peer_stream_event(self, error_code, operation):
         if self._raw_closed or self._peer_event_task is not None:
             return
+        self._cancel_delivery_timeout()
         if error_code or self._delivery_pending():
             self._peer_error = QuicStreamError(self.stream_id, error_code, operation)
         self._peer_event_task = self.association.create_background_task(
@@ -4919,6 +4976,7 @@ class QuicTransport(FramedStreamTransport):
         if error is None and self._delivery_pending():
             error = ConnectionError("QUIC association closed before stream delivery was acknowledged")
         self._raw_closed = True
+        self._cancel_delivery_timeout()
         self._sender = None
         self._mark_writer_adapter_closed()
         drain = error is None and self._drain_receives_after_fin()

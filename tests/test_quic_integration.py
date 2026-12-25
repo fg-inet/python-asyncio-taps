@@ -938,6 +938,189 @@ async def test_quic_listener_datagram_receive_budget_and_impossible_message(fram
 
 
 @pytest.mark.asyncio
+async def test_quic_conn_timeout_missing_acks_fail_pending_receive_once(monkeypatch):
+    props = _quic_properties().set_property("connTimeout", 0.3)
+    async with _delivery_peer(props) as (client, peer, received, _, first_read):
+        tx = client.transports[0]
+        assert client.get_property("propertySupport")["connection"]["connTimeout"] == "enforced"
+        assert client.get_property("propertyEffects")["connTimeout"] == "applied:stream-ack"
+        dropped = []
+        with monkeypatch.context() as loss:
+            loss.setattr(peer._transport, "sendto", lambda packet, addr: dropped.append(len(packet)))
+            start = asyncio.get_running_loop().time()
+            await client.send(b"missing ack")
+            await asyncio.wait_for(first_read[tx.stream_id].wait(), 1)
+            with pytest.raises(TimeoutError, match="connTimeout") as failure:
+                await client.receive(timeout=2)
+            assert asyncio.get_running_loop().time() - start >= 0.3
+            assert client.last_error is failure.value
+            assert dropped and received[tx.stream_id] == b"missing ack"
+        await asyncio.wait_for(client.close(), 3)
+        events = [e["name"] for e in client.get_event_history()]
+        assert events.count("connection_error") == 1 and "closed" not in events
+        assert tx.raw_closed and not client.quic_association._timed_streams
+
+
+@pytest.mark.asyncio
+async def test_quic_conn_timeout_close_waiting_only_for_fin_ack(monkeypatch):
+    async with _delivery_peer() as (client, peer, received, fins, _first):
+        tx = client.transports[0]
+        client.set_property("connTimeout", 0.3)
+        await client.send(b"delivered")
+        await _wait_until(lambda: received[tx.stream_id] == b"delivered" and not tx._delivery_pending())
+        assert tx._delivery_timer is None
+        with monkeypatch.context() as loss:
+            loss.setattr(peer._transport, "sendto", lambda packet, addr: None)
+            closing = client.close()
+            await _wait_until(lambda: tx.stream_id in fins)
+            await client.wait_closed(timeout=2)
+        await asyncio.wait_for(closing, 3)
+        assert isinstance(client.last_error, TimeoutError)
+        assert not any(e["name"] == "closed" for e in client.get_event_history())
+
+
+@pytest.mark.asyncio
+async def test_quic_conn_timeout_ack_recovery_and_idle_datagrams(monkeypatch):
+    async with _delivery_peer(datagrams=True) as (client, peer, received, _, _first):
+        tx = client.transports[0]
+        channel = await client.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        channel.set_property("connTimeout", 0.5)
+        assert client.get_property("connTimeout") == 0.5
+        assert channel.get_property("propertySupport")["connection"]["connTimeout"] == "not-applicable"
+        udp = client.quic_association.protocol._transport
+        sendto = udp.sendto
+        dropped = []
+
+        def drop_one_payload(packet, addr):
+            if not dropped and len(packet) >= 1000:
+                dropped.append(len(packet))
+                return
+            sendto(packet, addr)
+
+        monkeypatch.setattr(udp, "sendto", drop_one_payload)
+        await channel.send(b"d" * 1000)
+        await _wait_until(lambda: dropped)
+        await asyncio.sleep(0.6)
+        assert peer.datagrams.empty() and not client.quic_association._timed_streams
+        dropped.clear()
+        payload = b"s" * 16384
+        await client.send(payload)
+        # Let QUIC recover the lost STREAM frame without another application write.
+        await _wait_until(lambda: received[tx.stream_id] == payload and not tx._delivery_pending())
+        assert dropped and not client.quic_association._timed_streams
+        await asyncio.sleep(0.6)
+        await channel.send(b"still live")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"still live"
+        await client.send(b" again")
+        await _wait_until(lambda: received[tx.stream_id] == payload + b" again")
+        assert client.last_error is channel.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_quic_conn_timeout_partial_ack_restarts_delivery_clock():
+    props = _quic_properties().set_property("connTimeout", 0.6)
+    async with _delivery_peer(props) as (client, _, received, _, _first):
+        tx = client.transports[0]
+        protocol = client.quic_association.protocol
+        stream = protocol._quic._streams[tx.stream_id]
+        credit = stream.max_stream_data_remote
+        stream.max_stream_data_remote = 0
+        await client.send(b"partial progress")
+        await _wait_until(lambda: tx._delivery_timer is not None)
+        original_deadline = tx._delivery_timer.when()
+        await asyncio.sleep(0.35)
+        stream.max_stream_data_remote = 4
+        protocol.transmit()
+        await _wait_until(lambda: tx._sender._buffer_start == 4)
+        await asyncio.sleep(0.35)
+        assert asyncio.get_running_loop().time() > original_deadline
+        assert client.state is taps.ConnectionState.ESTABLISHED
+        stream.max_stream_data_remote = credit
+        protocol.transmit()
+        await _wait_until(lambda: received[tx.stream_id] == b"partial progress" and not tx._delivery_pending())
+        assert tx._delivery_timer is None
+
+
+@pytest.mark.asyncio
+async def test_quic_listener_conn_timeout_ignores_rate_wait_but_bounds_partial_send():
+    pytest.importorskip("aioquic")
+    props = _quic_properties().set_property("connTimeout", 0.25).set_property("maxSendRate", 32)
+    listener = await _start_quic_listener(transport_properties=props)
+    client = None
+    try:
+        client = await _connect_quic_stream(listener)
+        await client.send(b"request")
+        server = await listener.accept(timeout=3)
+        tx = server.transports[0]
+        await server.send(b"abcdefgh")
+        assert (await client.receive(4, 4, timeout=1)).data == b"abcd"
+        await _wait_until(lambda: not tx._delivery_pending())
+        await asyncio.sleep(0.35)
+        assert tx._delivery_timer is None and server.state is taps.ConnectionState.ESTABLISHED
+        server.set_property("maxSendRate", "Unlimited")
+        assert (await client.receive(4, 4, timeout=1)).data == b"efgh"
+        await _wait_until(lambda: not tx._delivery_pending())
+        # Only the first chunk will fit in aioquic. The blocked Send must
+        # fail even though it has not yet emitted Sent.
+        association = server.quic_association
+        association.stream_write_buffer_high_water = 4
+        association.protocol._quic._streams[tx.stream_id].max_stream_data_remote = 8
+        await server.send(b"ijklmnop")
+        await server.wait_closed(timeout=2)
+        assert isinstance(server.last_error, TimeoutError)
+        await client.wait_closed(timeout=2)
+        assert isinstance(client.last_error, QuicStreamError)
+        events = [e["name"] for e in server.get_event_history()]
+        assert events.count("sent") == events.count("send_error") == events.count("connection_error") == 1
+        assert not association._timed_streams and not association._transport_state_waiters
+    finally:
+        if client is not None:
+            await client.quic_association.abort_association("timeout test cleanup")
+        await _stop_and_drain_listener(listener)
+
+
+@pytest.mark.asyncio
+async def test_quic_conn_timeout_live_changes_and_stalled_close_are_stream_local():
+    async with _delivery_peer(datagrams=True) as (client, peer, received, _, _first):
+        sibling = await client.clone()
+        channel = await client.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        tx, other = client.transports[0], sibling.transports[0]
+        association = client.quic_association
+        association.protocol._quic._streams[tx.stream_id].max_stream_data_remote = 4
+        await client.send(b"partly blocked")
+        await _wait_until(lambda: tx._sender is not None and tx._sender._buffer_start == 4)
+        assert not association._timed_streams
+        sibling.set_property("connTimeout", 0.2)
+        assert association._timed_streams == {tx}
+        client.set_property("connTimeout", 10)
+        await asyncio.sleep(0.3)
+        assert client.state is taps.ConnectionState.ESTABLISHED
+        sibling.default_property("connTimeout")
+        assert not association._timed_streams and tx._delivery_timer is None
+        assert client.get_property("propertyEffects")["connTimeout"] == "disabled"
+
+        client.set_property("connTimeout", 10)
+        stalled_since = tx._delivery_progress_at
+        await asyncio.sleep(0.15)
+        await client.send(b"more")
+        closing = client.close()
+        await sibling.send(b"sibling")
+        await _wait_until(lambda: received[other.stream_id] == b"sibling" and not other._delivery_pending())
+        assert not closing.done() and tx._delivery_progress_at == stalled_since
+        # Already overdue: apply the new limit to the stall, not to the Set call.
+        channel.set_property("connTimeout", 0.1)
+        assert tx._delivery_timer.when() == stalled_since + 0.1
+        await asyncio.wait_for(closing, 2)
+        assert isinstance(client.last_error, TimeoutError)
+        assert received[tx.stream_id] == b"part"
+        assert tx.raw_closed and not association._timed_streams
+        await sibling.send(b" survives")
+        await _wait_until(lambda: received[other.stream_id] == b"sibling survives")
+        await channel.send(b"also survives")
+        assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"also survives"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("drop_packet", [False, True])
 async def test_quic_last_stream_close_delivers_all_data_and_fin(drop_packet, monkeypatch):
     async with _delivery_peer() as (client, _, received, fins, _first_read):
@@ -997,6 +1180,7 @@ async def test_quic_closing_flow_blocked_stream_leaves_sibling_usable():
 @pytest.mark.parametrize("failure", ["association-error", "association-no-error", "stop-no-error", "local-abort"])
 async def test_quic_shutdown_before_delivery_never_reports_closed(failure):
     async with _delivery_peer() as (client, peer, received, _, first_read):
+        client.set_property("connTimeout", 10)
         sid = client.transports[0].stream_id
         client.quic_association.protocol._quic._streams[sid].max_stream_data_remote = 512
         await client.send(b"x" * 32768)
@@ -1016,6 +1200,7 @@ async def test_quic_shutdown_before_delivery_never_reports_closed(failure):
         assert events.count("connection_error") == 1 and "closed" not in events
         assert isinstance(client.last_error, ConnectionError)
         assert not client.quic_association._transport_state_waiters
+        assert not client.quic_association._timed_streams
 
 
 def test_quic_session_ticket_caches_are_bounded_expiring_and_isolated(

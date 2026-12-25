@@ -516,9 +516,14 @@ Properties and groups
        DATAGRAM channels enforce both caps independently of sibling
        streams, while checking the encoded datagram against the negotiated
        QUIC payload limit.
-       Unsupported requests for
-       RFC 5482 TCP User Timeout advertisement, QUIC stream
-       Connection timeouts, and concurrent multipath policies are rejected
+       QUIC streams enforce ``connTimeout`` (Section 8.1.3) independently
+       using contiguous acknowledgment progress and a group-wide duration.
+       Live loopback tests in ``tests/test_quic_integration.py`` cover lost
+       ACKs, recovery after packet loss, partial progress, live changes,
+       a flow-blocked Send and Close, and isolation from idle time, local
+       rate waits, sibling streams and DATAGRAM loss.
+       Unsupported requests for RFC 5482 TCP User Timeout advertisement
+       and concurrent multipath policies are rejected
        explicitly without closing an established Connection. UDP receive
        checksum minima are enforced or the candidate is excluded;
        minimum-rate and some platform-specific effects remain advisory.
