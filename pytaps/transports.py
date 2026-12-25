@@ -2676,7 +2676,11 @@ class QuicAssociationManager:
         quic = self.protocol._quic
         remote_limit = quic._remote_max_datagram_frame_size
         configuration = getattr(quic, "_configuration", None)
-        packet_limit = getattr(configuration, "max_datagram_size", 1200)
+        packet_limit = getattr(configuration, "max_datagram_size", None)
+        if packet_limit is None:
+            packet_limit = getattr(quic, "_max_datagram_size", None)
+        if packet_limit is None:
+            packet_limit = 1200
         return max(
             0,
             min(

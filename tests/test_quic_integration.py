@@ -2478,6 +2478,25 @@ async def test_quic_parallel_backpressured_streams_wake_every_sender():
 
 
 @pytest.mark.asyncio
+async def test_quic_datagram_snapshot_with_unset_configured_packet_size(monkeypatch):
+    async with _delivery_peer(datagrams=True) as (stream, peer, _, _, _first):
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        limit = channel.get_property("sendMsgMaxLen")
+        quic = channel.quic_association.protocol._quic
+        # A live connection already has its packet budget. Reading the
+        # group snapshot must not depend on a populated configuration hint.
+        with monkeypatch.context() as patch:
+            patch.setattr(quic._configuration, "max_datagram_size", None)
+            assert channel.get_properties()["readOnly"]["sendMsgMaxLen"] == limit
+            await channel.send(b"d" * limit)
+            assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"d" * limit
+            patch.setattr(quic, "_max_datagram_size", quic._max_datagram_size + 64)
+            assert channel.get_property("sendMsgMaxLen") == limit + 64
+            patch.setattr(quic, "_remote_max_datagram_frame_size", 100)
+            assert channel.get_property("sendMsgMaxLen") == 91
+
+
+@pytest.mark.asyncio
 async def test_quic_datagram_limits_and_pending_queue_are_bounded():
     pytest.importorskip("aioquic")
     listener = await _start_quic_listener()
