@@ -2690,8 +2690,11 @@ async def test_quic_unsafe_initiate_with_send_resumes_without_zero_rtt():
 
 
 @pytest.mark.asyncio
-async def test_quic_rejected_zero_rtt_reconnects_and_sends_once():
+@pytest.mark.parametrize("requeue", [None, "complete", "partial"])
+async def test_quic_rejected_zero_rtt_reconnects_and_sends_once(monkeypatch, requeue):
     pytest.importorskip("aioquic")
+    from aioquic.quic.packet_builder import QuicDeliveryState
+
     client_context = taps.ConnectionContext()
     listener = await _start_quic_listener()
     await _bootstrap_quic_ticket(listener, client_context)
@@ -2700,35 +2703,60 @@ async def test_quic_rejected_zero_rtt_reconnects_and_sends_once():
         server=True,
     )
 
-    connection = await _connect_quic_stream(
-        listener,
-        connection_context=client_context,
-        initiate_with_send=b"replayed-after-rejection",
-        message_context=taps.MessageContext(
-            safely_replayable=True,
-        ),
-    )
-    server_connection = await listener.accept(timeout=3)
-    received = await server_connection.receive(
-        min_incomplete_length=1,
-        timeout=3,
-    )
-    association = connection.quic_association
+    payload = b"replayed-after-rejection"
+    requeued = []
+    if requeue:
+        completed = QuicAssociationManager.handshake_completed
+        if requeue == "partial":
+            limit = QuicAssociationManager._stream_write_limit
 
-    assert received.data == b"replayed-after-rejection"
-    assert received.get("isEarlyData") is False
-    assert association.session_resumed is False
-    assert association.early_data_attempted is True
-    assert association.early_data_accepted is False
-    assert association.early_data_rejected is True
-    assert listener._accepted_connections == []
-    assert [
-        event["name"]
-        for event in connection.get_event_history()
-    ].count("sent") == 1
+            def early_limit(association, transport):
+                return 4 if association._current_early_data_attempted else limit(association, transport)
 
-    await _close_connections(connection, server_connection)
-    await listener.stop()
+            monkeypatch.setattr(QuicAssociationManager, "_stream_write_limit", early_limit)
+
+        def requeue_before_transmit(association, event):
+            # Model a loss notification in the receive turn that rejects
+            # early data. aioquic transmits before the opener can resume.
+            if association._current_early_data_attempted and not event.early_data_accepted:
+                [tx] = association.stream_transports
+                size = tx._sender._buffer_stop
+                tx._sender.on_data_delivery(QuicDeliveryState.LOST, 0, size, False)
+                requeued.append((tx, size))
+            completed(association, event)
+
+        monkeypatch.setattr(QuicAssociationManager, "handshake_completed", requeue_before_transmit)
+
+    connections = []
+    try:
+        connection = await _connect_quic_stream(
+            listener,
+            connection_context=client_context,
+            initiate_with_send=payload,
+            message_context=taps.MessageContext(safely_replayable=True),
+            transport_properties=_quic_properties().set_property("connTimeout", 2) if requeue else None,
+        )
+        connections.append(connection)
+        server_connection = await listener.accept(timeout=3)
+        connections.append(server_connection)
+        received = await server_connection.receive(min_incomplete_length=len(payload), timeout=3)
+        association = connection.quic_association
+
+        assert received.data == payload
+        assert received.get("isEarlyData") is False
+        assert association.session_resumed is False
+        assert association.early_data_attempted is True
+        assert association.early_data_accepted is False
+        assert association.early_data_rejected is True
+        if requeue:
+            [(discarded, size)] = requeued
+            assert size == (4 if requeue == "partial" else len(payload))
+            assert discarded.raw_closed and discarded._delivery_timer is None
+        assert listener._accepted_connections == []
+        assert [event["name"] for event in connection.get_event_history()].count("sent") == 1
+    finally:
+        await _close_connections(*connections)
+        await _stop_and_drain_listener(listener)
 
 
 @pytest.mark.asyncio

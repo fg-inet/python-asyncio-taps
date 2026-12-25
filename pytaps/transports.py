@@ -1476,6 +1476,12 @@ class QuicAssociationManager:
             and not self.early_data_accepted
         ):
             self.early_data_rejected = True
+            # aioquic transmits again before the opener resumes. Suppress
+            # retransmission on this leg; only the fresh connection may
+            # deliver the queued InitiateWithSend.
+            for transport in self.stream_transports:
+                if transport._sender is not None:
+                    self.protocol._quic.reset_stream(transport.stream_id, QUIC_TAPS_ABORT_ERROR_CODE)
         if not self._handshake_complete_event.is_set():
             self._handshake_complete_event.set()
         owner = self._handshake_owner or self.listener
@@ -1770,6 +1776,9 @@ class QuicAssociationManager:
                 self._ensure_operational()
                 if transport.raw_closed or transport.connection._is_terminal():
                     raise ConnectionError("The QUIC stream is closed")
+                if self._current_early_data_attempted and self.early_data_rejected:
+                    # Handshake rejection while waiting for write credit.
+                    return False
                 # Once any prefix has been committed, finish the message in
                 # order even if its lifetime expires between rate windows.
                 lifetime = transport._remaining_lifetime(message_context) if not offset else None
@@ -2376,7 +2385,7 @@ class QuicAssociationManager:
                     )
                 )
             await self.complete_handshake(connection)
-            if early_message_sent and self.early_data_rejected:
+            if self._current_early_data_attempted and self.early_data_rejected:
                 restarted = await self._restart_after_early_rejection(
                     connection,
                     transport,
