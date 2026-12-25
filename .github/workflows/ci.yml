@@ -171,7 +171,7 @@ jobs:
           sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 
-      - name: Verify UDP DF and MTU on an isolated IPv4 loopback
+      - name: Verify UDP DF, MTU and TCP/TLS keep-alive on isolated IPv4 loopback
         if: matrix.python-version == '3.14'
         shell: bash
         run: |
@@ -186,7 +186,8 @@ jobs:
             ip link set dev lo mtu 1500 up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
-              "$2" -m pytest -q -W error tests/test_udp_fragmentation.py
+              PYTAPS_REQUIRE_TCP_CAPTURE=1 "$2" -m pytest -q -W error tests/test_udp_fragmentation.py \
+                tests/test_tcp_metrics.py::test_tcp_keep_alive_on_wire
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
       - name: Measure TCP group contention with symmetric and impaired paths

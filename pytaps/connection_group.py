@@ -425,6 +425,14 @@ class ConnectionGroup:
     def _apply_shared_properties(self, connection):
         for prop, value in self.shared_connection_properties.items():
             connection.transport_properties.connection_properties[prop] = value
+        # An explicit Disabled overrides a selection request for default
+        # probes. Preserve that distinction for later peer-created streams.
+        first = self.connections[0].transport_properties
+        explicit = connection.transport_properties.explicit_connection_properties
+        if "keepAliveTimeout" in first.explicit_connection_properties:
+            explicit.add("keepAliveTimeout")
+        else:
+            explicit.discard("keepAliveTimeout")
 
     def _transfer_connection_context(self, connection):
         previous_context = connection.connection_context

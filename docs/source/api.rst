@@ -912,8 +912,26 @@ stream, including during graceful Close, and reports a ConnectionError
 with a Python ``TimeoutError`` as its reason. It does not configure QUIC's
 association idle timeout.
 
-TCP keepalive and local reliable-delivery timeout requests use operating-system
-socket options where available. Capacity profiles map to the RFC-recommended
+Keep-alive is off by default. Request it with ``properties.require("keepAlive")``
+or ``properties.prefer("keepAlive")`` before establishment, or set a positive
+idle interval in seconds with ``connection.set_property("keepAliveTimeout", 5)``.
+An explicit ``"Disabled"`` switches probes off, even after a selection request.
+``connection.default_property("keepAliveTimeout")`` restores the selection
+behavior. Prohibiting ``keepAlive`` prevents probes. A numeric interval
+greater than a numeric ``connTimeout`` suppresses probes; equality is allowed.
+Changes to either timeout apply to the whole Connection Group.
+
+TCP and TLS/TCP use the kernel's idle period unless overridden. The socket
+options are platform-dependent and use integral seconds (rounded down,
+minimum one second). On QUIC the default is 15 seconds or half the peer's
+advertised nonzero idle timeout, whichever is shorter. One timer covers all
+streams and the DATAGRAM channel on an association. Outgoing packets defer
+the next PING. PING acknowledgments do not advance stream delivery. An
+explicit interval does not change the negotiated QUIC idle timeout; choose
+an interval short enough to precede it. Ordinary UDP does not send probes.
+
+TCP local reliable-delivery timeout requests use operating-system socket
+options where available. Capacity profiles map to the RFC-recommended
 DSCP classes on ordinary TCP and UDP sockets. Priority, minimum-rate, sender
 checksum length, fragmentation, and segmentation requests remain advisory where
 the selected backend cannot enforce them. The read-only ``propertySupport``

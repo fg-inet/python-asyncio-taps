@@ -296,7 +296,7 @@ PROTOCOLS = [
         "fullChecksumSend": True,
         "fullChecksumRecv": True,
         "congestionControl": True,
-        "keepAlive": False,
+        "keepAlive": True,
         # QUIC migration provides validated path handover. This does not
         # advertise concurrent multipath scheduling.
         "multipath": True,
@@ -366,7 +366,7 @@ CONNECTION_PROPERTY_SUPPORT = {
         "recvChecksumLen": "enforced",
         "connPriority": "advisory",
         "connTimeout": "enforced",
-        "keepAliveTimeout": "no-op",
+        "keepAliveTimeout": "enforced",
         "connScheduler": "sender-side",
         "connCapacityProfile": "advisory",
         "multipathPolicy": "handover-only",
@@ -480,6 +480,9 @@ def get_protocol_capabilities(protocol_name, transport_properties=None):
         if protocol["name"] != protocol_name:
             continue
         capabilities = protocol.copy()
+        if transport_properties is not None and transport_properties.get("keepAlive") is PreferenceLevel.PROHIBIT:
+            # Optional probes can be switched off without excluding the stack.
+            capabilities["keepAlive"] = False
         if (protocol_name == "udp" and transport_properties is not None
                 and transport_properties.get("recvChecksumLen") == 0
                 and transport_properties.get("fullChecksumRecv") is PreferenceLevel.PROHIBIT):

@@ -162,7 +162,7 @@ async def _close_connections(*connections):
 
 
 @asynccontextmanager
-async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=None):
+async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=None, quic_logger=None, idle_timeout=60):
     """Observe STREAM and optional DATAGRAM frames at a stock QUIC peer."""
     pytest.importorskip("aioquic")
     from aioquic.asyncio import serve
@@ -192,7 +192,8 @@ async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=N
                 peers.set_result(self)
             super().quic_event_received(event)
 
-    config = QuicConfiguration(is_client=False, alpn_protocols=["taps-quic-test"])
+    config = QuicConfiguration(is_client=False, alpn_protocols=["taps-quic-test"],
+                               quic_logger=quic_logger, idle_timeout=idle_timeout)
     if datagrams:
         config.max_datagram_frame_size = 65536
     config.load_cert_chain(SERVER_CERTIFICATE, SERVER_CERTIFICATE)
@@ -935,6 +936,143 @@ async def test_quic_listener_datagram_receive_budget_and_impossible_message(fram
     finally:
         await _close_connections(*connections)
         await _stop_and_drain_listener(listener)
+
+
+def _wire_pings(log):
+    return [
+        event["time"]
+        for trace in log.to_dict()["traces"]
+        for event in trace["events"] if event["name"] == "transport:packet_received"
+        for frame in event["data"]["frames"] if frame["frame_type"] == "ping"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_quic_keep_alive_default_preserves_short_idle_association():
+    pytest.importorskip("aioquic")
+    from aioquic.quic.logger import QuicLogger
+
+    log = QuicLogger()
+    props = _quic_properties().require("keepAlive")
+    async with _delivery_peer(props, quic_logger=log, idle_timeout=0.8) as (client, _, received, _, _first):
+        baseline = len(_wire_pings(log))
+        await asyncio.sleep(1.1)
+        assert len(_wire_pings(log)) >= baseline + 2
+        await client.send(b"still live")
+        await _wait_until(lambda: received[client.transports[0].stream_id] == b"still live")
+
+
+@pytest.mark.asyncio
+async def test_quic_keep_alive_one_wire_ping_per_idle_association():
+    pytest.importorskip("aioquic")
+    from aioquic.quic.logger import QuicLogger
+
+    log = QuicLogger()
+    props = _quic_properties().require("keepAlive")
+    async with _delivery_peer(props, datagrams=True, quic_logger=log) as (first, peer, received, _, _first):
+        assoc = first.quic_association
+        timer = assoc._keep_alive_timer
+        assert timer is not None
+        second = await first.clone()
+        channel = await first.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        assert second.quic_association is channel.quic_association is assoc
+        assert assoc._keep_alive_timer is timer and not timer.cancelled()
+        assert first.get_property("propertySupport")["connection"]["keepAliveTimeout"] == "enforced"
+        channel.set_property("keepAliveTimeout", 0.2)
+        assert timer.cancelled() and first.get_property("keepAliveTimeout") == 0.2
+        baseline = len(_wire_pings(log))
+        # Alternate real packets across members for more than two intervals.
+        for member in (first, second, channel) * 2:
+            await member.send(b"busy")
+            await asyncio.sleep(0.08)
+        assert len(_wire_pings(log)) == baseline
+        assert peer.datagrams.qsize() == 2
+        assert all(received[c.transports[0].stream_id] == b"busybusy" for c in (first, second))
+        await _wait_until(lambda: len(_wire_pings(log)) >= baseline + 2)
+        pings = _wire_pings(log)[baseline:]
+        assert len(pings) == 2 and pings[1] - pings[0] >= 175  # qlog milliseconds
+        second.set_property("keepAliveTimeout", 1)
+        await asyncio.sleep(0.3)
+        assert len(_wire_pings(log)) == baseline + 2
+        first.set_property("keepAliveTimeout", 0.2)
+        await _wait_until(lambda: len(_wire_pings(log)) >= baseline + 3)
+        channel.set_property("connTimeout", 0.1)
+        assert assoc._keep_alive_timer is None
+        await asyncio.sleep(0.3)
+        assert len(_wire_pings(log)) == baseline + 3
+        second.set_property("connTimeout", 0.2)
+        await _wait_until(lambda: len(_wire_pings(log)) >= baseline + 4)
+        first.set_property("keepAliveTimeout", "Disabled")
+        await asyncio.sleep(0.3)
+        assert assoc._keep_alive_timer is None and len(_wire_pings(log)) == baseline + 4
+        first.default_property("keepAliveTimeout")
+        assert assoc._keep_alive_timer is None  # Default interval still exceeds connTimeout.
+        first.default_property("connTimeout")
+        timer = assoc._keep_alive_timer
+        assert timer is not None and not timer.cancelled()
+        await first.close()
+        await second.close()
+        assert assoc._keep_alive_timer is timer and not timer.cancelled()
+        await channel.close()
+        assert timer.cancelled() and assoc._keep_alive_timer is None
+
+
+@pytest.mark.asyncio
+async def test_quic_listener_keep_alive_policy_survives_new_streams_and_handover():
+    pytest.importorskip("aioquic")
+    listener = await _start_quic_listener(transport_properties=_quic_properties().require("keepAlive"))
+    client = None
+    try:
+        client = await _connect_quic_stream(listener, transport_properties=_quic_properties(multipath="Active"))
+        await client.send(b"first")
+        first = await listener.accept(timeout=3)
+        assoc = first.quic_association
+        assert assoc._keep_alive_timer is not None
+        first.set_property("keepAliveTimeout", "Disabled")
+        clone = await client.clone()
+        await clone.send(b"second")
+        second = await listener.accept(timeout=3)
+        assert second.quic_association is assoc and assoc._keep_alive_timer is None
+        assert second.get_property("propertyEffects")["keepAliveTimeout"] == "disabled"
+
+        second.set_property("keepAliveTimeout", 10)
+        timer = assoc._keep_alive_timer
+        assert timer is not None
+        migrated = await client.migrate_path(taps.LocalEndpoint().with_address("127.0.0.1").with_port(0), timeout=3)
+        await _wait_for_path(first, remote_port=migrated["local"][1])
+        assert assoc._keep_alive_timer is timer and not timer.cancelled()
+        assert client.quic_association._keep_alive_timer is None
+        await second.close()
+        await first.close()
+        assert timer.cancelled() and assoc._keep_alive_timer is None
+    finally:
+        if client is not None:
+            await client.quic_association.abort_association("keep-alive test cleanup")
+        await _stop_and_drain_listener(listener)
+
+
+@pytest.mark.asyncio
+async def test_quic_keep_alive_ping_acks_do_not_rescue_stalled_stream():
+    pytest.importorskip("aioquic")
+    from aioquic.quic.logger import QuicLogger
+
+    log = QuicLogger()
+    props = _quic_properties().set_property("keepAliveTimeout", 0.1).set_property("connTimeout", 0.55)
+    async with _delivery_peer(props, quic_logger=log) as (client, _, received, _, _first):
+        sibling = await client.clone()
+        tx = client.transports[0]
+        assoc = client.quic_association
+        assoc.protocol._quic._streams[tx.stream_id].max_stream_data_remote = 4
+        await client.send(b"partly blocked")
+        await _wait_until(lambda: received[tx.stream_id] == b"part")
+        baseline = len(_wire_pings(log))
+        await client.wait_closed(timeout=2)
+        assert isinstance(client.last_error, TimeoutError)
+        assert len(_wire_pings(log)) >= baseline + 2
+        assert assoc._keep_alive_timer is not None
+        await sibling.send(b"still live")
+        await _wait_until(lambda: received[sibling.transports[0].stream_id] == b"still live")
+    assert assoc._keep_alive_timer is None
 
 
 @pytest.mark.asyncio

@@ -613,7 +613,7 @@ async def test_ready_records_establishment_performance_once():
     ("feature", "available_protocols"),
     [
         ("softErrorNotify", None),
-        ("keepAlive", {"quic"}),
+        ("keepAlive", {"udp"}),
     ],
 )
 def test_unimplemented_capabilities_cannot_satisfy_require(
@@ -627,6 +627,14 @@ def test_unimplemented_capabilities_cannot_satisfy_require(
         properties,
         available_protocols=available_protocols,
     ) == []
+
+
+def test_quic_keep_alive_is_optional_for_streams_and_datagrams():
+    for mode in ("Stream", "Datagram"):
+        props = taps.TransportProperties().set_property("_pytaps.quicTransportMode", mode)
+        for preference in (props.require, props.prohibit):
+            preference("keepAlive")
+            assert build_protocol_candidates(props, available_protocols={"quic"}) == ["quic"]
 
 
 def test_zero_rtt_requirement_selects_quic():
@@ -773,26 +781,30 @@ async def test_tcp_connection_properties_apply_available_socket_options(
 
     connection._apply_connection_properties()
 
-    assert (
-        socket.SOL_SOCKET,
-        socket.SO_KEEPALIVE,
-        1,
-    ) in transport.transport.socket.options
-    assert (
-        socket.IPPROTO_TCP,
-        keep_idle_option,
-        9,
-    ) in transport.transport.socket.options
+    options = transport.transport.socket.options
+    def enabled():
+        return [v for level, opt, v in options if (level, opt) == (socket.SOL_SOCKET, socket.SO_KEEPALIVE)][-1]
+
+    assert enabled() == 0
+    assert connection.get_property("propertyEffects")["keepAliveTimeout"] == "disabled:connTimeout"
     assert (
         socket.IPPROTO_TCP,
         user_timeout_option,
         2000,
     ) in transport.transport.socket.options
+    connection.set_property("keepAliveTimeout", 2)
+    assert enabled() == 1 and (socket.IPPROTO_TCP, keep_idle_option, 2) in options
     effects = connection.get_properties()["readOnly"]["propertyEffects"]
     assert effects["keepAlive"] == "applied:SO_KEEPALIVE"
     assert effects["keepAliveTimeout"] == "applied:TCP_KEEPIDLE"
     assert effects["connTimeout"] == "applied:TCP_USER_TIMEOUT"
     assert effects["tcp.userTimeoutValue"] == "unsupported:RFC5482"
+    connection.set_property("connTimeout", 1)
+    assert enabled() == 0
+    connection.set_property("connTimeout", "Disabled")
+    assert enabled() == 1
+    connection.set_property("keepAliveTimeout", "Disabled")
+    assert enabled() == 0
 
     connection._fail_initiate(RuntimeError("test cleanup"))
 

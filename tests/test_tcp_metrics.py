@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import socket
 import struct
 import sys
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from loopback_capture import capture_loopback
 from tcp_stream_peer import receive_peers
 
 import pytaps as taps
@@ -133,7 +135,7 @@ def test_isolated_ack_bursts_or_network_changes_cannot_set_a_peak():
 
 
 @asynccontextmanager
-async def tcp_pair(protocol, port=0):
+async def tcp_pair(protocol, port=0, *, properties=None):
     host = "127.0.0.1"
     server_tls = client_tls = taps.SecurityParameters.disabled()
     if protocol == "tls-tcp":
@@ -155,7 +157,7 @@ async def tcp_pair(protocol, port=0):
         }))
         pre = taps.Preconnection(
             local_endpoint=taps.LocalEndpoint().with_address(host), remote_endpoint=remote,
-            security_parameters=client_tls, connection_context=context,
+            security_parameters=client_tls, connection_context=context, transport_properties=properties,
         )
         client = await pre.initiate(timeout=3)
         accepted = await listener.accept(timeout=3)
@@ -166,6 +168,86 @@ async def tcp_pair(protocol, port=0):
                 conn.close()
                 await conn.wait_closed(timeout=3)
         await listener.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["tcp", "tls-tcp"])
+async def test_live_keep_alive_socket_options(protocol):
+    idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
+    if idle is None:
+        pytest.skip("platform has no TCP idle option")
+    props = taps.TransportProperties().require("keepAlive")
+    async with tcp_pair(protocol, properties=props) as (client, accepted):
+        for conn in (client, accepted):
+            sock = conn.transports[0]._transport_socket()
+            default = sock.getsockopt(socket.IPPROTO_TCP, idle)
+            assert bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)) == (conn is client)
+            conn.set_property("keepAliveTimeout", 7)
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            assert sock.getsockopt(socket.IPPROTO_TCP, idle) == 7
+            conn.set_property("keepAliveTimeout", "Disabled")
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 0
+            conn.default_property("keepAliveTimeout")
+            assert bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)) == (conn is client)
+            if conn is client:
+                assert sock.getsockopt(socket.IPPROTO_TCP, idle) == default
+        await exchange(client, accepted)
+
+
+async def _next_segment(capture, pattern):
+    while True:
+        line = await capture.stdout.readline()
+        assert line, "tcpdump exited during TCP probe capture"
+        match = re.search(pattern, line)
+        if match:
+            return int(match.group(1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["tcp", "tls-tcp"])
+async def test_tcp_keep_alive_on_wire(protocol):
+    props = taps.TransportProperties().set_property("connTimeout", 2).set_property("keepAliveTimeout", 1)
+    async with tcp_pair(protocol, properties=props) as (client, accepted):
+        sock = client.transports[0]._transport_socket()
+        port = sock.getpeername()[1]
+        async with capture_loopback("tcp", port, "-S", "-vv", "--immediate-mode") as capture:
+            async def mark():
+                await client.send(b"mark")
+                assert (await accepted.receive(4, 4, timeout=2)).data == b"mark"
+                return await asyncio.wait_for(_next_segment(capture, rb"seq \d+:(\d+),"), 3)
+
+            async def probe(end, timeout=4):
+                # A keep-alive has no payload and probes SND.NXT - 1.
+                seq = await asyncio.wait_for(_next_segment(capture, rb"Flags \[\.\].*seq (\d+), .*length 0\b"), timeout)
+                assert seq == (end - 1) % (1 << 32)
+
+            end = await mark()
+            await probe(end)
+            client.set_property("keepAliveTimeout", 2)  # equal to connTimeout
+            end = await mark()
+            with pytest.raises(asyncio.TimeoutError):
+                await probe(end, 1.4)
+            await probe(end)
+            client.set_property("keepAliveTimeout", 4)  # exceeds connTimeout
+            assert not sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            end = await mark()
+            with pytest.raises(asyncio.TimeoutError):
+                await probe(end, 1.4)
+            client.set_property("keepAliveTimeout", 1)
+            await probe(end)
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                client.set_property("connTimeout", 0.5)
+                assert not sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+                end = await mark()
+                with pytest.raises(asyncio.TimeoutError):
+                    await probe(end, 1.4)
+                client.set_property("connTimeout", 1)
+                await probe(end)
+            client.set_property("keepAliveTimeout", "Disabled")
+            end = await mark()
+            with pytest.raises(asyncio.TimeoutError):
+                await probe(end, 1.4)
+            await exchange(client, accepted)
 
 
 async def exchange(client, accepted):

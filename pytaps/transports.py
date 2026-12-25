@@ -40,6 +40,7 @@ try:
         ConnectionTerminated,
         DatagramFrameReceived,
         HandshakeCompleted,
+        PingAcknowledged,
         StopSendingReceived,
         StreamDataReceived,
         StreamReset,
@@ -58,6 +59,7 @@ except ImportError:
     ConnectionTerminated = None
     DatagramFrameReceived = None
     HandshakeCompleted = None
+    PingAcknowledged = None
     StopSendingReceived = None
     StreamDataReceived = None
     StreamReset = None
@@ -72,6 +74,7 @@ QUIC_ASSOCIATION_WRITE_BUFFER_HIGH_WATER = 4 * 1024 * 1024
 QUIC_STREAM_WRITE_BUFFER_HIGH_WATER = 256 * 1024
 QUIC_TAPS_ABORT_ERROR_CODE = 0x100
 QUIC_MAX_EARLY_DATA = 0xFFFFFFFF
+QUIC_DEFAULT_KEEP_ALIVE = 15
 CAPACITY_PROFILE_DSCP = {
     "Default": 0,
     "Scavenger": 1,
@@ -80,6 +83,23 @@ CAPACITY_PROFILE_DSCP = {
     "Constant-Rate Streaming": 26,
     "Capacity-Seeking": 10,
 }
+
+
+def _keep_alive_interval(properties, default_interval):
+    """Resolve the Selection request and RFC 9622 Section 8.1.4 overrides."""
+    preference = properties.get("keepAlive")
+    if preference is PreferenceLevel.PROHIBIT:
+        return None, "disabled:prohibited"
+    interval = properties.get("keepAliveTimeout")
+    if interval == "Disabled":
+        if ("keepAliveTimeout" in properties.explicit_connection_properties
+                or preference not in {PreferenceLevel.REQUIRE, PreferenceLevel.PREFER}):
+            return None, "disabled"
+        interval = default_interval
+    timeout = properties.get("connTimeout")
+    if timeout != "Disabled" and (interval is None or interval > timeout):
+        return None, "disabled:connTimeout"
+    return interval, None
 
 
 def _normalize_quic_host(host):
@@ -364,12 +384,16 @@ class PytapsQuicProtocol(
             self.association._record_received_payload(addr, transport_token, size, arrival)
 
     def transmit(self):
+        before = self._quic._packet_number
         if (not self._quic._is_client and len(self._quic._network_paths) > 1
                 and not hasattr(self._quic, "_send_probing_frames")):
             send_standby_responses(self._quic, self._transport, self._loop.time())
         pending = self._quic._datagrams_pending
         queued = len(pending)
         super().transmit()
+        # transmit() also runs on receive-only turns with nothing to send.
+        if self._quic._packet_number != before and self.association.protocol is self:
+            self.association._last_packet_sent = self._loop.time()
         if queued and len(pending) < queued:
             channel = self.association.datagram_transport
             if channel is not None and not pending:
@@ -410,6 +434,9 @@ class PytapsQuicProtocol(
             and isinstance(event, HandshakeCompleted)
         ):
             self.association.handshake_completed(event)
+        elif PingAcknowledged is not None and isinstance(event, PingAcknowledged):
+            if event.uid == id(self.association):
+                self.association._keep_alive_pending = False
         elif StreamReset is not None and isinstance(event, StreamReset):
             self.association.stream_event_received(
                 event.stream_id,
@@ -447,6 +474,10 @@ class QuicAssociationManager:
         self.child_associations = set()
         self.stream_transports = set()
         self._timed_streams = set()
+        self._keep_alive_timer = None
+        self._keep_alive_interval = None
+        self._keep_alive_pending = False
+        self._last_packet_sent = None
         self.streams_by_id = {}
         self.datagram_transport = None
         self.pending_datagrams = []
@@ -2812,6 +2843,47 @@ class QuicAssociationManager:
         self.register_datagram(transport)
         await transport.passive_open_datagram()
 
+    def apply_keep_alive(self, transport):
+        default = QUIC_DEFAULT_KEEP_ALIVE
+        remote_idle = getattr(self.protocol._quic, "_remote_max_idle_timeout", None)
+        if remote_idle:
+            default = min(default, remote_idle / 2)
+        interval, disabled = _keep_alive_interval(transport.connection.transport_properties, default)
+        for prop in ("keepAlive", "keepAliveTimeout"):
+            transport._record_property_effect(prop, disabled or "applied:QUIC_PING")
+        if interval == self._keep_alive_interval or self._closing or self._terminated:
+            return
+        self._stop_keep_alive()
+        if interval is not None:
+            self._keep_alive_interval = interval
+            if self._last_packet_sent is None:
+                self._last_packet_sent = self.loop.time()
+            self._keep_alive_timer = self.loop.call_at(self._last_packet_sent + interval, self._keep_alive_due)
+
+    def _stop_keep_alive(self):
+        if self._keep_alive_timer is not None:
+            self._keep_alive_timer.cancel()
+            self._keep_alive_timer = None
+        self._keep_alive_interval = None
+
+    def _keep_alive_due(self):
+        self._keep_alive_timer = None
+        interval = self._keep_alive_interval
+        if interval is None or self._terminated or self._closing or self.protocol is None:
+            return
+        now = self.loop.time()
+        deadline = self._last_packet_sent + interval
+        if now >= deadline:
+            # One PING per association, not per stream. aioquic handles
+            # loss recovery; do not queue more probes behind an unacked one.
+            if self.handshake_complete and not self._keep_alive_pending and not self.migration_in_progress:
+                self._keep_alive_pending = True
+                self.protocol._quic.send_ping(id(self))
+                self.protocol.transmit()
+            deadline = max(now, self._last_packet_sent or now) + interval
+        if self._keep_alive_interval is not None:
+            self._keep_alive_timer = self.loop.call_at(deadline, self._keep_alive_due)
+
     def register_stream(self, transport):
         existing = self.streams_by_id.get(transport.stream_id)
         if existing is not None and existing is not transport:
@@ -2862,6 +2934,8 @@ class QuicAssociationManager:
         self.transport_state_changed()
 
     def _replace_anchor(self, removed_connection):
+        if not self.stream_transports and self.datagram_transport is None:
+            self._stop_keep_alive()
         if self.anchor_connection is not removed_connection:
             return
         candidates = [
@@ -2895,6 +2969,9 @@ class QuicAssociationManager:
         if self._terminated:
             return
         self._terminated = True
+        self._stop_keep_alive()
+        self._keep_alive_pending = False
+        self._last_packet_sent = None
         self._termination_error = error
         if not self._handshake_complete_event.is_set():
             self._handshake_complete_event.set()
@@ -4500,6 +4577,7 @@ class QuicTransport(FramedStreamTransport):
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
+        self.association.apply_keep_alive(self)
         timeout = self.connection.transport_properties.get("connTimeout")
         if timeout != self._delivery_timeout:
             self._delivery_timeout = timeout
@@ -5036,6 +5114,7 @@ class QuicDatagramTransport(FramedDatagramTransport):
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_datagram_rates()
+        self.association.apply_keep_alive(self)
         self.association._set_receive_cap(self, self._recv_window.byte_limit is not None)
         if self._send_window.byte_limit != previous_limit:
             self.association._reset_datagram_delivery_window()
@@ -5217,6 +5296,7 @@ class TcpTransport(FramedStreamTransport):
         self._delivery_estimator = None
         self._receive_estimator = None
         self._tls_session_key = self._tls_offered_id = self._pending_tls_ticket = None
+        self._default_keep_idle = None
 
     def _sample_tcp_ingress(self, size):
         conn = self.connection
@@ -5579,6 +5659,39 @@ class TcpTransport(FramedStreamTransport):
         if self.transport is not None:
             self.transport.close()
 
+    def _apply_keep_alive(self, properties, *, strict_property):
+        idle_option = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
+        if (self._default_keep_idle is None and idle_option is not None
+                and properties.get("keepAlive") in {PreferenceLevel.REQUIRE, PreferenceLevel.PREFER}):
+            # Remember the kernel default before a numeric override changes it.
+            try:
+                self._default_keep_idle = self._transport_socket().getsockopt(socket.IPPROTO_TCP, idle_option)
+            except (AttributeError, OSError):
+                pass
+        interval, disabled = _keep_alive_interval(properties, self._default_keep_idle)
+        strict = strict_property in {"keepAliveTimeout", "connTimeout"}
+        # Set the idle period on an enabled socket so an already idle
+        # connection can resume probing without another application write.
+        applied = self._set_socket_option(
+            socket.SOL_SOCKET, socket.SO_KEEPALIVE, int(not disabled),
+            "keepAlive", disabled or "applied:SO_KEEPALIVE",
+        )
+        if strict and not applied:
+            raise NotImplementedError("keepAliveTimeout is not supported by this TCP socket")
+        if disabled:
+            self._record_property_effect("keepAliveTimeout", disabled)
+        elif interval is None:
+            self._record_property_effect("keepAliveTimeout", "default:kernel")
+        else:
+            # TCP idle settings are integral seconds on Linux and Darwin.
+            if idle_option is None or not self._set_socket_option(
+                socket.IPPROTO_TCP, idle_option, max(1, int(interval)),
+                "keepAliveTimeout", "applied:TCP_KEEPIDLE",
+            ):
+                self._record_property_effect("keepAliveTimeout", "unsupported")
+                if strict:
+                    raise NotImplementedError("keepAliveTimeout is not supported by this TCP socket")
+
     def apply_connection_properties(self, *, strict_property=None):
         if self.transport is None:
             return
@@ -5591,57 +5704,8 @@ class TcpTransport(FramedStreamTransport):
         elif self._write_paused:
             self._arm_delivery_poll()
         self._apply_capacity_profile()
-        keep_alive = properties.get("keepAlive")
-        keep_alive_timeout = properties.get("keepAliveTimeout")
-        keep_alive_requested = (
-            keep_alive in {PreferenceLevel.REQUIRE, PreferenceLevel.PREFER}
-            or keep_alive_timeout != "Disabled"
-        )
-        if keep_alive_requested:
-            keep_alive_applied = self._set_socket_option(
-                socket.SOL_SOCKET,
-                socket.SO_KEEPALIVE,
-                1,
-                "keepAlive",
-                "applied:SO_KEEPALIVE",
-            )
-            if (
-                strict_property == "keepAliveTimeout"
-                and not keep_alive_applied
-            ):
-                raise NotImplementedError(
-                    "keepAliveTimeout is not supported by this TCP socket"
-                )
-        if keep_alive_timeout != "Disabled":
-            keep_idle_option = getattr(
-                socket,
-                "TCP_KEEPIDLE",
-                getattr(socket, "TCP_KEEPALIVE", None),
-            )
-            if keep_idle_option is None:
-                self._record_property_effect(
-                    "keepAliveTimeout",
-                    "unsupported",
-                )
-                if strict_property == "keepAliveTimeout":
-                    raise NotImplementedError(
-                        "keepAliveTimeout is not supported on this platform"
-                    )
-            else:
-                timeout_applied = self._set_socket_option(
-                    socket.IPPROTO_TCP,
-                    keep_idle_option,
-                    max(1, int(keep_alive_timeout)),
-                    "keepAliveTimeout",
-                    "applied:TCP_KEEPIDLE",
-                )
-                if (
-                    strict_property == "keepAliveTimeout"
-                    and not timeout_applied
-                ):
-                    raise NotImplementedError(
-                        "keepAliveTimeout is not supported by this TCP socket"
-                    )
+        if strict_property in {None, "keepAliveTimeout", "connTimeout"}:
+            self._apply_keep_alive(properties, strict_property=strict_property)
 
         user_timeout = None
         user_timeout_source = None

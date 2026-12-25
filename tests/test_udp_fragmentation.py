@@ -4,7 +4,6 @@ import errno
 import gc
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -12,6 +11,7 @@ import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import pytest
+from loopback_capture import capture_loopback
 
 import pytaps as taps
 from pytaps import udp
@@ -344,44 +344,11 @@ async def test_udp_message_one_byte_over_loopback_mtu(prop):
         assert events.empty()
 
 
-@asynccontextmanager
-async def capture_udp(port):
-    tcpdump = shutil.which("tcpdump")
-    if not tcpdump or sys.platform not in {"linux", "darwin"}:
-        if os.environ.get("PYTAPS_REQUIRE_UDP_CAPTURE") == "1":
-            pytest.fail("required loopback capture is unavailable")
-        pytest.skip("IPv4 wire check requires tcpdump on Linux or macOS")
-    capture = await asyncio.create_subprocess_exec(
-        tcpdump, "-p", "-i", "lo0" if sys.platform == "darwin" else "lo",
-        "-n", "-l", "-v", "-c", "3", f"ip and udp and dst host 127.0.0.1 and dst port {port}",
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "LC_ALL": "C"},
-    )
-    try:
-        while True:
-            line = await asyncio.wait_for(capture.stderr.readline(), 5)
-            if b"listening on" in line:
-                break
-            if any(reason in line.lower() for reason in (b"permission", b"operation not permitted")):
-                if os.environ.get("PYTAPS_REQUIRE_UDP_CAPTURE") == "1":
-                    pytest.fail(line.decode().strip())
-                pytest.skip(f"capture permission unavailable: {line.decode().strip()}")
-            assert line, "tcpdump exited before capture started"
-        yield capture
-    finally:
-        if capture.returncode is None:
-            try:
-                capture.terminate()
-            except ProcessLookupError:
-                pass
-        await capture.wait()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("listen", [False, True], ids=["initiator", "listener-peer"])
 async def test_udp_ipv4_df_on_wire(listen):
     async with udp_pair(listen) as (conn, peer, sock, events):
-        async with capture_udp(peer.getsockname()[1]) as capture:
+        async with capture_loopback("udp", peer.getsockname()[1], "-v", "-c", "3") as capture:
             # Linux commonly sets DF by default. Start from a known DF-off
             # socket so a no-op implementation cannot pass either assertion.
             opt = force_ipv4_df_off(sock)

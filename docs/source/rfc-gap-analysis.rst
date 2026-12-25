@@ -522,6 +522,15 @@ Properties and groups
        ACKs, recovery after packet loss, partial progress, live changes,
        a flow-blocked Send and Close, and isolation from idle time, local
        rate waits, sibling streams and DATAGRAM loss.
+       Keep-alive (Sections 6.2.10 and 8.1.4) uses kernel probes on TCP
+       and TLS/TCP and one idle PING timer per QUIC association. Live
+       changes to either timeout suppress probes when the keep-alive
+       interval exceeds the delivery timeout. Loopback captures in
+       ``tests/test_tcp_metrics.py`` check zero-payload probes at the
+       prior sequence number. Peer-decoded QUIC PINGs cover short idle
+       lifetimes, activity across clones and DATAGRAMs, and stalled
+       stream delivery despite acknowledged PINGs. Tests also check
+       timer ownership across handover and teardown.
        Unsupported requests for RFC 5482 TCP User Timeout advertisement
        and concurrent multipath policies are rejected
        explicitly without closing an established Connection. UDP receive
@@ -853,8 +862,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        estimate above delivered goodput. Darwin send peaks use unique TCP
        bytes acknowledged under sustained kernel backlog; they stay unknown
        without usable extended XNU counters. Neither measures general link
-       capacity. TCP Fast Open, RFC 5482 User Timeout
-       advertisement and broader keepalive controls remain incomplete.
+       capacity. TCP Fast Open and RFC 5482 User Timeout advertisement
+       remain incomplete. Keep-alive idle periods have kernel granularity;
+       probe retry intervals and counts remain OS policy.
    * - UDP
      - ``partial``
      - Datagram establishment, listening, per-peer Connections, transfer,
