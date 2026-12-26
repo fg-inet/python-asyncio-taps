@@ -50,7 +50,10 @@ try:
     from aioquic.quic.packet import pull_quic_header
     from .quic_datagram_metrics import DatagramDelivery
     from .quic_receive_metrics import ReceivedPayload
-    from .quic_probes import restore_path_challenges, send_standby_responses, take_path_challenges
+    from .quic_probes import (
+        reset_path_mtu, restore_path_challenges, restore_path_mtu, send_standby_responses,
+        supports_mtu_discovery, take_path_challenges,
+    )
 except ImportError:
     Buffer = None
     aioquic_serve = None
@@ -70,9 +73,8 @@ except ImportError:
 logger = setup_logger(__name__, "blue")
 
 QUIC_DATAGRAM_FRAME_SIZE = 65536
-# RFC 9000 Section 14: do not carry a larger path's packet budget across
-# a local rebind. This is a UDP payload limit, not a measured path MTU.
-QUIC_UDP_PAYLOAD_LIMIT = 1200
+# RFC 9000 Section 14: safe starting UDP payload, not a measured path MTU.
+QUIC_BASE_UDP_PAYLOAD = 1200
 QUIC_DATAGRAM_PACKET_OVERHEAD = 64
 QUIC_DATAGRAM_QUEUE_LIMIT = 64
 QUIC_ASSOCIATION_WRITE_BUFFER_HIGH_WATER = 4 * 1024 * 1024
@@ -289,7 +291,9 @@ def _build_quic_configuration(owner, *, is_client):
             else ["taps"]
         ),
         max_datagram_frame_size=QUIC_DATAGRAM_FRAME_SIZE,
-        max_datagram_size=QUIC_UDP_PAYLOAD_LIMIT,
+        # Native discovery starts at 1200 and probes up to the provider's
+        # default ceiling. A fixed larger value would bypass validation.
+        max_datagram_size=None if supports_mtu_discovery(QuicConnection) else QUIC_BASE_UDP_PAYLOAD,
     )
 
     if security_parameters:
@@ -378,6 +382,9 @@ class PytapsQuicProtocol(
             parent.fragmentation_effect if parent is not None and parent.server is not None
             else prevent_fragmentation(transport.get_extra_info("socket"))
         )
+        if self.association.fragmentation_effect != "unsupported" and supports_mtu_discovery(self._quic):
+            self._quic.enable_path_mtu_discovery()
+            self.association.path_mtu_discovery = True
         if self._quic._is_client:
             super().connection_made(transport)
         else:
@@ -533,6 +540,7 @@ class QuicAssociationManager:
         self._dscp = None
         self._capacity_effect = "unsupported"
         self.fragmentation_effect = "unsupported"
+        self.path_mtu_discovery = False
         self.streams_by_id = {}
         self.datagram_transport = None
         self.pending_datagrams = []
@@ -1126,6 +1134,10 @@ class QuicAssociationManager:
             self.protocol._receive_datagram(data, addr, token)
 
     def migration_transport_error(self, token, error):
+        # The kernel can reject an oversized probe synchronously. As on
+        # the initial socket, let QUIC loss recovery handle the missing ACK.
+        if self.path_mtu_discovery and isinstance(error, OSError) and error.errno == errno.EMSGSIZE:
+            return
         if (
             token is self._migration_transport_token
             and self._migration_waiter is not None
@@ -1368,7 +1380,11 @@ class QuicAssociationManager:
             )
 
             saved_challenges = take_path_challenges(quic, network_path)
+            saved_mtu = None
             try:
+                if self.path_mtu_discovery:
+                    saved_mtu = reset_path_mtu(quic)
+                    self._wake_transport_waiters()
                 if hasattr(network_path, "validation_deadline"):
                     network_path.validation_deadline = None
                 network_path.is_validated = False
@@ -1376,7 +1392,7 @@ class QuicAssociationManager:
                 migration_receive_floor = max(
                     network_path.bytes_received,
                     (network_path.bytes_sent + 4095) // 3,
-                    1200,
+                    QUIC_BASE_UDP_PAYLOAD,
                 )
                 network_path.bytes_received = migration_receive_floor
                 network_path.bytes_sent = 0
@@ -1437,6 +1453,8 @@ class QuicAssociationManager:
                     "bytes_sent"
                 ]
                 restore_path_challenges(quic, network_path, saved_challenges)
+                if saved_mtu is not None:
+                    restore_path_mtu(quic, saved_mtu)
                 if hasattr(network_path, "validation_deadline"):
                     network_path.validation_deadline = saved_network_state["validation_deadline"]
                 candidate_transport.close()
@@ -1722,6 +1740,8 @@ class QuicAssociationManager:
                 self.path_validation_failures
             ),
             "migrationInProgress": self.migration_in_progress,
+            "pathMtuDiscovery": self.path_mtu_discovery,
+            "maxUdpPayloadSize": self.max_udp_payload if quic is not None else None,
             "networkPaths": self._network_path_snapshots(),
             "maxObservedStreamBufferedBytes": (
                 self.max_observed_stream_buffered_bytes
@@ -2257,6 +2277,10 @@ class QuicAssociationManager:
         transport = getattr(self.server, "_transport", None)
         if transport is not None:
             self.fragmentation_effect = prevent_fragmentation(transport.get_extra_info("socket"))
+        if self.fragmentation_effect == "unsupported":
+            # aioquic.serve may automatically enable discovery on creation
+            # of child associations. Never probe an unprotected socket.
+            configuration.max_datagram_size = QUIC_BASE_UDP_PAYLOAD
         self._listener_datagram_received = self.server.datagram_received
         return self.server
 
@@ -2838,19 +2862,29 @@ class QuicAssociationManager:
         return max(0, min(frame_limit, udp_limit - header_and_tag) - 1)
 
     @property
-    def max_datagram_payload(self):
+    def max_udp_payload(self):
+        """Current sending budget for every member, including QUIC overhead."""
         quic = getattr(self.protocol, "_quic", None)
-        remote_limit = getattr(quic, "_remote_max_datagram_frame_size", None)
-        if not remote_limit:
-            return 0
         configuration = getattr(quic, "_configuration", None)
         configured = getattr(configuration, "max_datagram_size", None)
-        packet_limit = getattr(quic, "_max_datagram_size", None) or configured or QUIC_UDP_PAYLOAD_LIMIT
+        packet_limit = getattr(quic, "_max_datagram_size", None) or configured or QUIC_BASE_UDP_PAYLOAD
         if configured is not None:
             packet_limit = min(packet_limit, configured)
         peer_limit = getattr(quic, "_remote_max_udp_payload_size", None)
         if peer_limit is not None:
             packet_limit = min(packet_limit, peer_limit)
+        return packet_limit
+
+    @property
+    def max_datagram_payload(self):
+        quic = getattr(self.protocol, "_quic", None)
+        remote_limit = getattr(quic, "_remote_max_datagram_frame_size", None)
+        if not remote_limit:
+            return 0
+        packet_limit = self.max_udp_payload
+        capacity = getattr(quic, "get_datagram_frame_capacity", None)
+        if callable(capacity) and packet_limit == quic._max_datagram_size:
+            return capacity() or 0
         # aioquic sends DATAGRAM_WITH_LENGTH. Count the actual QUIC varint
         # rather than reserving eight length bytes even for tiny frames.
         payload = min(remote_limit - 2, packet_limit - QUIC_DATAGRAM_PACKET_OVERHEAD)

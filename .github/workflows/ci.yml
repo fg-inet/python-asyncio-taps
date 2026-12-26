@@ -15,7 +15,7 @@ jobs:
           python-version: '3.14'
       - run: python -m pip install -e '.[test,quic]'
       - name: Verify IPv4 and IPv6 QUIC DSCP and fragmentation controls
-        run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py -k 'not capture'
+        run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py tests/test_quic_path_mtu.py -k 'not capture'
       - name: Verify directional UDP and QUIC message limits
         run: python -m pytest -q -W error tests/test_message_limits.py
       - name: Verify TLS/TCP resumption and trust boundaries
@@ -208,7 +208,44 @@ jobs:
                 env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
                 PYTAPS_QUIC_TEST_MTU="$mtu" "$2" -m pytest -q -W error tests/test_quic_fragmentation.py -k capture
             done
+            # Two simultaneous local routes: the replacement address selects
+            # a 1280-byte path in both directions. Only this namespace changes.
+            ip link set dev lo mtu 1500
+            ip addr add 192.0.2.1/32 dev lo
+            ip addr add 192.0.2.2/32 dev lo
+            ip -6 addr add 2001:db8::1/128 dev lo nodad
+            ip -6 addr add 2001:db8::2/128 dev lo nodad
+            for family in -4 -6; do
+              if [ "$family" = -4 ]; then
+                narrow=192.0.2.2
+                prefix=192.0.2.0/24
+              else
+                narrow=2001:db8::2
+                prefix=2001:db8::/64
+              fi
+              ip "$family" route add local "$prefix" dev lo mtu 1280 table 101
+              ip "$family" rule add pref 100 lookup local
+              ip "$family" rule del pref 0 lookup local
+              ip "$family" rule add pref 10 from "$narrow" lookup 101
+              ip "$family" rule add pref 20 to "$narrow" lookup 101
+            done
+            setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+              env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
+              PYTAPS_QUIC_MTU_ROUTES=1 "$2" -m pytest -q -rfP --tb=short --show-capture=stdout -W error \
+              tests/test_quic_path_mtu.py
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
+
+      - name: Report QUIC path MTU evidence
+        if: always() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/udp-wire.log"
+          if [[ -f "$log" ]]; then
+            sed -n 's/^QUIC MTU: /::notice title=QUIC path MTU::/p' "$log"
+            if [[ "${{ job.status }}" == failure ]]; then
+              tail -25 "$log" | tr '\n' '|' | sed 's/^/::warning title=Wire diagnostics::/'
+            fi
+          fi
 
       - name: Measure TCP group contention with symmetric and impaired paths
         if: matrix.python-version == '3.14'

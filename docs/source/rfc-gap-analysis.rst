@@ -550,7 +550,8 @@ Properties and groups
        lengthless frames, handover, Final and Close, and full-size IPv4
        and IPv6 UDP datagrams on initiating and accepted Connections.
        QUIC and TCP stream FIN tests verify independent half-close.
-       Packet budgets remain conservative; the receive ceiling does not
+       QUIC DATAGRAM send limits follow the association's discovered UDP
+       payload budget. The receive ceiling does not
        measure the peer's path MTU or predict arbitrary Framer expansion.
    * - ``ConnectionGroup``
      - ``partial``
@@ -936,8 +937,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        checks both directions on mixed groups before and after handover.
        Linux CI captures headers at loopback MTUs 1500 and 1280, checking
        IPv4 DF and offset, absence of IPv6 Fragment headers and UDP payload
-       size. Tests also cover Message-local failure, recovery, unavailable
-       socket controls and rejection of an unprotected replacement path.
+       size. With protected sockets and a capable provider, native QUIC
+       DPLPMTUD raises the shared packet budget on probe acknowledgment.
+       ``tests/test_quic_path_mtu.py`` covers migration in both directions
+       between MTUs, lost probes, smaller successful probes, dynamic
+       DATAGRAM limits, shared stream packetization and rollback. This
+       tests routed loopback paths, not physical interface changes.
+       Tests also cover Message-local failure, recovery, unavailable socket
+       controls and rejection of an unprotected replacement path.
        Live RTT and congestion state are exposed, and migration-aware
        RTT plus fresh-association latency and success feed future candidate
        selection without counting cloned streams as new handshakes.
@@ -1025,7 +1032,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    a single IP packet per Message; QUIC streams explicitly reject
    ``noSegmentation``. QUIC DATAGRAMs enforce a single-frame limit and
    check fragmentation protection for both flags. The 1,200-byte UDP
-   budget is conservative, not adaptive path MTU discovery.
+   payload budget is the starting size and the fallback for providers
+   without discovery; probing does not guarantee an exact MTU.
    Per-Message DSCP is verified for ordinary UDP only. QUIC uses
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).

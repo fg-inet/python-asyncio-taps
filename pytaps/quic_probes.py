@@ -1,10 +1,36 @@
-"""Service authenticated standby-path probes not drained by aioquic 1.3."""
+"""Adapt aioquic path validation and MTU discovery to PyTAPS socket handover."""
 
 from aioquic.quic.configuration import SMALLEST_MAX_DATAGRAM_SIZE
 from aioquic.quic.connection import QuicConnectionState
 from aioquic.quic.packet import QuicFrameType, QuicPacketType
 from aioquic.quic.packet_builder import QuicPacketBuilder, QuicPacketBuilderStop
 from aioquic.tls import Epoch
+
+
+def supports_mtu_discovery(quic):
+    # Local socket replacement isn't visible to aioquic. Only opt in if
+    # we can also perform the reset it does on remote path promotion.
+    return (callable(getattr(quic, "enable_path_mtu_discovery", None))
+            and callable(getattr(quic, "_set_max_datagram_size", None)))
+
+
+def reset_path_mtu(quic):
+    """Detach outstanding probes before the first packet on a replacement socket."""
+    discovery = quic._loss.path_mtu_discovery
+    size = quic._max_datagram_size
+    quic._loss.path_mtu_discovery = None
+    # Update packetization, congestion control, pacing and queued DATAGRAMs
+    # together, just as aioquic does when the remote address changes.
+    quic._set_max_datagram_size(SMALLEST_MAX_DATAGRAM_SIZE)
+    return discovery, size
+
+
+def restore_path_mtu(quic, saved):
+    discovery, size = saved
+    # A probe in flight on the old path may have been resolved while
+    # detached. Restart an unfinished search rather than waiting forever.
+    quic._loss.path_mtu_discovery = discovery if size > SMALLEST_MAX_DATAGRAM_SIZE else None
+    quic._set_max_datagram_size(size)
 
 
 def take_path_challenges(quic, path):

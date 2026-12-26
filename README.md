@@ -98,8 +98,11 @@ tickets are cached in the shared `ConnectionContext`, and replay-safe
 DATAGRAMs with transparent rejection fallback. Active QUIC associations can
 also validate and hand over to a new local UDP path under
 `multipathPolicy=Handover`; the resulting `PathChange` is shared across the
-Connection Group and failed validation rolls back to the old socket. Live
-QUIC RTT plus fresh-association latency and success history feed a bounded,
+Connection Group and failed validation rolls back to the old socket.
+With aioquic 1.10 and fragmentation protection, QUIC probes for a larger
+packet size on each path. Streams and DATAGRAMs share one sending budget.
+Older providers without discovery retain the 1,200-byte UDP payload budget.
+Live QUIC RTT plus fresh-association latency and success history feed a bounded,
 expiring `ConnectionContext` performance cache for future candidate ordering.
 See [`examples/quic_example`](examples/quic_example/README.md) for a runnable
 two-host demo.

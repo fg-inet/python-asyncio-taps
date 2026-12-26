@@ -117,7 +117,10 @@ async def test_quic_one_way_datagram_negotiation(monkeypatch, disabled):
 
 
 @pytest.mark.asyncio
-async def test_quic_receive_is_not_capped_by_our_outgoing_packet_size():
+async def test_quic_receive_is_not_capped_by_our_outgoing_packet_size(monkeypatch):
+    # Keep only our sender at the base size while the peer uses larger packets.
+    pytest.importorskip("aioquic")
+    monkeypatch.setattr(transports, "supports_mtu_discovery", lambda quic: False)
     async with _delivery_peer(datagrams=True, packet_size=1400) as (first, peer, *_):
         channel = await first.clone(connection_properties=DATAGRAM)
         payload = b"x" * 1300

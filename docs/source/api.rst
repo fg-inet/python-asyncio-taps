@@ -346,6 +346,13 @@ The ``quicAssociation`` read-only snapshot includes ``currentPath``,
 properties expose their shared current and previous path and path-change
 count.
 
+``quicAssociation["pathMtuDiscovery"]`` indicates whether native discovery
+is enabled. ``quicAssociation["maxUdpPayloadSize"]`` is the current outgoing
+UDP payload budget in bytes, **including** QUIC overhead. It is shared by
+all streams and the DATAGRAM channel on that association. To size an
+application datagram, query ``sendMsgMaxLen`` on the DATAGRAM Connection
+instead. The peer's sending budget is independent.
+
 Measured performance state
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -724,9 +731,23 @@ from the kernel path MTU; without an estimate, ordinary UDP reports
 
 On QUIC, IP fragmentation protection is a socket policy, not a per-Message
 toggle. PyTAPS requests IPv4 DF or IPv6 source-fragmentation prevention
-before the handshake and on replacement paths. It uses a conservative
-1,200-byte UDP payload budget, not a measurement of path MTU. A protected
-association will not migrate to a socket without the protection.
+before the handshake and on replacement paths. A protected association
+will not migrate to a socket without the protection.
+
+On protected sockets with native aioquic discovery (tested with 1.10),
+the association starts with a 1,200-byte UDP payload budget. After
+handshake confirmation, aioquic probes larger sizes with padded PINGs.
+Only acknowledged probes raise the budget. The provider may retry or
+try smaller probes after loss, or fall back to the base size if a path
+stops carrying large packets. This is a safe sending size, not necessarily
+the largest possible MTU. Without discovery or fragmentation protection
+the budget stays at 1,200 bytes.
+
+Local handover resets the budget before sending on the new socket.
+Failed validation restores the previous validated budget. Peer address
+changes use aioquic's native path reset. The DATAGRAM send limits follow
+the current size without changing ``recvMsgMaxLen``; an application should
+recheck the limit after a path change or size error.
 
 * Streams support ``noFragmentation`` by allowing QUIC to divide a large
   Message across protected packets. They reject ``noSegmentation`` with

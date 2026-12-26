@@ -2637,6 +2637,8 @@ async def test_quic_datagram_snapshot_with_unset_configured_packet_size(monkeypa
             assert channel.get_properties()["readOnly"]["sendMsgMaxLen"] == limit
             await channel.send(b"d" * limit)
             assert (await asyncio.wait_for(peer.datagrams.get(), 1))[1] == b"d" * limit
+            # A probe ACK may have increased the budget during the exchange.
+            limit = channel.get_property("sendMsgMaxLen")
             patch.setattr(quic, "_max_datagram_size", quic._max_datagram_size + 64)
             assert channel.get_property("sendMsgMaxLen") == limit + 64
             patch.setattr(quic, "_remote_max_datagram_frame_size", 100)
@@ -2674,6 +2676,7 @@ async def test_quic_datagram_limits_and_pending_queue_are_bounded():
     pending_before = client_datagram.quic_association.resource_snapshot()[
         "pendingOutboundDatagrams"
     ]
+    limit = client_datagram.get_property("sendMsgMaxLen")
     await client_datagram.send(b"x" * (limit + 1))
     _, reason, failed_connection = await asyncio.wait_for(
         send_error,

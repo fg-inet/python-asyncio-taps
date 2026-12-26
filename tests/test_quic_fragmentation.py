@@ -13,7 +13,7 @@ import pytaps.udp as udp
 from loopback_capture import capture_loopback
 from test_quic_integration import (
     _bootstrap_quic_ticket, _connect_quic_stream, _delivery_peer, _quic_properties,
-    _quic_security, _start_quic_listener, _stop_and_drain_listener, _wait_for_path,
+    _quic_security, _start_quic_listener, _stop_and_drain_listener, _wait_for_path, _wait_until,
 )
 
 
@@ -22,10 +22,10 @@ class PacketHeaders:
 
     def __init__(self, capture, host):
         self.reader = capture.stdout
-        self.version = 6 if host == "::1" else 4
+        self.version = 6 if ":" in host else 4
         self.link_size = None
 
-    async def until_payload(self, source, destination, minimum):
+    async def until_payload(self, source, destination, minimum, maximum):
         # tcpdump writes native-endian pcap. Only the first 96 bytes of
         # each packet are needed, independent of encrypted frame contents.
         if self.link_size is None:
@@ -47,12 +47,12 @@ class PacketHeaders:
                 total = offset + int.from_bytes(ip[4:6], "big")
             src, dst, length = struct.unpack_from("!HHH", ip, offset)
             assert total == offset + length
-            assert length - 8 <= 1200
+            assert length - 8 <= maximum
             if (src, dst) == (source, destination) and length - 8 >= minimum:
-                return
+                return length - 8
 
 
-async def mixed_group(stack, host):
+async def mixed_group(stack, host, *, bind=False):
     pytest.importorskip("aioquic")
     listener = await taps.Preconnection(
         local_endpoint=taps.LocalEndpoint().with_address(host).with_port(0).with_protocol("quic"),
@@ -62,6 +62,7 @@ async def mixed_group(stack, host):
     stack.push_async_callback(_stop_and_drain_listener, listener)
     port = listener.quic_association.bound_port()
     first = await taps.Preconnection(
+        local_endpoint=taps.LocalEndpoint().with_address(host) if bind else None,
         remote_endpoint=taps.RemoteEndpoint().with_address(host).with_port(port).with_protocol("quic"),
         transport_properties=_quic_properties(multipath="Active"),
         security_parameters=_quic_security(server=False),
@@ -99,6 +100,18 @@ async def transfer(sender, receiver, data, **options):
     await sender.send(data, taps.MessageContext(**options))
     received = await receiver.receive(min_incomplete_length=len(data), timeout=3)
     assert received.data == data
+
+
+async def check_budget(group, expected):
+    await _wait_until(lambda: group[0].quic_association.max_udp_payload == expected)
+    for member in group:
+        assert member.get_property("quicAssociation")["maxUdpPayloadSize"] == expected
+    channel = group[2]
+    limit = channel.get_property("singularTransmissionMsgMaxLen")
+    assert 0 < limit == channel.get_property("sendMsgMaxLen") < expected
+    if expected > 1200:
+        assert limit > 1200
+    return limit
 
 
 @pytest.mark.asyncio
@@ -150,20 +163,20 @@ async def test_quic_fragmentation_and_handover(host, wire):
                     assert member.get_property("propertySupport")["message"]["noFragmentation"] == "enforced"
                 assert clone.get_property("propertySupport")["message"]["noSegmentation"] == "unsupported-for-stream"
                 assert channel.get_property("propertySupport")["message"]["noSegmentation"] == "enforced"
-                limit = channel.get_property("singularTransmissionMsgMaxLen")
-                assert 0 < limit == channel.get_property("sendMsgMaxLen") < 1200
+                budget = 1452 if association.path_mtu_discovery and mtu != 1280 else 1200
+                limit = await check_budget(senders, budget)
                 for option in "no_fragmentation", "no_segmentation":
                     reason = await failed_send(channel, bytes(limit + 1), **{option: True})
                     assert "sendMsgMaxLen" in str(reason)
                     await transfer(channel, peers[2], b"d" * limit, **{option: True})
                     if headers:
-                        await asyncio.wait_for(headers.until_payload(src, dst, limit), 4)
+                        await asyncio.wait_for(headers.until_payload(src, dst, limit, budget), 4)
                 assert isinstance(await failed_send(clone, b"cannot split", no_segmentation=True), NotImplementedError)
                 for stream, peer in zip((first, clone), peers):
                     await transfer(stream, peer, b"s" * 4096, no_fragmentation=True)
                     if headers:
                         for _ in range(3):
-                            await asyncio.wait_for(headers.until_payload(src, dst, 1000), 4)
+                            await asyncio.wait_for(headers.until_payload(src, dst, 1000, budget), 4)
 
 
 @pytest.mark.asyncio
@@ -174,6 +187,9 @@ async def test_quic_unsupported_fragmentation_is_message_local(monkeypatch):
     monkeypatch.setattr(udp, "_df_option", unsupported)
     async with AsyncExitStack() as stack:
         clients, servers, _ = await mixed_group(stack, "127.0.0.1")
+        for group in clients, servers:
+            await check_budget(group, 1200)
+            assert not group[0].get_property("quicAssociation")["pathMtuDiscovery"]
         for sender, peer in zip(clients, servers):
             assert sender.get_property("propertySupport")["message"]["noFragmentation"] == "unsupported"
             error = await failed_send(sender, b"protected", no_fragmentation=True)
