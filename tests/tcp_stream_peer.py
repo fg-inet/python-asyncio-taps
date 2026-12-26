@@ -9,7 +9,8 @@ import pytaps as taps
 
 
 @asynccontextmanager
-async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, recvbuf=None, duplex=False):
+async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, recvbuf=None, duplex=False,
+                      host="127.0.0.1", conn_timeout=None):
     peers = asyncio.Queue()
     writers = []
     connections = []
@@ -28,9 +29,9 @@ async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, re
         ctx.load_cert_chain(keys / "localhost.pem")
         security = taps.SecurityParameters()
         security.add_trust_ca(str(keys / "MyRootCA.pem"))
-    async with await asyncio.start_server(accepted, "127.0.0.1", port, ssl=ctx) as server:
+    async with await asyncio.start_server(accepted, host, port, ssl=ctx) as server:
         port = server.sockets[0].getsockname()[1]
-        remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(port)
+        remote = taps.RemoteEndpoint().with_address(host).with_port(port)
         remote.with_protocol("tls-tcp" if tls else "tcp")
         if tls:
             remote.with_hostname("localhost")
@@ -38,6 +39,8 @@ async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, re
         if framer is not None:
             pre.add_framer(framer)
         pre.set_property("maxRecvRate" if receive else "maxSendRate", rate)
+        if conn_timeout is not None:
+            pre.set_property("connTimeout", conn_timeout)
         try:
             connections.append(await pre.initiate(timeout=3))
             yield connections, peers

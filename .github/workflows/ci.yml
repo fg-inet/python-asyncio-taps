@@ -5,6 +5,39 @@ on:
   pull_request:
 
 jobs:
+  tcp-timeout:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -e '.[test,quic]'
+      - name: Verify IPv4 and IPv6 TCP and TLS delivery stalls
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/tcp-timeout.log"
+          status=0
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sh tests/interop/darwin_tcp_timeout.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
+          else
+            python -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_timeout.py \
+              2>&1 | tee "$log" || status=$?
+          fi
+          sed -n -e 's/^TCP timeout: /::notice title=TCP delivery timeout::/p' \
+                 -e 's/^FAILED /::error title=TCP timeout regression::/p' "$log"
+          if [[ "$status" != 0 ]]; then
+            head -38 "$log" | tr '\n' '|' | sed 's/^/::error title=TCP timeout diagnostics::/'
+            tail -15 "$log" | tr '\n' '|' | sed 's/^/::error title=TCP timeout summary::/'
+          fi
+          exit "$status"
+
   darwin-receive:
     runs-on: macos-15-intel
     timeout-minutes: 10

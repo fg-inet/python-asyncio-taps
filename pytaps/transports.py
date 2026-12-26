@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import ipaddress
+import math
 import socket
 import ssl
 import struct
@@ -5503,6 +5504,10 @@ class TcpTransport(FramedStreamTransport):
         self._tls_session_key = self._tls_offered_id = self._pending_tls_ticket = None
         self._default_keep_idle = None
         self._pmtu_option = None
+        self._persist_timeout = None
+        self._persist_timer = None
+        self._persist_since = None
+        self._persist_seq = None
 
     def ensure_no_fragmentation(self):
         # TCP can coalesce or retransmit bytes long after write() returns.
@@ -5748,6 +5753,7 @@ class TcpTransport(FramedStreamTransport):
 
     def connection_lost(self, exc):
         self._stop_delivery_poll()
+        self._stop_persist_poll()
         super().connection_lost(exc)
         self.resume_writing()
 
@@ -5853,6 +5859,7 @@ class TcpTransport(FramedStreamTransport):
                 turn.clear()
                 await turn.wait()
             self.transport.write(data)
+            self._arm_persist_poll()
             return True
 
     async def _write_chunks(self, turn, data, context, *, frame_charge=None):
@@ -5872,6 +5879,7 @@ class TcpTransport(FramedStreamTransport):
                 if size or not data:
                     chunk = data if size == len(data) else memoryview(data)[offset:offset + size]
                     self.transport.write(chunk)
+                    self._arm_persist_poll()
                     # asyncio can swallow a socket error and schedule connection_lost
                     # for the next turn. Such a write did not accept the chunk.
                     if self._write_shutdown_pending():
@@ -5925,8 +5933,71 @@ class TcpTransport(FramedStreamTransport):
                 if strict:
                     raise NotImplementedError("keepAliveTimeout is not supported by this TCP socket")
 
+    def _stop_persist_poll(self):
+        if self._persist_timer is not None:
+            self._persist_timer.cancel()
+            self._persist_timer = None
+        self._persist_since = self._persist_seq = None
+
+    def _arm_persist_poll(self):
+        if self._persist_timeout is not None and self._persist_timer is None:
+            self._persist_timer = self.loop.call_later(min(0.05, self._persist_timeout), self._check_persist)
+
+    def _check_persist(self):
+        # XNU's PERSIST_TIMEOUT latches an absolute deadline on entry into
+        # persist, so changing or disabling it during a stall isn't reliable.
+        # Observe the socket send queue instead, never the asyncio write queue.
+        self._persist_timer = None
+        if self.connection._is_terminal() or self._raw_close_waiter.done():
+            return
+        counters = read_delivery_counters(self._transport_socket())
+        if not isinstance(counters, DarwinDeliveryCounters) or not counters.buffered:
+            self._stop_persist_poll()
+            return
+        if counters.notsent and (not counters.window or not counters.inflight):
+            now = self.loop.time()
+            if self._persist_seq != counters.next_seq:
+                self._persist_since = now
+                self._persist_seq = counters.next_seq
+            elif now - self._persist_since >= self._persist_timeout:
+                self.connection.abort(TimeoutError(errno.ETIMEDOUT, "TCP delivery stalled (connTimeout)"))
+                return
+        else:
+            self._persist_since = self._persist_seq = None
+        self._arm_persist_poll()
+
+    def _apply_delivery_timeout(self, value, *, strict):
+        enabled = value != "Disabled"
+        if not enabled and not strict:
+            return
+        option = getattr(socket, "TCP_USER_TIMEOUT", None)
+        darwin = option is None and sys.platform == "darwin"
+        if darwin:
+            # XNU's retransmission limit is in whole seconds, not milliseconds.
+            option = getattr(socket, "TCP_RXT_CONNDROPTIME", 0x80)
+        name = "TCP_RXT_CONNDROPTIME" if darwin else "TCP_USER_TIMEOUT"
+        if option is None:
+            self._record_property_effect("connTimeout", "unsupported")
+            applied = False
+        else:
+            timeout = math.ceil(value * (1 if darwin else 1000)) if enabled else 0
+            applied = self._set_socket_option(
+                socket.IPPROTO_TCP, option, timeout, "connTimeout",
+                f"applied:{name}" if enabled else f"disabled:{name}",
+            )
+        if not applied and strict:
+            raise NotImplementedError("connTimeout is not supported by this TCP socket")
+        if darwin and applied:
+            self._persist_timeout = value if enabled else None
+            if enabled:
+                self._arm_persist_poll()
+            else:
+                self._stop_persist_poll()
+
     def apply_connection_properties(self, *, strict_property=None):
-        if self.transport is None:
+        # A failed clone is still a group member, but its dead socket must
+        # not veto changes to the surviving siblings.
+        if self.transport is None or self.connection._is_terminal():
             return
         properties = self.connection.transport_properties
         if strict_property is None:
@@ -5943,48 +6014,8 @@ class TcpTransport(FramedStreamTransport):
         self._apply_capacity_profile()
         if strict_property in {None, "keepAliveTimeout", "connTimeout"}:
             self._apply_keep_alive(properties, strict_property=strict_property)
-
-        user_timeout = None
-        user_timeout_source = None
-        conn_timeout = properties.get("connTimeout")
-        if conn_timeout != "Disabled":
-            user_timeout = conn_timeout
-            user_timeout_source = "connTimeout"
-        if user_timeout is not None or strict_property == "connTimeout":
-            user_timeout_option = getattr(socket, "TCP_USER_TIMEOUT", None)
-            if user_timeout_option is None:
-                self._record_property_effect(
-                    user_timeout_source or "connTimeout",
-                    "unsupported",
-                )
-                if strict_property == "connTimeout":
-                    raise NotImplementedError(
-                        "connTimeout is not supported on this platform"
-                    )
-            else:
-                timeout_value = (
-                    max(1, int(float(user_timeout) * 1000))
-                    if user_timeout is not None
-                    else 0
-                )
-                timeout_applied = self._set_socket_option(
-                    socket.IPPROTO_TCP,
-                    user_timeout_option,
-                    timeout_value,
-                    user_timeout_source or "connTimeout",
-                    (
-                        "applied:TCP_USER_TIMEOUT"
-                        if user_timeout is not None
-                        else "disabled:TCP_USER_TIMEOUT"
-                    ),
-                )
-                if (
-                    strict_property == "connTimeout"
-                    and not timeout_applied
-                ):
-                    raise NotImplementedError(
-                        "connTimeout is not supported by this TCP socket"
-                    )
+        if strict_property in {None, "connTimeout"}:
+            self._apply_delivery_timeout(properties.get("connTimeout"), strict=strict_property == "connTimeout")
         for property_name in {
             "tcp.userTimeoutValue",
             "tcp.userTimeoutEnabled",

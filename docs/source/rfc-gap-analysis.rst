@@ -521,6 +521,13 @@ Properties and groups
        DATAGRAM channels enforce both caps independently of sibling
        streams, while checking the encoded datagram against the negotiated
        QUIC payload limit.
+       TCP and TLS/TCP apply ``connTimeout`` (Section 8.1.3) independently
+       per socket. ``tests/test_tcp_timeout.py`` covers IPv4 and IPv6 ACK
+       loss, a peer advertising a zero window, recovery, live changes and
+       clone isolation. Linux uses TCP_USER_TIMEOUT. Darwin uses a
+       whole-second retransmission timeout and monitors blocked sends
+       where XNU exposes the required counters. Kernel timer granularity
+       applies. This does not advertise an RFC 5482 timeout to the peer.
        QUIC streams enforce ``connTimeout`` (Section 8.1.3) independently
        using contiguous acknowledgment progress and a group-wide duration.
        Live loopback tests in ``tests/test_quic_integration.py`` cover lost

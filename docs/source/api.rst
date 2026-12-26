@@ -1070,8 +1070,19 @@ the next PING. PING acknowledgments do not advance stream delivery. An
 explicit interval does not change the negotiated QUIC idle timeout; choose
 an interval short enough to precede it. Ordinary UDP does not send probes.
 
-TCP local reliable-delivery timeout requests use operating-system socket
-options where available. Capacity profiles map to DSCP classes on ordinary
+For TCP and TLS/TCP, ``connTimeout`` is a local reliable-delivery timeout,
+not an application read deadline or the RFC 5482 option advertised to the
+peer. The duration is shared across the group, but each socket can fail
+independently. Linux uses ``TCP_USER_TIMEOUT`` in milliseconds. Darwin uses
+``TCP_RXT_CONNDROPTIME`` in whole seconds for retransmissions (both round
+up). Where XNU exposes the send queue, PyTAPS also watches blocked sends
+including a zero receive window. Changes apply to active sockets; a kernel
+can evaluate its deadline at the next retransmission or probe, not exactly
+at the requested instant. Disabling restores normal TCP retry behavior.
+Idle time and local rate waits alone are not delivery stalls. A previous
+``Sent`` event means local acceptance and is not revoked on later timeout.
+
+Capacity profiles map to DSCP classes on ordinary
 TCP, TLS/TCP and UDP sockets and on QUIC associations. Minimum rates are
 advisory preferences during candidate selection. Priority, sender
 checksum length, fragmentation, and segmentation requests remain advisory where

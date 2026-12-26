@@ -30,12 +30,16 @@ def observe(conn):
     return results
 
 
-async def check_outcomes(conn, results, expected):
+async def check_outcomes(conn, results, expected, *, after_setup=False):
     await _wait_until(lambda: not conn.transports[0]._send_tasks and len(results) >= len(expected))
     assert not conn._send_calls and conn._send_drain_waiter.done()
     assert not conn._pending_send_events
     assert [(kind, ctx.message_id) for kind, ctx, _ in results] == expected
     events = [event for event in conn.get_event_history() if event["name"] in {"sent", "expired", "send_error"}]
+    if after_setup:
+        # Setup Sends can have rolled off the bounded history during the test.
+        ids = {mid for _, mid in expected}
+        events = [event for event in events if event["details"]["message_id"] in ids]
     assert [(event["name"], event["details"]["message_id"]) for event in events] == expected
     return [event["details"] for event in events]
 

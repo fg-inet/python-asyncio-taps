@@ -63,6 +63,22 @@ An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
 establishment. Restarting the server checks full-handshake fallback without
 changing the address, port or certificate. These controls do not test 0-RTT.
 
+TCP and TLS/TCP delivery timeouts
+---------------------------------
+
+Run ``python -m pytest -q -rP --show-capture=stdout tests/test_tcp_timeout.py``.
+For IPv4 and IPv6, a silent peer reads a payload while its acknowledgments
+are discarded. The sender must show both retransmission and unacknowledged
+data. Separately, a non-reading peer must produce a zero advertised window
+with unsent bytes in the kernel. A paused asyncio writer alone is not proof.
+Tests exercise expiry, recovery, live shortening, extension and disabling,
+outstanding Send and Receive results, and an unaffected cloned socket.
+
+Linux uses a temporary input filter on the test client's own established
+socket. The macOS ACK-loss cases only run on a disposable GitHub-hosted
+runner with a loopback dummynet rule targeting the client's ephemeral port.
+Ordinary macOS runs include the zero-window, idle and rate-wait cases.
+
 TCP contention: controlled results
 ----------------------------------
 
