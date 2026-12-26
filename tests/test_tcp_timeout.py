@@ -1,8 +1,8 @@
 """RFC 9622 Section 8.1.3: interrupt real TCP delivery, not asyncio writes."""
 import asyncio
-import ctypes
 import math
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -27,22 +27,27 @@ pytestmark = [
 @contextmanager
 def suppress_acknowledgments(sock):
     """The established peer reads but sends no application data in this interval."""
+    host, port = sock.getsockname()[:2]
+    assert host in {"127.0.0.1", "::1"}
     if sys.platform == "linux":
-        # A socket-local reject filter, not a change to the host firewall.
-        # Only this test client loses the return path, including every ACK.
-        assert socket.SOL_SOCKET == 1
-        reject = ctypes.create_string_buffer(struct.pack("=HBBI", 6, 0, 0, 0))
-        program = struct.pack("@HP", 1, ctypes.addressof(reject))
-        sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_ATTACH_FILTER", 26), program)
+        # Never change traffic control in the host network namespace.
+        if os.readlink("/proc/self/ns/net") != os.environ["PYTAPS_TCP_ACK_LOSS"]:
+            pytest.fail("ACK loss requires tests/interop/linux_tcp_timeout.sh")
+        protocol = "ipv6" if ":" in host else "ip"
+        rule = ["dev", "lo", "ingress", "protocol", protocol, "pref", "10"]
+        tc = ["sudo", "-n", "tc"]
+        subprocess.run([*tc, "filter", "add", *rule, "flower", "ip_proto", "tcp",
+                        "dst_ip", host, "dst_port", str(port), "action", "drop"], check=True)
         try:
             yield
+            stats = subprocess.check_output([*tc, "-s", "filter", "show", *rule], text=True)
+            assert re.search(r"dropped [1-9][0-9]*", stats), stats
         finally:
-            if sock.fileno() >= 0:
-                sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_DETACH_FILTER", 27), 0)
+            subprocess.run([*tc, "filter", "del", *rule], check=True)
     else:
         # Only the disposable macOS runner can install a loopback loss rule.
         script = ["sh", "tests/interop/darwin_tcp_timeout.sh"]
-        subprocess.run([*script, "drop", sock.getsockname()[0], str(sock.getsockname()[1])], check=True)
+        subprocess.run([*script, "drop", host, str(port)], check=True)
         try:
             yield
         finally:
@@ -127,8 +132,8 @@ async def fill_darwin_window(conn, writer):
 @pytest.mark.parametrize("loss", [False, True], ids=["zero-window", "ack-loss"])
 @pytest.mark.parametrize("action", ["expire", "recover", "shorten", "extend", "disable"])
 async def test_delivery_stall(host, tls, loss, action):
-    if loss and sys.platform == "darwin" and not os.getenv("PYTAPS_DARWIN_ACK_LOSS"):
-        pytest.skip("dummynet loss requires a disposable macOS runner")
+    if loss and not os.getenv("PYTAPS_TCP_ACK_LOSS"):
+        pytest.skip("ACK loss requires the isolated TCP timeout runner")
     initial = {"shorten": 12, "recover": 5}.get(action, 1)
     async with asyncio.timeout(22), stream_peer(
         "Unlimited", tls, duplex=True, host=host, conn_timeout=initial,

@@ -74,10 +74,15 @@ with unsent bytes in the kernel. A paused asyncio writer alone is not proof.
 Tests exercise expiry, recovery, live shortening, extension and disabling,
 outstanding Send and Receive results, and an unaffected cloned socket.
 
-Linux uses a temporary input filter on the test client's own established
-socket. The macOS ACK-loss cases only run on a disposable GitHub-hosted
+The full Linux run uses a temporary loopback-only network namespace and
+verifies kernel drop counters on each test client's port. The runner needs
+sudo for namespace setup and noninteractive sudo for ``tc`` during tests::
+
+   sh tests/interop/linux_tcp_timeout.sh "$(command -v python)"
+
+The macOS ACK-loss cases only run on a disposable GitHub-hosted
 runner with a loopback dummynet rule targeting the client's ephemeral port.
-Ordinary macOS runs include the zero-window, idle and rate-wait cases.
+Ordinary runs include the zero-window, idle and rate-wait cases.
 
 TCP contention: controlled results
 ----------------------------------

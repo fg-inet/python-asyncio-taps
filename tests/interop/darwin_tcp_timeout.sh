@@ -30,4 +30,4 @@ cleanup() {
 }
 trap cleanup EXIT
 sudo -n dnctl pipe "$pipe" config plr 1
-PYTAPS_DARWIN_ACK_LOSS=1 "$1" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_timeout.py
+PYTAPS_TCP_ACK_LOSS=1 "$1" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_timeout.py

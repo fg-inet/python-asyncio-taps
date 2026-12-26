@@ -27,15 +27,14 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             sh tests/interop/darwin_tcp_timeout.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
           else
-            python -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_timeout.py \
-              2>&1 | tee "$log" || status=$?
+            sh tests/interop/linux_tcp_timeout.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
           fi
-          sed -n -e 's/^TCP timeout: /::notice title=TCP delivery timeout::/p' \
-                 -e 's/^FAILED /::error title=TCP timeout regression::/p' "$log"
           if [[ "$status" != 0 ]]; then
             head -38 "$log" | tr '\n' '|' | sed 's/^/::error title=TCP timeout diagnostics::/'
             tail -15 "$log" | tr '\n' '|' | sed 's/^/::error title=TCP timeout summary::/'
           fi
+          sed -n -e 's/^TCP timeout: /::notice title=TCP delivery timeout::/p' \
+                 -e 's/^FAILED /::error title=TCP timeout regression::/p' "$log"
           exit "$status"
 
   darwin-receive:
