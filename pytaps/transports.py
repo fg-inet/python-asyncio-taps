@@ -19,7 +19,7 @@ from .tcp_metrics import (
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
-from .udp import prevent_fragmentation, send_with_controls, start_udp_metadata_reader, unfragmented_payload_limit
+from .udp import prevent_fragmentation, send_with_controls, start_udp_metadata_reader, udp_message_limits, udp_payload_limit
 from .transportProperties import (
     PreferenceLevel,
     get_protocol_capabilities,
@@ -32,7 +32,7 @@ except ImportError:
     mctx_core = None
 
 try:
-    from aioquic.buffer import Buffer
+    from aioquic.buffer import Buffer, size_uint_var
     from aioquic.asyncio import serve as aioquic_serve
     from aioquic.asyncio.client import connect as aioquic_connect
     from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -2711,7 +2711,7 @@ class QuicAssociationManager:
             remote_endpoint,
         )
         try:
-            if not self.supports_datagrams:
+            if not self._can_open_datagrams(connection):
                 raise RuntimeError(
                     "The QUIC peer did not negotiate RFC 9221 DATAGRAM support"
                 )
@@ -2761,7 +2761,7 @@ class QuicAssociationManager:
                     remote_endpoint,
                 )
             )
-            if not self.supports_datagrams:
+            if not self._can_open_datagrams(connection):
                 await self._close_if_unused()
                 raise RuntimeError(
                     "The QUIC peer did not negotiate RFC 9221 DATAGRAM support"
@@ -2812,25 +2812,37 @@ class QuicAssociationManager:
             "perMsgReliability": False,
         }
 
+    def _can_open_datagrams(self, connection):
+        if connection.transport_properties.get("direction") == "Unidirectional Receive":
+            return self.max_received_datagram_payload > 0
+        return self.supports_datagrams
+
     @property
     def supports_datagrams(self):
+        """Whether the peer permits outbound DATAGRAM payloads."""
+        return self.max_datagram_payload > 0
+
+    @property
+    def max_received_datagram_payload(self):
         quic = getattr(self.protocol, "_quic", None)
-        return (
-            quic is not None
-            and getattr(
-                quic,
-                "_remote_max_datagram_frame_size",
-                None,
-            )
-            is not None
-        )
+        configuration = getattr(quic, "_configuration", None)
+        frame_limit = getattr(configuration, "max_datagram_frame_size", None)
+        if not frame_limit:
+            return 0
+        # A peer can omit the DATAGRAM length at the end of a 1-RTT packet.
+        # The shortest header has one flags byte, the local CID, and one
+        # packet-number byte. The authentication tag occupies 16 bytes.
+        remote = self.current_path.get("remote")
+        udp_limit = udp_payload_limit(remote[0] if remote else None)
+        header_and_tag = 1 + configuration.connection_id_length + 1 + 16
+        return max(0, min(frame_limit, udp_limit - header_and_tag) - 1)
 
     @property
     def max_datagram_payload(self):
-        if not self.supports_datagrams:
+        quic = getattr(self.protocol, "_quic", None)
+        remote_limit = getattr(quic, "_remote_max_datagram_frame_size", None)
+        if not remote_limit:
             return 0
-        quic = self.protocol._quic
-        remote_limit = quic._remote_max_datagram_frame_size
         configuration = getattr(quic, "_configuration", None)
         configured = getattr(configuration, "max_datagram_size", None)
         packet_limit = getattr(quic, "_max_datagram_size", None) or configured or QUIC_UDP_PAYLOAD_LIMIT
@@ -2839,13 +2851,12 @@ class QuicAssociationManager:
         peer_limit = getattr(quic, "_remote_max_udp_payload_size", None)
         if peer_limit is not None:
             packet_limit = min(packet_limit, peer_limit)
-        return max(
-            0,
-            min(
-                remote_limit - 9,
-                packet_limit - QUIC_DATAGRAM_PACKET_OVERHEAD,
-            ),
-        )
+        # aioquic sends DATAGRAM_WITH_LENGTH. Count the actual QUIC varint
+        # rather than reserving eight length bytes even for tiny frames.
+        payload = min(remote_limit - 2, packet_limit - QUIC_DATAGRAM_PACKET_OVERHEAD)
+        while payload > 0 and 1 + size_uint_var(payload) + payload > remote_limit:
+            payload -= 1
+        return max(0, payload)
 
     async def send_datagram(self, transport, data, context, *, payload_size):
         self._ensure_operational()
@@ -3930,9 +3941,12 @@ class DatagramSendTransport(TransportLayer):
             data = bytes(memoryview(data))
         return data, size if self.framer_stack is not None else len(data)
 
+    def message_size_limits(self):
+        return udp_message_limits(self.remote_endpoint, self.local_endpoint, self._transport_socket())
+
     async def _prepare_udp_send(self, data, context, end_of_message):
         prepared = await self._prepare_datagram_send(data, context, end_of_message)
-        if prepared is not None and len(prepared[0]) > 65507:
+        if prepared is not None and len(prepared[0]) > self.message_size_limits()["sendMsgMaxLen"]:
             raise ValueError("UDP Message exceeds sendMsgMaxLen")
         return prepared
 
@@ -4200,13 +4214,6 @@ class UdpTransport(FramedDatagramTransport):
             )
             self._record_property_effect("recvChecksumLen", self.checksum_mode)
         self._apply_capacity_profile()
-
-    def message_size_limits(self):
-        return {
-            "singularTransmissionMsgMaxLen": unfragmented_payload_limit(self._transport_socket()),
-            "sendMsgMaxLen": 65507,
-            "recvMsgMaxLen": 65507,
-        }
 
     async def active_open(self, transport):
         self.transport = transport
@@ -5264,12 +5271,20 @@ class QuicDatagramTransport(FramedDatagramTransport):
             self._send_window.record(self.loop.time(), self._pending_rate_charge)
             self._pending_rate_charge = 0
 
+    @property
+    def can_send(self):
+        return self.association.supports_datagrams
+
+    @property
+    def can_receive(self):
+        return self.association.max_received_datagram_payload > 0
+
     def message_size_limits(self):
         maximum = self.association.max_datagram_payload
         return {
             "singularTransmissionMsgMaxLen": maximum,
             "sendMsgMaxLen": maximum,
-            "recvMsgMaxLen": maximum,
+            "recvMsgMaxLen": self.association.max_received_datagram_payload,
         }
 
     async def active_open_datagram(self):

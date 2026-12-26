@@ -324,6 +324,29 @@ def send_with_controls(transport, data, destination=None, *, unfragmented=False,
             sender.sendto(data, destination)
 
 
+def udp_payload_limit(address=None, family=None):
+    """Non-jumbo UDP payload, excluding the IP and UDP headers (RFC 8085)."""
+    if address and ":" in address:
+        if ipaddress.IPv6Address(address).ipv4_mapped is not None:
+            return 65507
+        family = socket.AF_INET6
+    elif address:
+        family = socket.AF_INET
+    return 65527 if family == socket.AF_INET6 else 65507
+
+
+def udp_message_limits(remote, local, sock=None):
+    # A Listener peer has an address but deliberately hides the shared socket.
+    address = next((ep.address or ep.multicast_group for ep in (remote, local)
+                    if ep and (ep.address or ep.multicast_group)), None)
+    maximum = udp_payload_limit(address, getattr(sock, "family", None))
+    return {
+        "singularTransmissionMsgMaxLen": min(maximum, unfragmented_payload_limit(sock)),
+        "sendMsgMaxLen": maximum,
+        "recvMsgMaxLen": maximum,
+    }
+
+
 def unfragmented_payload_limit(sock):
     """Linux exposes PMTU on connected UDP sockets; 0 means no estimate."""
     if sys.platform == "linux" and sock is not None:
@@ -335,7 +358,7 @@ def unfragmented_payload_limit(sock):
                 return max(0, min(65535, mtu) - 28 - len(options))
             if family == socket.AF_INET6:
                 mtu = sock.getsockopt(socket.IPPROTO_IPV6, getattr(socket, "IPV6_MTU", 24))
-                return max(0, min(65507, mtu - 48))
+                return max(0, min(65527, mtu - 48))
         except OSError:
             pass
     return 0

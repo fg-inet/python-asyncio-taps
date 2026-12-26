@@ -32,7 +32,7 @@ from .transportProperties import (
 from .transports import (
     DatagramTransport, FramedStreamTransport, MulticastSendTransport, QuicAssociationManager, TcpTransport, UdpTransport,
 )
-from .udp import checksum_mode, open_udp_endpoint
+from .udp import checksum_mode, open_udp_endpoint, udp_message_limits
 from .utility import (
     EVENT_HISTORY_LIMIT,
     Candidate,
@@ -1047,11 +1047,7 @@ class Connection:
             if callable(message_size_limits):
                 return message_size_limits()
         if self.protocol == "udp":
-            return {
-                "singularTransmissionMsgMaxLen": 65507,
-                "sendMsgMaxLen": 65507,
-                "recvMsgMaxLen": 65507,
-            }
+            return udp_message_limits(self.remote_endpoint, self.local_endpoint)
         if self.protocol in {"tcp", "tls-tcp", "quic"}:
             return {
                 "singularTransmissionMsgMaxLen": 0,

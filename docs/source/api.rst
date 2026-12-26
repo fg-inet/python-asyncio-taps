@@ -262,11 +262,24 @@ association-wide datagram Connection::
 
 ``_pytaps.quicTransportMode`` accepts ``Stream`` (the default) or ``Datagram``.
 The datagram Connection reports unreliable, unordered, message-preserving
-capabilities and its negotiated Message-size limit through read-only
+capabilities and separate send and receive limits through read-only
 properties. Since a raw QUIC DATAGRAM frame has no stream or application-flow
 identifier, only one raw datagram Connection is exposed per association.
 Applications needing several logical datagram flows must carry an appropriate
 context identifier in their own protocol.
+
+The peer's ``max_datagram_frame_size`` limits our Sends, not our Receives.
+PyTAPS deducts the frame type and encoded length and caps the result by
+the current outgoing packet budget. The receive ceiling instead uses our
+own frame advertisement and the largest possible incoming UDP payload,
+allowing for a short QUIC header, authentication tag and a final DATAGRAM
+with no length field. It is an upper bound, not a promise that a particular
+peer or path will carry that many bytes.
+
+A peer that advertises zero or omits the parameter cannot receive
+DATAGRAMs. An outgoing datagram Clone then fails without disturbing the
+streams. A DATAGRAM received by a Listener can still create a receive-only
+channel, and an explicitly receive-only Initiate needs only local support.
 
 To initiate with a datagram Connection rather than cloning one, combine the
 protocol-specific mode with the unreliable datagram profile::
@@ -678,6 +691,17 @@ same MessageContext for every part::
 The stream FIN follows the last part. A Send using a different context
 cannot start another Message after the Final has begun. On a bidirectional
 stream, the peer can still reply; only the sending direction is finished.
+
+Check ``sendMsgMaxLen`` and ``recvMsgMaxLen`` independently. Zero means
+the corresponding direction is unavailable. For example, after a Final
+Send the receive limit remains available until the receive direction
+also ends. ``singularTransmissionMsgMaxLen`` is a send-side estimate for
+one unfragmented transmission; zero can also mean no estimate is available.
+
+Ordinary UDP payload ceilings are 65,507 bytes for IPv4 (including
+IPv4-mapped addresses) and 65,527 bytes for native IPv6 without jumbograms.
+These limits apply to the assembled, encoded datagram, not each part
+separately. Socket buffers, IP options and the path can impose lower limits.
 
 On ordinary UDP, either ``noFragmentation=True`` or ``noSegmentation=True``
 requests a single datagram without source fragmentation. UDP itself does not

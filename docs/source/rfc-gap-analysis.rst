@@ -542,7 +542,14 @@ Properties and groups
        sequence values, and useful limits are exposed. The selected
        mode-specific capability set, per-property support classification,
        applied OS effects, and actual bound socket Endpoint are also exposed.
-       Some limits for usable directions and some path values remain estimates.
+       Sections 8.1.11.4-6 distinguish the unfragmented-send estimate from
+       the two directional limits. ``tests/test_message_limits.py`` covers
+       asymmetric QUIC DATAGRAM advertisements, zero and absent support,
+       lengthless frames, handover, Final and Close, and full-size IPv4
+       and IPv6 UDP datagrams on initiating and accepted Connections.
+       QUIC and TCP stream FIN tests verify independent half-close.
+       Packet budgets remain conservative; the receive ceiling does not
+       measure the peer's path MTU or predict arbitrary Framer expansion.
    * - ``ConnectionGroup``
      - ``partial``
      - Every Connection Property except ``connPriority`` is entangled;

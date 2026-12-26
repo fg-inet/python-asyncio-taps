@@ -162,7 +162,8 @@ async def _close_connections(*connections):
 
 
 @asynccontextmanager
-async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=None, quic_logger=None, idle_timeout=60):
+async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=None, quic_logger=None,
+                         idle_timeout=60, packet_size=None):
     """Observe STREAM and optional DATAGRAM frames at a stock QUIC peer."""
     pytest.importorskip("aioquic")
     from aioquic.asyncio import serve
@@ -196,6 +197,8 @@ async def _delivery_peer(transport_properties=None, *, datagrams=False, framer=N
                                quic_logger=quic_logger, idle_timeout=idle_timeout)
     if datagrams:
         config.max_datagram_frame_size = 65536
+    if packet_size is not None:
+        config.max_datagram_size = packet_size
     config.load_cert_chain(SERVER_CERTIFICATE, SERVER_CERTIFICATE)
     server = await serve("127.0.0.1", 0, configuration=config, create_protocol=Peer)
     client = None
@@ -2059,6 +2062,8 @@ async def test_quic_bidirectional_half_close_allows_peer_reply():
     assert request.is_complete is True
     assert not client.get_property("canSend") and client.get_property("sendMsgMaxLen") == 0
     assert server.get_property("canSend") and server.get_property("recvMsgMaxLen") == 0
+    assert client.get_property("canReceive") and client.get_property("recvMsgMaxLen") > 0
+    assert not server.get_property("canReceive") and server.get_property("sendMsgMaxLen") > 0
 
     await server.send(
         b"response",
@@ -2079,6 +2084,9 @@ async def test_quic_bidirectional_half_close_allows_peer_reply():
             break
 
     assert b"".join(response_chunks) == b"response"
+    for member in client, server:
+        assert not member.get_property("canSend") and not member.get_property("canReceive")
+        assert member.get_property("sendMsgMaxLen") == member.get_property("recvMsgMaxLen") == 0
 
     await _close_connections(client, server)
     await listener.stop()
@@ -2632,7 +2640,8 @@ async def test_quic_datagram_snapshot_with_unset_configured_packet_size(monkeypa
             patch.setattr(quic, "_max_datagram_size", quic._max_datagram_size + 64)
             assert channel.get_property("sendMsgMaxLen") == limit + 64
             patch.setattr(quic, "_remote_max_datagram_frame_size", 100)
-            assert channel.get_property("sendMsgMaxLen") == 91
+            # Type (1) and the length of a 97-byte payload (2) also count.
+            assert channel.get_property("sendMsgMaxLen") == 97
 
 
 @pytest.mark.asyncio
