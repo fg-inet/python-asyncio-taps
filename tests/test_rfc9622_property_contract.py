@@ -470,13 +470,18 @@ def test_capacity_profile_applies_recommended_dscp(
 
         def __init__(self):
             self.options = []
+            self.tos = 2
 
-        def getsockopt(self, *args):
+        def getsockopt(self, level, option):
+            if (level, option) == (socket.IPPROTO_IP, socket.IP_TOS):
+                return self.tos
             # No connected-path MTU estimate on this DSCP-only test socket.
             raise OSError("Socket is not connected")
 
         def setsockopt(self, level, option, value):
             self.options.append((level, option, value))
+            if (level, option) == (socket.IPPROTO_IP, socket.IP_TOS):
+                self.tos = value
 
     class FakeRawTransport:
         def __init__(self):
@@ -499,7 +504,7 @@ def test_capacity_profile_applies_recommended_dscp(
     assert (
         socket.IPPROTO_IP,
         socket.IP_TOS,
-        34 << 2,
+        (34 << 2) | 2,
     ) in transport.transport.socket.options
     assert (
         connection.get_properties()["readOnly"]["propertyEffects"][

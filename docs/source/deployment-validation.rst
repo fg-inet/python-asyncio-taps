@@ -63,6 +63,21 @@ An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
 establishment. Restarting the server checks full-handshake fallback without
 changing the address, port or certificate. These controls do not test 0-RTT.
 
+TCP and TLS/TCP capacity profiles
+---------------------------------
+
+Run ``python -m pytest -q -rP --show-capture=stdout tests/test_tcp_dscp.py``.
+Set ``PYTAPS_REQUIRE_TCP_CAPTURE=1`` to fail rather than skip if tcpdump
+cannot capture loopback traffic. Linux and macOS CI require capture.
+
+The tests compare received bytes and the DSCP bits of data-bearing IPv4
+and IPv6 packets on each socket pair. They check all six profiles on the
+initiator, its clone and two independently accepted Connections, including
+live changes and restoring Default. Socket checks cover ECN preservation,
+IPv4-mapped addresses and recovery when the option is unavailable. The
+captures start after establishment: they do not establish SYN or TLS
+handshake marking, nor do they measure forwarding priority beyond loopback.
+
 TCP and TLS/TCP delivery timeouts
 ---------------------------------
 

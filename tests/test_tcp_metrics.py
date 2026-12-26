@@ -135,7 +135,14 @@ def test_isolated_ack_bursts_or_network_changes_cannot_set_a_peak():
 
 
 @asynccontextmanager
-async def tcp_pair(protocol, port=0, *, properties=None, host="127.0.0.1", framer_factory=None):
+async def tcp_pair(protocol, port=0, **kwargs):
+    async with tcp_pair_with_listener(protocol, port, **kwargs) as (client, accepted, _):
+        yield client, accepted
+
+
+@asynccontextmanager
+async def tcp_pair_with_listener(protocol, port=0, *, properties=None, host="127.0.0.1", framer_factory=None,
+                                 listener_properties=None):
     server_tls = client_tls = taps.SecurityParameters.disabled()
     if protocol == "tls-tcp":
         keys = Path(__file__).parent / "keys"
@@ -143,7 +150,8 @@ async def tcp_pair(protocol, port=0, *, properties=None, host="127.0.0.1", frame
         server_tls.add_identity(str(keys / "localhost.pem"))
         client_tls.add_trust_ca(str(keys / "MyRootCA.pem"))
     local = taps.LocalEndpoint().with_address(host).with_port(port).with_protocol(protocol)
-    server = taps.Preconnection(local_endpoint=local, security_parameters=server_tls)
+    server = taps.Preconnection(local_endpoint=local, security_parameters=server_tls,
+                                transport_properties=listener_properties)
     if framer_factory:
         server.add_framer(framer_factory())
     listener = await server.listen(timeout=3)
@@ -166,7 +174,7 @@ async def tcp_pair(protocol, port=0, *, properties=None, host="127.0.0.1", frame
             pre.add_framer(framer_factory())
         client = await pre.initiate(timeout=3)
         accepted = await listener.accept(timeout=3)
-        yield client, accepted
+        yield client, accepted, listener
     finally:
         for conn in (client, accepted):
             if conn is not None:

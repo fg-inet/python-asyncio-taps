@@ -3544,38 +3544,25 @@ class TransportLayer(asyncio.Protocol):
         return True
 
     def _apply_capacity_profile(self):
-        profile = self.connection.transport_properties.get(
-            "connCapacityProfile"
-        )
+        profile = self.connection.transport_properties.get("connCapacityProfile")
         dscp = CAPACITY_PROFILE_DSCP[profile]
-        transport_socket = self._transport_socket()
-        family = getattr(transport_socket, "family", None)
-        if family is None:
-            address = (
-                self.remote_endpoint.address
-                if self.remote_endpoint is not None
-                else None
-            )
-            family = (
-                socket.AF_INET6
-                if address is not None and ":" in address
-                else socket.AF_INET
-            )
-        level, option_name = _traffic_class_option(family)
-        option = getattr(socket, option_name, None)
-        if option is None:
-            self._record_property_effect(
-                "connCapacityProfile",
-                "unsupported",
-            )
-            return False
-        return self._set_socket_option(
-            level,
-            option,
-            dscp << 2,
-            "connCapacityProfile",
-            f"applied:{option_name}:DSCP={dscp}",
-        )
+        sock = self._transport_socket()
+        effect = "unsupported"
+        try:
+            family = _tcp_ip_family(sock) if self.protocol_name in {"tcp", "tls-tcp"} else sock.family
+            if family in (socket.AF_INET, socket.AF_INET6):
+                level, name = _traffic_class_option(family)
+                option = getattr(socket, name)
+                # Only replace the six DSCP bits. TCP may manage ECN itself,
+                # so compare the codepoint, not the entire traffic class.
+                current = sock.getsockopt(level, option)
+                ecn = current & 3 if current >= 0 else 0
+                sock.setsockopt(level, option, (dscp << 2) | ecn)
+                if sock.getsockopt(level, option) >> 2 == dscp:
+                    effect = f"applied:{name}:DSCP={dscp}"
+        except (AttributeError, NotImplementedError, OSError):
+            pass  # Marking is advisory and must not interrupt delivery.
+        self._record_property_effect("connCapacityProfile", effect)
 
     def apply_connection_properties(self, *, strict_property=None):
         return None
@@ -5456,11 +5443,8 @@ class QuicDatagramTransport(FramedDatagramTransport):
             )
 
 
-def _tcp_pmtu_option(sock):
-    # Datagram DONTFRAG options are not portable to TCP. In particular,
-    # Darwin can accept the option while TCP still chooses its own DF policy.
-    if sys.platform != "linux" or sock is None:
-        return None
+def _tcp_ip_family(sock):
+    """IPv4-mapped TCP peers use IPv4 headers even on a dual-stack socket."""
     family = getattr(sock, "family", None)
     if family == socket.AF_INET6:
         try:
@@ -5468,6 +5452,15 @@ def _tcp_pmtu_option(sock):
                 family = socket.AF_INET
         except (AttributeError, OSError, ValueError):
             return None
+    return family
+
+
+def _tcp_pmtu_option(sock):
+    # Datagram DONTFRAG options are not portable to TCP. In particular,
+    # Darwin can accept the option while TCP still chooses its own DF policy.
+    if sys.platform != "linux" or sock is None:
+        return None
+    family = _tcp_ip_family(sock)
     # Linux UAPI constants are not all exported by older Python versions.
     if family == socket.AF_INET:
         return (socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10),
@@ -6011,7 +6004,8 @@ class TcpTransport(FramedStreamTransport):
             self._stop_delivery_poll()
         elif self._write_paused:
             self._arm_delivery_poll()
-        self._apply_capacity_profile()
+        if strict_property in {None, "connCapacityProfile"}:
+            self._apply_capacity_profile()
         if strict_property in {None, "keepAliveTimeout", "connTimeout"}:
             self._apply_keep_alive(properties, strict_property=strict_property)
         if strict_property in {None, "connTimeout"}:

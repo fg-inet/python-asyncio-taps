@@ -497,7 +497,12 @@ Properties and groups
        values are represented and tested. TCP keepalive and reliable-delivery
        timeout requests are applied to OS socket options where available, and
        capacity profiles map to DSCP on TCP, TLS/TCP, ordinary UDP and
-       QUIC associations. Unframed TCP, TLS/TCP and QUIC streams enforce maximum send and
+       QUIC associations. For Section 8.1.6, ``tests/test_tcp_dscp.py``
+       checks all six profile codepoints on IPv4 and IPv6 TCP and TLS/TCP
+       payload packets. Live changes and resets propagate between initiating
+       clones, while accepted sockets retain independent settings. Socket
+       verification and packet capture are distinct from router treatment.
+       Unframed TCP, TLS/TCP and QUIC streams enforce maximum send and
        receive rates on application bytes in rolling one-second intervals.
        The receive measurement is admission into an outstanding Receive, not
        IP ingress or the size of an indivisible callback. Controlled clock
@@ -1060,7 +1065,9 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    check fragmentation protection for both flags. The 1,200-byte UDP
    payload budget is the starting size and the fallback for providers
    without discovery; probing does not guarantee an exact MTU.
-   Per-Message DSCP is verified for ordinary UDP only. QUIC uses
+   Per-Message DSCP is verified for ordinary UDP only. TCP and TLS/TCP
+   keep a socket-wide marking rather than switching DSCP between Messages
+   (RFC 9623 Section 5.1.1). QUIC uses
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.

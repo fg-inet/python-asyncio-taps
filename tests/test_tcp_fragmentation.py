@@ -7,7 +7,7 @@ import sys
 from contextlib import AsyncExitStack
 
 import pytest
-from loopback_capture import capture_loopback
+from loopback_capture import capture_loopback, tcp_segments
 from test_tcp_metrics import tcp_pair
 from test_tcp_send_rate import LengthFramer
 
@@ -57,33 +57,19 @@ async def exercise(sender, receiver, payload, *, protected):
 
 
 async def check_packets(reader, ports, version, mtu, minimum):
-    # tcpdump's native-endian pcap, with GSO/TSO/GRO disabled in the namespace.
-    magic, link = struct.unpack("=I16xI", await reader.readexactly(24))
-    assert magic in (0xA1B2C3D4, 0xA1B23C4D) and link == 1
     lengths = {port: [] for port in ports}
     finished = set()
-    while len(finished) != 2:
-        size, = struct.unpack("=8xI4x", await reader.readexactly(16))
-        assert 0 < size <= 128
-        ip = (await reader.readexactly(size))[14:]
-        assert ip[0] >> 4 == version
+    async for segment in tcp_segments(reader, version):
         if version == 4:
-            total, flags = struct.unpack_from("!H2xH", ip, 2)
-            assert flags == 0x4000, "missing IPv4 DF, MF set, or nonzero fragment offset"
-            offset = (ip[0] & 15) * 4
-        else:
-            assert ip[6] == socket.IPPROTO_TCP, "IPv6 fragment or unexpected extension header"
-            offset = 40
-            total = offset + int.from_bytes(ip[4:6], "big")
-        src, dst = struct.unpack_from("!HH", ip, offset)
-        assert {src, dst} == set(ports)
-        tcp_size = (ip[offset + 12] >> 4) * 4
-        payload = total - offset - tcp_size
-        assert 0 <= payload and total <= mtu
-        if payload:
-            lengths[src].append(payload)
-        if ip[offset + 13] & 1:
-            finished.add(src)
+            assert segment.ipv4_flags_offset == 0x4000, "missing DF, MF set, or nonzero fragment offset"
+        assert {segment.source, segment.destination} == set(ports)
+        assert segment.ip_size <= mtu
+        if segment.payload_size:
+            lengths[segment.source].append(segment.payload_size)
+        if segment.fin:
+            finished.add(segment.source)
+            if len(finished) == 2:
+                break
 
     for sizes in lengths.values():
         assert len(sizes) > 1 and sum(sizes) >= minimum

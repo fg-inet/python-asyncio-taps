@@ -832,6 +832,25 @@ On ordinary UDP, ``msgCapacityProfile`` overrides the connection's DSCP
 for that datagram only, including on a shared Listener socket. The marking
 is observable by the receiver on loopback; a network may change or ignore it.
 
+On TCP and TLS/TCP, ``connCapacityProfile`` configures outgoing traffic on
+the established socket. Set it before Initiate or Listen for the first
+application write, or update it on an existing Connection. A Clone inherits
+the current setting; changing or resetting it on either member updates both
+sockets. Separate Connections accepted by a Listener start with its profile
+but can change independently. For example::
+
+    sibling = await connection.clone()
+    await sibling.wait_ready()
+    sibling.set_property("connCapacityProfile", "Capacity-Seeking")
+    connection.default_property("connCapacityProfile")  # Reset both to Default.
+
+The socket setting is not a boundary between Messages. TCP may coalesce
+or retransmit data, so ``msgCapacityProfile`` remains advisory and does not
+toggle DSCP between writes (RFC 9623 Section 5.1.1). PyTAPS preserves the
+socket's ECN bits when updating DSCP; TCP controls ECN on the wire.
+``propertyEffects["connCapacityProfile"]`` reports a verified socket setting
+or ``unsupported``. Failure to mark does not prevent delivery.
+
 On QUIC, set ``connCapacityProfile`` before establishment to mark the handshake,
 or change it on any stream or DATAGRAM channel to mark subsequent packets
 on the entire association. For example::
@@ -840,7 +859,7 @@ on the entire association. For example::
     clone = await stream.clone()
     clone.default_property("connCapacityProfile")  # Restore Default for both.
 
-The mapping is Default (0), Scavenger (1), Capacity-Seeking (10),
+The shared DSCP mapping is Default (0), Scavenger (1), Capacity-Seeking (10),
 Low Latency/Non-Interactive (18), Constant-Rate Streaming (26), and
 Low Latency/Interactive (34). PyTAPS preserves the ECN bits. Each peer on
 a shared Listener has its own outbound profile. A QUIC packet may contain
