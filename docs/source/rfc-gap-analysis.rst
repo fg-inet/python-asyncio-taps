@@ -199,6 +199,11 @@ Latest correctness fixes
    the first. A distinct subsequent Send fails. A TCP peer can still reply
    after receiving FIN. See ``tests/test_tcp_final.py`` and
    ``test_quic_bidirectional_half_close_allows_peer_reply``.
+   ``tests/test_partial_stream_sends.py`` also interrupts the second Send
+   of a multipart Message with a later Message queued. Plain and framed
+   TCP, TLS/TCP and QUIC loopback tests compare callbacks with event
+   history, verify provider byte counts and check recovery. QUIC tests
+   distinguish 24 bytes accepted locally from 8 delivered to the peer.
 3. **Directional read-only properties.** Sending or receiving a completed
    Final disables the corresponding direction. Read-only maximum Message
    sizes are zero in unavailable directions, including after Close. These
@@ -617,15 +622,19 @@ Data transfer and lifecycle
        Expired, or SendError even when a backend raises or reports a duplicate
        result.
    * - Partial ``Send``
-     - ``partial``
+     - ``verified``
      - Continuations retain Message identity and context, and invalid
        context-free partial sends are rejected. Partial Final delivery is
        tested on TCP and QUIC streams. UDP and QUIC DATAGRAM assemble parts
        into one datagram with bounded buffering and one outcome per Send.
        Loopback peers verify the boundary and recovery after exceeding the
        combined size limit. Tests cover expiry before the last part, expiry
-       while waiting for QUIC send capacity, Close, and Abort. Partial write
-       reporting and recovery have not been exercised across every backend.
+       while waiting for QUIC send capacity, Close, and Abort. Stream tests
+       exercise backpressure, peer reset, local cancellation and Abort,
+       QUIC delivery timeout, graceful drain, same-stream recovery before
+       commitment and isolation after a prefix. A partial failure reports
+       local payload or encoded bytes per Send, not a peer delivery offset.
+       These counts extend the outcomes in RFC 9622 Sections 9.2.2-9.2.3.
    * - ``Receive``
      - ``verified``
      - Awaitable and callback-driven receives, length validation, serialized

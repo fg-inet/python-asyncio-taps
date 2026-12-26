@@ -81,11 +81,15 @@ def _require_netifaces():
 
 
 class PartialSendError(RuntimeError):
-    def __init__(self, bytes_sent, total_bytes):
+    """A stream provider accepted only a prefix of this Send, not a delivery receipt."""
+
+    def __init__(self, bytes_sent, total_bytes, *, byte_domain="payload", cause=None):
         self.bytes_sent = bytes_sent
         self.total_bytes = total_bytes
+        self.byte_domain = byte_domain
+        self.__cause__ = cause
         super().__init__(
-            f"Partial send completed ({bytes_sent}/{total_bytes} bytes sent)"
+            f"Interrupted Send ({bytes_sent}/{total_bytes} {byte_domain} bytes accepted)"
         )
 
 
@@ -775,6 +779,27 @@ class Connection:
         if not self._send_calls and not self._send_drain_waiter.done():
             self._send_drain_waiter.set_result(None)
 
+    def _record_stream_write(self, context, offset, total, *, framed):
+        # A terminal event can settle the Send before the blocked writer runs
+        # again. Keep progress per call, not per (possibly multipart) Message.
+        # A speculative 0-RTT candidate may still be rejected and replayed.
+        if context is None or self.state is ConnectionState.ESTABLISHING:
+            return
+        call = self._send_calls.get(getattr(context, "_pytaps_send_call_id", None))
+        if call is not None:
+            if 0 < offset < total:
+                call["prefix"] = (offset, total, "encoded" if framed else "payload")
+            else:
+                call.pop("prefix", None)
+
+    def _send_write_failed(self, context, reason, call_id):
+        if "prefix" in self._send_calls.get(call_id, {}):
+            # Never append a later Send to an incomplete frame or byte stream.
+            # Abort is scoped to the affected Connection (one QUIC stream).
+            self.abort(reason)
+        else:
+            self._queue_send_event("send_error", context, reason, send_call_id=call_id)
+
     def _fail_pending_sends(self, reason, *, suppress_initiate_with_send=False):
         self._datagram_sends.cancel_incomplete(reason)
         self._datagram_sends.writes.clear()
@@ -786,10 +811,14 @@ class Connection:
             if suppress_initiate_with_send and send_call["initiateWithSend"]:
                 self._queue_send_event("suppressed", send_call["context"], send_call_id=call_id)
                 continue
+            failure = reason
+            if "prefix" in send_call:
+                offset, total, domain = send_call["prefix"]
+                failure = PartialSendError(offset, total, byte_domain=domain, cause=reason)
             self._queue_send_event(
                 "send_error",
                 send_call["context"],
-                reason,
+                failure,
                 send_call_id=call_id,
             )
         self._pre_ready_sends.clear()
@@ -855,6 +884,7 @@ class Connection:
                 if isinstance(reason, PartialSendError):
                     reason_details["bytesSent"] = reason.bytes_sent
                     reason_details["totalBytes"] = reason.total_bytes
+                    reason_details["byteDomain"] = reason.byte_domain
                 self._record_event(
                     "send_error",
                     **reason_details,
@@ -1744,6 +1774,10 @@ class Connection:
         defer=False,
         initiate_with_send=False,
     ):
+        # Terminal events must be last. Do not allocate an ID that can no
+        # longer get a completion if the caller retries on a failed stream.
+        if self._is_terminal():
+            raise RuntimeError("Cannot send on a closed Connection")
         if isinstance(data, str):
             data = data.encode()
         context, series = self._prepare_send_context(
@@ -1974,6 +2008,8 @@ class Connection:
         Messages sent between StartBatch and EndBatch are queued and handed to
         the Protocol Stack together when the batch ends.
         """
+        if self._is_terminal():
+            raise RuntimeError("Cannot send on a closed Connection")
         self._batch_depth += 1
         if self._batch_depth == 1:
             self._batch_counter += 1

@@ -1,4 +1,5 @@
 from .connection import Connection as Connection
+from .connection import PartialSendError as PartialSendError
 from .connection_context import ConnectionContext as ConnectionContext
 from .connection_group import ConnectionGroup as ConnectionGroup
 from .endpoint import LocalEndpoint as LocalEndpoint, RemoteEndpoint as RemoteEndpoint
@@ -40,6 +41,7 @@ from .utility import (
 
 __all__ = [
     "Connection",
+    "PartialSendError",
     "ConnectionContext",
     "ConnectionGroup",
     "ConnectionState",

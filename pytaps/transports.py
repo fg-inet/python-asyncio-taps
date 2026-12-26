@@ -1933,7 +1933,7 @@ class QuicAssociationManager:
         while True:
             async with self._write_budget_lock:
                 self._ensure_operational()
-                if transport.raw_closed or transport.connection._is_terminal():
+                if transport._write_shutdown_pending() or transport.connection._is_terminal():
                     raise ConnectionError("The QUIC stream is closed")
                 if self._current_early_data_attempted and self.early_data_rejected:
                     # Handshake rejection while waiting for write credit.
@@ -1970,6 +1970,9 @@ class QuicAssociationManager:
                 if chunk_length or (not data and (transport.framer_stack is None or not delay)):
                     transport.writer.write(
                         data[offset : offset + chunk_length]
+                    )
+                    transport.connection._record_stream_write(
+                        message_context, offset + chunk_length, len(data), framed=transport.framer_stack is not None,
                     )
                     if transport._delivery_timeout != "Disabled":
                         transport._update_delivery_timeout()
@@ -3640,15 +3643,25 @@ class TransportLayer(asyncio.Protocol):
             )
         )
         self._send_tasks.add(task)
-        task.add_done_callback(self._send_task_done)
+        task.add_done_callback(lambda done: self._send_task_done(done, context, send_call_id))
         return self.message_count
 
-    def _send_task_done(self, task):
+    def _send_task_done(self, task, context, call_id):
         self._send_tasks.discard(task)
-        try:
+        if not task.cancelled():
             task.exception()
-        except asyncio.CancelledError:
-            pass
+        elif call_id in self.connection._send_calls:
+            # Cancellation before the task's first step bypasses its except block.
+            self._write_failed(context, InterruptedError("Send cancelled"), call_id)
+
+    def _write_failed(self, context, reason, call_id):
+        # Teardown can wake/cancel writers before reporting the actual reset.
+        if self._write_shutdown_pending():
+            return
+        self.connection._send_write_failed(context, reason, call_id)
+
+    def _write_shutdown_pending(self):
+        return False
 
     async def _cancel_send_tasks(self):
         current = current_task_or_none()
@@ -3687,13 +3700,12 @@ class TransportLayer(asyncio.Protocol):
                     self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
             else:
                 await write
+        except asyncio.CancelledError:
+            # Stop a partially written stream before the next writer gets its turn.
+            self._write_failed(message_context, InterruptedError("Send cancelled"), send_call_id)
+            raise
         except Exception as exc:
-            self.connection._queue_send_event(
-                "send_error",
-                message_context,
-                exc,
-                send_call_id=send_call_id,
-            )
+            self._write_failed(message_context, exc, send_call_id)
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         pass
@@ -4732,6 +4744,9 @@ class QuicTransport(FramedStreamTransport):
     def raw_closed(self):
         return self._raw_closed
 
+    def _write_shutdown_pending(self):
+        return self._raw_closed or self._peer_event_task is not None
+
     def apply_connection_properties(self, *, strict_property=None):
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
@@ -4868,21 +4883,7 @@ class QuicTransport(FramedStreamTransport):
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         logger.info("Writing QUIC stream data.")
-        try:
-            written = await self.write_before_ready(
-                data,
-                message_context,
-                end_of_message,
-            )
-        except InterruptedError:
-            logger.warning("SendError occurred.")
-            self.connection._queue_send_event(
-                "send_error",
-                message_context,
-                InterruptedError("QUIC send interrupted"),
-                send_call_id=send_call_id,
-            )
-            return
+        written = await self.write_before_ready(data, message_context, end_of_message)
         self.connection._queue_send_event(
             "sent" if written else "expired",
             message_context,
@@ -5250,6 +5251,9 @@ class QuicTransport(FramedStreamTransport):
 
 
 class QuicDatagramTransport(FramedDatagramTransport):
+    def _write_shutdown_pending(self):
+        return self._raw_closed
+
     def __init__(
         self,
         connection,
@@ -5449,6 +5453,9 @@ class QuicDatagramTransport(FramedDatagramTransport):
 
 
 class TcpTransport(FramedStreamTransport):
+    # Give asyncio a chance to apply backpressure even for one large Send.
+    WRITE_CHUNK_SIZE = 64 * 1024
+
     def __init__(
         self,
         connection,
@@ -5461,6 +5468,7 @@ class TcpTransport(FramedStreamTransport):
         self.protocol_name = protocol_name
         self._write_paused = False
         self._write_waiters = deque()
+        self._frame_in_progress = False
         self._rate_paused_reading = False
         self._framer_feeds = 0
         self._next_rtt_poll = 0.0
@@ -5598,33 +5606,17 @@ class TcpTransport(FramedStreamTransport):
         logger.info("Writing TCP data.")
         if isinstance(data, str):
             data = data.encode()
-        try:
-            if self.framer_stack is None:
-                written = await self._write_raw(data, message_context)
-            else:
-                written = await self._write_framed(data, message_context, end_of_message)
-            if not written:
-                self.connection._queue_send_event(
-                    "expired", message_context, send_call_id=send_call_id,
-                )
-                return
-            if message_context.final and end_of_message:
-                can_write_eof = getattr(
-                    self.transport,
-                    "can_write_eof",
-                    None,
-                )
-                if callable(can_write_eof) and can_write_eof():
-                    self.transport.write_eof()
-        except InterruptedError:
-            logger.warning("SendError occurred.")
-            self.connection._queue_send_event(
-                "send_error",
-                message_context,
-                InterruptedError("TCP send interrupted"),
-                send_call_id=send_call_id,
-            )
+        if self.framer_stack is None:
+            written = await self._write_raw(data, message_context)
+        else:
+            written = await self._write_framed(data, message_context, end_of_message)
+        if not written:
+            self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
             return
+        if message_context.final and end_of_message:
+            can_write_eof = getattr(self.transport, "can_write_eof", None)
+            if callable(can_write_eof) and can_write_eof():
+                self.transport.write_eof()
         logger.info("Data written successfully.")
         self._sample_tcp_rtt()
         if isinstance(data, (bytes, bytearray, memoryview)) and len(data) >= 65536:
@@ -5739,7 +5731,10 @@ class TcpTransport(FramedStreamTransport):
         turn = asyncio.Event()
         # A Framer control write holds the Framer stack lock. It must not
         # queue behind an application Send waiting to enter that same stack.
-        if control:
+        if control and self._frame_in_progress:
+            # Never splice control bytes into an already started frame.
+            self._write_waiters.insert(1, turn)
+        elif control:
             self._write_waiters.appendleft(turn)
         else:
             self._write_waiters.append(turn)
@@ -5749,8 +5744,13 @@ class TcpTransport(FramedStreamTransport):
             self._write_waiters.remove(turn)
             self._wake_next_writer()
 
+    def _write_shutdown_pending(self):
+        return self._raw_close_waiter.done() or (
+            isinstance(self.transport, asyncio.BaseTransport) and self.transport.is_closing()
+        )
+
     def _can_write_now(self, turn):
-        if self._raw_close_waiter.done() or self.connection._is_terminal():
+        if self._write_shutdown_pending() or self.connection._is_terminal():
             raise ConnectionError("TCP connection closed before write completed")
         return not self._write_paused and self._write_waiters[0] is turn
 
@@ -5788,9 +5788,11 @@ class TcpTransport(FramedStreamTransport):
                                 frame = bytes(memoryview(frame))
                             # A callback may suspend while the cap, socket or lifetime changes.
                             continue
-                        self.transport.write(frame)
-                        self._send_window.record(self.loop.time(), payload_size or 0)
-                        return True
+                        self._frame_in_progress = True
+                        try:
+                            return await self._write_chunks(turn, frame, context, frame_charge=payload_size or 0)
+                        finally:
+                            self._frame_in_progress = False
                 await self._wait_write_wakeup(turn, delay, context)
 
     async def _write_raw(self, data, message_context=None):
@@ -5798,31 +5800,45 @@ class TcpTransport(FramedStreamTransport):
             data = data.encode()
         elif isinstance(data, (bytearray, memoryview)):
             data = bytes(data)
-        offset = 0
         control = self.framer_stack is not None and message_context is None
         with self._write_turn(control=control) as turn:
-            while True:
+            if not control:
+                return await self._write_chunks(turn, data, message_context)
+            while not self._can_write_now(turn):
                 turn.clear()
-                writable = self._can_write_now(turn)
-                delay = None
-                # Once a prefix is committed to a reliable stream, finish it
-                # before the next message; expiry must not truncate a message.
-                if not offset and message_context is not None and message_context.is_expired():
-                    return False
-                if writable:
-                    if control:
-                        self.transport.write(data)
+                await turn.wait()
+            self.transport.write(data)
+            return True
+
+    async def _write_chunks(self, turn, data, context, *, frame_charge=None):
+        offset = 0
+        framed = frame_charge is not None
+        while True:
+            turn.clear()
+            writable = self._can_write_now(turn)
+            delay = None
+            # Neither expiry nor a change in rate may truncate a committed frame.
+            if not offset and context is not None and context.is_expired():
+                return False
+            if writable:
+                size = min(self.WRITE_CHUNK_SIZE, len(data) - offset)
+                if not framed:
+                    size, delay = self._send_window.allowance(self.loop.time(), size)
+                if size or not data:
+                    chunk = data if size == len(data) else memoryview(data)[offset:offset + size]
+                    self.transport.write(chunk)
+                    # asyncio can swallow a socket error and schedule connection_lost
+                    # for the next turn. Such a write did not accept the chunk.
+                    if self._write_shutdown_pending():
+                        raise ConnectionError("TCP connection closed during write")
+                    self.connection._record_stream_write(context, offset + size, len(data), framed=framed)
+                    if not framed or not offset:
+                        self._send_window.record(self.loop.time(), frame_charge if framed else size)
+                    offset += size
+                    if offset == len(data):
                         return True
-                    size, delay = self._send_window.allowance(self.loop.time(), len(data) - offset)
-                    if size or not data:
-                        chunk = data if size == len(data) else memoryview(data)[offset:offset + size]
-                        self.transport.write(chunk)
-                        self._send_window.record(self.loop.time(), size)
-                        offset += size
-                        if offset == len(data):
-                            return True
-                        continue
-                await self._wait_write_wakeup(turn, delay, None if offset else message_context)
+                    continue
+            await self._wait_write_wakeup(turn, delay, None if offset else context)
 
     async def _close_raw(self):
         self._stop_delivery_poll()

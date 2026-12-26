@@ -9,7 +9,7 @@ import pytaps as taps
 
 
 @asynccontextmanager
-async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, recvbuf=None):
+async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, recvbuf=None, duplex=False):
     peers = asyncio.Queue()
     writers = []
     connections = []
@@ -18,7 +18,7 @@ async def stream_peer(rate, tls=False, *, receive=False, framer=None, port=0, re
         if recvbuf is not None:
             writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, recvbuf)
         writers.append(writer)
-        peers.put_nowait(writer if receive else reader)
+        peers.put_nowait((reader, writer) if duplex else (writer if receive else reader))
 
     ctx = None
     security = taps.SecurityParameters.disabled()

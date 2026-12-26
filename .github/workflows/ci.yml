@@ -18,6 +18,8 @@ jobs:
         run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py tests/test_quic_path_mtu.py -k 'not capture'
       - name: Verify directional UDP and QUIC message limits
         run: python -m pytest -q -W error tests/test_message_limits.py
+      - name: Verify interrupted TCP, TLS and QUIC stream Sends
+        run: python -m pytest -q -W error tests/test_partial_stream_sends.py
       - name: Verify TLS/TCP resumption and trust boundaries
         run: python -m pytest -q -W error tests/test_tls_sessions.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls

@@ -707,6 +707,29 @@ The stream FIN follows the last part. A Send using a different context
 cannot start another Message after the Final has begun. On a bidirectional
 stream, the peer can still reply; only the sending direction is finished.
 
+Each accepted Send has its own completion (Sent, Expired or SendError),
+even when several calls share a MessageContext. Sent means that the local
+provider accepted the data, not that the peer received or acknowledged it.
+
+On TCP, TLS/TCP and QUIC streams, if a write fails after the provider has
+accepted a nonempty prefix, the SendError callback receives a
+``pytaps.PartialSendError``. Its ``bytes_sent`` and ``total_bytes`` refer to
+**that call only**. The ``byte_domain`` is ``"payload"`` without a Framer and
+``"encoded"`` for the Framer's output, including any frame headers but not
+TLS or QUIC overhead. The event history uses ``bytesSent``, ``totalBytes``
+and ``byteDomain``. The original error is available as ``__cause__``.
+These diagnostics are a PyTAPS extension, **not a safe retry offset**.
+
+A local rejection or cancellation before writing any bytes does not
+damage the stream. Once a prefix has been written, PyTAPS fails the
+affected Connection rather than appending another Message to that prefix.
+Queued Sends fail without inheriting the prefix count. Use a fresh stream
+and application-level confirmation to decide what to retry. A stream-local
+QUIC reset leaves sibling streams and the DATAGRAM channel available.
+Graceful Close instead waits for accepted Sends to finish. Once the
+Connection has reported Closed or ConnectionError, attempting another
+Send raises ``RuntimeError`` instead of returning an ID with no completion.
+
 Check ``sendMsgMaxLen`` and ``recvMsgMaxLen`` independently. Zero means
 the corresponding direction is unavailable. For example, after a Final
 Send the receive limit remains available until the receive direction
@@ -841,9 +864,10 @@ handshake preface, obey transport backpressure but do not spend the application
 budget. The cap does not guarantee receiver timing if a Framer buffers
 several partial Sends before emitting a frame.
 
-On QUIC the charge is made once, when aioquic accepts the first bytes of
-the encoded Send (or accepts an empty encoding). The rest of the frame
-still obeys stream and association write limits. A later cap change or
+On TCP, TLS/TCP and QUIC the charge is made once, when the provider accepts
+the first bytes of the encoded Send (or accepts an empty encoding). The
+rest of the frame still obeys socket backpressure or QUIC stream and
+association write limits. A later cap change or
 Message expiry cannot truncate an already started frame. This measures
 admission to the provider, not packet timing or peer arrival.
 
