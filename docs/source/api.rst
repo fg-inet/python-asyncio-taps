@@ -752,6 +752,25 @@ this control. Connected UDP sockets on Linux report a payload limit derived
 from the kernel path MTU; without an estimate, ordinary UDP reports
 ``singularTransmissionMsgMaxLen=0`` and the kernel checks the actual write.
 
+On TCP and TLS/TCP, ``noFragmentation=True`` allows TCP to split the
+stream into segments, but asks the IP layer not to fragment them. On
+Linux, PyTAPS enables strict path MTU discovery on the first such Send
+and checks the socket setting before each protected Send. This sets IPv4
+DF or prevents IPv6 source fragmentation. The policy stays on that socket
+for subsequent writes and retransmissions: TCP and TLS can buffer or
+combine data beyond the lifetime of a single Send. A Connection that
+never requests this protection keeps its original socket policy.
+
+On macOS, the datagram controls do not establish this guarantee for TCP.
+If protection is unavailable or cannot be verified, the Send produces
+``SendError`` rather than silently accepting the request. Check
+``propertySupport["message"]["noFragmentation"]`` for the status and
+``propertyEffects["noFragmentation"]`` for the result after a request.
+Both TCP and TLS/TCP reject ``noSegmentation=True`` even for small Messages:
+one application write need not produce one TCP segment. Rejection happens
+before framing or writing, and the next ordinary Send is still allowed,
+even if the rejected Message was Final.
+
 On QUIC, IP fragmentation protection is a socket policy, not a per-Message
 toggle. PyTAPS requests IPv4 DF or IPv6 source-fragmentation prevention
 before the handshake and on replacement paths. A protected association

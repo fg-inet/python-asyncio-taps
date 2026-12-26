@@ -1155,7 +1155,7 @@ class Connection:
         if self.transports and isinstance(self.transports[0], MulticastSendTransport):
             support["message"].update(noFragmentation="unsupported", noSegmentation="unsupported",
                                       msgCapacityProfile="unsupported")
-        if self.protocol == "quic" and "noFragmentation" in self._backend_property_effects:
+        if self.protocol in {"tcp", "tls-tcp", "quic"} and "noFragmentation" in self._backend_property_effects:
             effect = self._backend_property_effects["noFragmentation"]
             status = "unsupported" if effect == "unsupported" else "enforced"
             support["message"]["noFragmentation"] = status
@@ -1209,6 +1209,14 @@ class Connection:
             return RuntimeError(
                 "UDP Messages must set safelyReplayable to true"
             )
+        if self.protocol in {"tcp", "tls-tcp"}:
+            if context.no_segmentation:
+                return NotImplementedError("TCP streams cannot guarantee noSegmentation")
+            if context.no_fragmentation and not (
+                self.transports and isinstance(self.transports[0], TcpTransport)
+                and self.transports[0].ensure_no_fragmentation()
+            ):
+                return NotImplementedError("This TCP socket cannot enforce noFragmentation")
         if self._uses_datagrams() and self.framers:
             # Only the Framer's output is a wire datagram. It may shrink as well as expand.
             return None
@@ -1876,6 +1884,10 @@ class Connection:
             return
         validation_error = self._validate_message_context(entry["data"], context)
         if validation_error is not None:
+            # A rejected Final has not reached the Framer or closed the stream.
+            if self.protocol in {"tcp", "tls-tcp"} and self._final_message_id == context.message_id:
+                self._sent_final_message = False
+                self._final_message_id = None
             self._queue_send_event(
                 "send_error",
                 context,

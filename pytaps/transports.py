@@ -4,6 +4,7 @@ import ipaddress
 import socket
 import ssl
 import struct
+import sys
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager
@@ -5452,6 +5453,28 @@ class QuicDatagramTransport(FramedDatagramTransport):
             )
 
 
+def _tcp_pmtu_option(sock):
+    # Datagram DONTFRAG options are not portable to TCP. In particular,
+    # Darwin can accept the option while TCP still chooses its own DF policy.
+    if sys.platform != "linux" or sock is None:
+        return None
+    family = getattr(sock, "family", None)
+    if family == socket.AF_INET6:
+        try:
+            if ipaddress.IPv6Address(sock.getpeername()[0]).ipv4_mapped is not None:
+                family = socket.AF_INET
+        except (AttributeError, OSError, ValueError):
+            return None
+    # Linux UAPI constants are not all exported by older Python versions.
+    if family == socket.AF_INET:
+        return (socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10),
+                getattr(socket, "IP_PMTUDISC_DO", 2), "applied:IP_MTU_DISCOVER")
+    if family == socket.AF_INET6:
+        return (socket.IPPROTO_IPV6, getattr(socket, "IPV6_MTU_DISCOVER", 23),
+                getattr(socket, "IPV6_PMTUDISC_DO", 2), "applied:IPV6_MTU_DISCOVER")
+    return None
+
+
 class TcpTransport(FramedStreamTransport):
     # Give asyncio a chance to apply backpressure even for one large Send.
     WRITE_CHUNK_SIZE = 64 * 1024
@@ -5477,6 +5500,26 @@ class TcpTransport(FramedStreamTransport):
         self._receive_estimator = None
         self._tls_session_key = self._tls_offered_id = self._pending_tls_ticket = None
         self._default_keep_idle = None
+        self._pmtu_option = None
+
+    def ensure_no_fragmentation(self):
+        # TCP can coalesce or retransmit bytes long after write() returns.
+        # Enable strict PMTU discovery on demand and never toggle it back.
+        sock = self._transport_socket()
+        if self._pmtu_option is not None:
+            level, option, required, effect = self._pmtu_option
+            try:
+                current = sock.getsockopt(level, option)
+                if current != required:
+                    sock.setsockopt(level, option, required)
+                    current = sock.getsockopt(level, option)
+                if current == required:
+                    self._record_property_effect("noFragmentation", effect)
+                    return True
+            except (AttributeError, OSError):
+                pass
+        self._record_property_effect("noFragmentation", "unsupported")
+        return False
 
     def _sample_tcp_ingress(self, size):
         conn = self.connection
@@ -5884,6 +5927,10 @@ class TcpTransport(FramedStreamTransport):
         if self.transport is None:
             return
         properties = self.connection.transport_properties
+        if strict_property is None:
+            self._pmtu_option = _tcp_pmtu_option(self._transport_socket())
+            if self._pmtu_option is None:
+                self._record_property_effect("noFragmentation", "unsupported")
         self._apply_stream_rates()
         if self._recv_window.byte_limit is not None:
             self._receive_estimator = None

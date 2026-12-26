@@ -868,7 +868,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - Establishment, listening, transfer, partial delivery, EOF, and
        termination are real and locally integration-tested. Keepalive and
        local reliable-delivery timeout socket options and capacity-profile
-       DSCP markings are applied where supported. Active and accepted sockets
+       DSCP markings are applied where supported. On TCP and TLS/TCP,
+       ``noFragmentation`` enables persistent, checked Linux path MTU
+       discovery on demand. Unsupported sockets (including Darwin) and
+       ``noSegmentation`` requests fail before framing, without disabling
+       later Sends. ``tests/test_tcp_fragmentation.py`` checks both roles,
+       framed and unframed data, IPv4 DF, IPv6 without Fragment headers,
+       and packet lengths at Linux loopback MTUs 1500 and 1280.
+       Active and accepted sockets
        sample Linux ``TCP_INFO`` or Darwin ``TCP_CONNECTION_INFO`` on establishment
        and subsequent I/O (at most once per second). Absent kernel measurements
        stay unknown; establishment latency is cached separately. Linux also
@@ -1038,8 +1045,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    unicast UDP, QUIC streams and QUIC DATAGRAMs. Multicast supports the cap
    in its active direction. These are maximum rates, not bandwidth
    reservations. Stream transports cannot promise
-   a single IP packet per Message; QUIC streams explicitly reject
-   ``noSegmentation``. QUIC DATAGRAMs enforce a single-frame limit and
+   a single IP packet per Message; TCP, TLS/TCP and QUIC streams
+   explicitly reject ``noSegmentation``. QUIC DATAGRAMs enforce a single-frame limit and
    check fragmentation protection for both flags. The 1,200-byte UDP
    payload budget is the starting size and the fallback for providers
    without discovery; probing does not guarantee an exact MTU.

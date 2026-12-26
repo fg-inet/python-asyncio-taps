@@ -20,6 +20,8 @@ jobs:
         run: python -m pytest -q -W error tests/test_message_limits.py
       - name: Verify interrupted TCP, TLS and QUIC stream Sends
         run: python -m pytest -q -W error tests/test_partial_stream_sends.py
+      - name: Verify TCP and TLS fragmentation capability and recovery
+        run: python -m pytest -q -W error tests/test_tcp_fragmentation.py -k 'not capture'
       - name: Verify TLS/TCP resumption and trust boundaries
         run: python -m pytest -q -W error tests/test_tls_sessions.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
@@ -202,13 +204,13 @@ jobs:
           sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 
-      - name: Verify UDP DF, TCP/TLS keep-alive and dual-stack QUIC at MTU 1500 and 1280
+      - name: Verify UDP DF, TCP/TLS keep-alive and dual-stack TCP/TLS and QUIC at MTU 1500 and 1280
         if: matrix.python-version == '3.14'
         shell: bash
         run: |
-          if ! command -v tcpdump >/dev/null; then
+          if ! command -v tcpdump >/dev/null || ! command -v ethtool >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y tcpdump
+            sudo apt-get install -y tcpdump ethtool
           fi
           capture_dir=$(mktemp -d "$RUNNER_TEMP/pytaps-capture.XXXXXX")
           install -m 0700 "$(command -v tcpdump)" "$capture_dir/tcpdump"
@@ -219,8 +221,14 @@ jobs:
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
               PYTAPS_REQUIRE_TCP_CAPTURE=1 "$2" -m pytest -q -W error tests/test_udp_fragmentation.py \
                 tests/test_tcp_metrics.py::test_tcp_keep_alive_on_wire
+            # Capture individual TCP segments rather than offloaded aggregates.
+            ethtool -K lo tso off gso off gro off
             for mtu in 1500 1280; do
               ip link set dev lo mtu "$mtu"
+              setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+                env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_TCP_CAPTURE=1 \
+                PYTAPS_TCP_TEST_MTU="$mtu" "$2" -m pytest -q -rfP --tb=short --show-capture=stdout -W error \
+                tests/test_tcp_fragmentation.py -k capture
               echo "QUIC IPv4 and IPv6 capture: MTU $mtu"
               setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
                 env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
@@ -253,13 +261,14 @@ jobs:
               tests/test_quic_path_mtu.py
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
-      - name: Report QUIC path MTU evidence
+      - name: Report TCP and QUIC path MTU evidence
         if: always() && matrix.python-version == '3.14'
         shell: bash
         run: |
           log="$RUNNER_TEMP/udp-wire.log"
           if [[ -f "$log" ]]; then
-            sed -n 's/^QUIC MTU: /::notice title=QUIC path MTU::/p' "$log"
+            sed -n -e 's/^QUIC MTU: /::notice title=QUIC path MTU::/p' \
+                   -e 's/^TCP MTU: /::notice title=TCP path MTU::/p' "$log"
             if [[ "${{ job.status }}" == failure ]]; then
               tail -25 "$log" | tr '\n' '|' | sed 's/^/::warning title=Wire diagnostics::/'
             fi

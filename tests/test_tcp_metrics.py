@@ -135,8 +135,7 @@ def test_isolated_ack_bursts_or_network_changes_cannot_set_a_peak():
 
 
 @asynccontextmanager
-async def tcp_pair(protocol, port=0, *, properties=None):
-    host = "127.0.0.1"
+async def tcp_pair(protocol, port=0, *, properties=None, host="127.0.0.1", framer_factory=None):
     server_tls = client_tls = taps.SecurityParameters.disabled()
     if protocol == "tls-tcp":
         keys = Path(__file__).parent / "keys"
@@ -144,7 +143,10 @@ async def tcp_pair(protocol, port=0, *, properties=None):
         server_tls.add_identity(str(keys / "localhost.pem"))
         client_tls.add_trust_ca(str(keys / "MyRootCA.pem"))
     local = taps.LocalEndpoint().with_address(host).with_port(port).with_protocol(protocol)
-    listener = await taps.Preconnection(local_endpoint=local, security_parameters=server_tls).listen(timeout=3)
+    server = taps.Preconnection(local_endpoint=local, security_parameters=server_tls)
+    if framer_factory:
+        server.add_framer(framer_factory())
+    listener = await server.listen(timeout=3)
     client = accepted = None
     try:
         remote = taps.RemoteEndpoint().with_address(host).with_port(listener.local_endpoint.port).with_protocol(protocol)
@@ -153,12 +155,15 @@ async def tcp_pair(protocol, port=0, *, properties=None):
         # Give the socket's actual source address an identifiable attachment.
         context = taps.ConnectionContext()
         context.apply_system_policy(taps.SystemPolicySnapshot(interfaces={
-            "loopback": {"addresses": [{"address": host, "family": "ipv4"}], "networkId": "test-net"},
+            "loopback": {"addresses": [{"address": host, "family": "ipv6" if ":" in host else "ipv4"}],
+                         "networkId": "test-net"},
         }))
         pre = taps.Preconnection(
             local_endpoint=taps.LocalEndpoint().with_address(host), remote_endpoint=remote,
             security_parameters=client_tls, connection_context=context, transport_properties=properties,
         )
+        if framer_factory:
+            pre.add_framer(framer_factory())
         client = await pre.initiate(timeout=3)
         accepted = await listener.accept(timeout=3)
         yield client, accepted

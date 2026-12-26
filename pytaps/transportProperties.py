@@ -536,6 +536,7 @@ def get_backend_property_support(protocol_name, transport_properties=None):
             connection_support["connTimeout"] = "not-applicable"
             message_support["noSegmentation"] = "platform-dependent"
     elif protocol_name in {"tcp", "tls-tcp"}:
+        message_support["noFragmentation"] = "platform-dependent"
         message_support["noSegmentation"] = "unsupported-for-stream"
     return {
         "connection": connection_support,
