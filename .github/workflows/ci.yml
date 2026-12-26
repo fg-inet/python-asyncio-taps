@@ -326,7 +326,8 @@ jobs:
         run: |
           log="$RUNNER_TEMP/udp-wire.log"
           if [[ -f "$log" ]]; then
-            sed -n 's/^TCP DSCP: /::notice title=TCP DSCP::/p' "$log"
+            # Earlier throughput steps leave room for only one more notice.
+            sed -n 's/^TCP DSCP: //p' "$log" | paste -sd ';' - | sed 's/^./::notice title=TCP DSCP::&/'
           fi
 
       - name: Report TCP and QUIC path MTU evidence
