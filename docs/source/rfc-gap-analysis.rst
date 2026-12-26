@@ -535,7 +535,9 @@ Properties and groups
        and concurrent multipath policies are rejected
        explicitly without closing an established Connection. UDP receive
        checksum minima are enforced or the candidate is excluded;
-       minimum-rate and some platform-specific effects remain advisory.
+       Section 8.1.8 minimum rates guide candidate selection across all
+       profiles but do not reserve bandwidth. Some platform-specific
+       effects remain advisory.
    * - Read-only properties
      - ``partial``
      - State, send/receive capability, endpoints, protocol, Message defaults,
@@ -823,10 +825,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        bidirectional traffic. Receive-only races break ties between otherwise
        equivalent paths or resolved addresses using receive peaks, leaving
        their order unchanged if any tied option lacks a fresh receive peak.
-       Constant-Rate Streaming compares scoped peaks with the requested
-       directional minimums instead of choosing the highest peak. Tests
-       cover asymmetric targets, missing and expired evidence, required
-       interfaces, secure protocol eligibility and below-target fallback.
+       Per Section 4.1.3, directional minimums break ties before
+       profile-specific metrics across all profiles, not just Constant-Rate
+       Streaming. Tests cover local paths, configured peers and resolved
+       addresses, group updates, ambiguous measurements, required interfaces
+       and secure protocol eligibility. The Linux throughput runner measures
+       asymmetric 4/12 and 12/4 Mbit/s TCP paths and checks the receiving
+       listener for each race, including missing and expired evidence and
+       fallback when neither path meets both minimums.
        Rates expire independently (five minutes by default, at most 64 per
        cache entry). Subnet aggregation, persistent state and TFO are not integrated.
    * - Connection pooling

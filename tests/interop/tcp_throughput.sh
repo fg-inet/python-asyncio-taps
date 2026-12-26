@@ -1,5 +1,5 @@
 #!/bin/sh
-# Two separately shaped forward paths; ACKs bypass both token buckets.
+# Two shaped paths. Only the asymmetric minimum-rate control shapes both directions.
 set -eu
 python=${1:?usage: sh tests/interop/tcp_throughput.sh /absolute/path/to/python}
 uid=$(id -u)
@@ -39,6 +39,19 @@ after_active=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
     test "$(printf '%s\n' "$after_active" | overlimits "$handle")" -gt "$(printf '%s\n' "$stats" | overlimits "$handle")"
 done
+# Two TCP peers on the same host, with opposite upload/download capacities.
+tc filter add dev lo parent 1: protocol ip prio 7 u32 match ip protocol 6 0xff match ip dport 19775 0xffff flowid 1:1
+tc filter add dev lo parent 1: protocol ip prio 8 u32 match ip protocol 6 0xff match ip sport 19775 0xffff flowid 1:2
+tc filter add dev lo parent 1: protocol ip prio 9 u32 match ip protocol 6 0xff match ip dport 19776 0xffff flowid 1:2
+tc filter add dev lo parent 1: protocol ip prio 10 u32 match ip protocol 6 0xff match ip sport 19776 0xffff flowid 1:1
+setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
+    env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_MIN_RATE_PORTS=19775,19776 \
+    "$1" -m pytest -p no:cacheprovider -q -rfP --tb=short --show-capture=stdout -W error \
+    tests/test_tcp_metrics.py::test_minimum_rate_selection_on_asymmetric_paths
+after_rates=$(tc -s qdisc show dev lo)
+for handle in 10 20; do
+    test "$(printf '%s\n' "$after_rates" | overlimits "$handle")" -gt "$(printf '%s\n' "$after_active" | overlimits "$handle")"
+done
 tc filter add dev lo parent 1: protocol ip prio 3 u32 match ip protocol 17 0xff match ip dport 19771 0xffff flowid 1:1
 tc filter add dev lo parent 1: protocol ip prio 4 u32 match ip protocol 17 0xff match ip dport 19772 0xffff flowid 1:2
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
@@ -47,7 +60,7 @@ setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     tests/test_group_bandwidth.py::test_quic_cloned_stream_send_estimate_on_shaped_links
 new_stats=$(tc -s qdisc show dev lo)
 for handle in 10 20; do
-    test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$after_active" | overlimits "$handle")"
+    test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$after_rates" | overlimits "$handle")"
 done
 
 receive_control() {

@@ -143,6 +143,14 @@ class CandidateBranch:
     remote_endpoint: object
     branch_id: str
 
+    @property
+    def local_address(self):
+        return self.local_endpoint.effective_address() if self.local_endpoint is not None else None
+
+    @property
+    def remote_address(self):
+        return self.remote_endpoint.effective_address()
+
 
 def _preference_weight(property_name, transport_properties):
     if property_name in transport_properties.get_explicit_selection_properties():
@@ -463,8 +471,7 @@ def path_satisfies_constraints(endpoint, properties, context, *, inventory=None)
     return True
 
 
-def _streaming_capacity_hint(properties, context, local, remote, protocol, network):
-    """Return +1 for meets target, -1 for falls short, or 0 for unknown."""
+def _minimum_rate_targets(properties):
     direction = properties.get("direction")
     send, recv = properties.get("minSendRate"), properties.get("minRecvRate")
     targets = {}
@@ -472,45 +479,57 @@ def _streaming_capacity_hint(properties, context, local, remote, protocol, netwo
         targets["maxSendThroughputBps"] = send
     if direction != "Unidirectional Send" and recv != "Unlimited":
         targets["maxRecvThroughputBps"] = recv
+    return targets
+
+
+def _minimum_rate_cost(properties, context, local, remote, protocol, network):
+    """Prefer meeting every active bound (-1) to falling short (+1); 0 is unknown."""
+    targets = _minimum_rate_targets(properties)
     if not targets or None in remote:
         return 0
 
-    fit = 0
+    cost = 0
     for peaks in context._throughput_by_path(local, remote, protocol, network):
         if any(peaks[metric] is None for metric in targets):
             return 0
-        path_fit = 1 if all(peaks[metric] >= target for metric, target in targets.items()) else -1
-        if fit and fit != path_fit:
+        path_cost = -1 if all(peaks[metric] >= target for metric, target in targets.items()) else 1
+        if cost and cost != path_cost:
             return 0
-        fit = path_fit
-    return fit
+        cost = path_cost
+    return cost
 
 
 _LATENCY_PROFILES = {"Low Latency/Interactive", "Low Latency/Non-Interactive"}
 
 
 def _profile_cost(properties, context, local, remote, protocol, network):
-    """Lower costs rank first; infinity means an unavailable latency measurement."""
+    """Compare rate suitability first, then the profile's own metrics."""
+    rate = _minimum_rate_cost(properties, context, local, remote, protocol, network)
     profile = properties.get("connCapacityProfile")
-    if profile == "Constant-Rate Streaming":
-        return -_streaming_capacity_hint(properties, context, local, remote, protocol, network), 0
     if profile == "Capacity-Seeking":
         metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
                   else "maxSendThroughputBps")
         metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
-        return -((metrics or {}).get(metric) or 0), 0
+        return rate, -((metrics or {}).get(metric) or 0), 0
     if profile not in _LATENCY_PROFILES:
-        return 0, 0
+        return rate, 0, 0
 
     metrics = None if None in remote else context.get_performance_metrics(local, remote, protocol, network_id=network)
     if not metrics or metrics["matchCount"] != 1 or metrics["smoothedRtt"] is None:
-        return inf, inf
+        return rate, inf, inf
     variation = metrics["rttVariation"] if profile == "Low Latency/Non-Interactive" else None
-    return metrics["smoothedRtt"], variation if variation is not None else inf
+    return rate, metrics["smoothedRtt"], variation if variation is not None else inf
 
 
 def _break_profile_ties(ranked, properties):
     """Order (priority, profile cost, candidate) triples, preserving input order on ties."""
+    # Missing evidence disables just the rate comparison for this tie, not
+    # the normal profile ordering. A shortfall never removes a fallback.
+    unknown = {priority for priority, (rate, _, _), _candidate in ranked if not rate}
+    ranked = [
+        ((priority, 0 if priority in unknown else rate), (cost, secondary), candidate)
+        for priority, (rate, cost, secondary), candidate in ranked
+    ]
     profile = properties.get("connCapacityProfile")
     if profile in _LATENCY_PROFILES:
         missing_rtt = {priority for priority, (rtt, _), _candidate in ranked if rtt == inf}
@@ -526,8 +545,7 @@ def _break_profile_ties(ranked, properties):
         return [candidate for _, _, candidate in ranked]
 
     incomplete = set()
-    if profile == "Constant-Rate Streaming" or properties.get("direction") == "Unidirectional Receive":
-        # For streaming and receive-only races, don't penalize unknown capacity.
+    if profile == "Capacity-Seeking" and properties.get("direction") == "Unidirectional Receive":
         incomplete = {priority for priority, (cost, _), _candidate in ranked if not cost}
     ranked.sort(key=lambda item: (item[0], 0 if item[0] in incomplete else item[1][0]))
     return [candidate for _, _, candidate in ranked]
@@ -543,7 +561,7 @@ def _rank_path_candidate(
         return None
 
     def performance_order():
-        neutral_cost = (inf, inf) if transport_properties.get("connCapacityProfile") in _LATENCY_PROFILES else (0, 0)
+        neutral_cost = (0, inf, inf) if transport_properties.get("connCapacityProfile") in _LATENCY_PROFILES else (0, 0, 0)
         if connection_context is None:
             return 0, neutral_cost
         address = local_endpoint.effective_address() if local_endpoint is not None else None
@@ -793,6 +811,7 @@ def build_candidate_branches(
         for protocol_index, protocol_name in enumerate(ordered_protocols):
             if local_endpoint is not None and local_endpoint.protocol not in (None, protocol_name):
                 continue
+            siblings = []
             for endpoint_index, remote_endpoint in enumerate(
                 connection.remote_endpoints
             ):
@@ -807,7 +826,7 @@ def build_candidate_branches(
                     f"path-{path_index}:protocol-{protocol_index}:"
                     f"endpoint-{endpoint_index}"
                 )
-                branches.append(
+                siblings.append(
                     CandidateBranch(
                         protocol=protocol_name,
                         path=path_label,
@@ -820,6 +839,12 @@ def build_candidate_branches(
                         branch_id=branch_id,
                     )
                 )
+            # Each configured endpoint gets a separate launch delay. Sorting
+            # the leaves of a single DNS lookup cannot change those delays.
+            if (len(siblings) > 1 and _minimum_rate_targets(connection.transport_properties)
+                    and all(b.remote_address is not None and b.remote_endpoint.port is not None for b in siblings)):
+                siblings = order_candidates_for_racing(connection, siblings)
+            branches.extend(siblings)
     return branches
 
 

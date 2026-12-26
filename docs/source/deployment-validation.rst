@@ -118,8 +118,8 @@ bytes divided by elapsed time on two separately shaped loopback paths::
 
    sh tests/interop/tcp_throughput.sh "$(command -v python)"
 
-The runner uses a disposable network namespace, 4 and 12 Mbit/s forward
-queues and unshaped ACKs. It tests plain TCP and TLS/TCP, first with sparse
+The runner uses a disposable network namespace and 4 and 12 Mbit/s queues.
+The initial TCP and TLS/TCP tests leave ACKs unshaped, first with sparse
 request/reply traffic (no estimate expected), then with a backlogged sender.
 The bulk test requests a 512 KiB send buffer so TCP can retain unsent data
 behind the shaper. CI reports the effective buffer size and the actual
@@ -143,6 +143,18 @@ there is no idle timer. As for QUIC, two consecutive half-second windows
 of sustained progress are required. The result is observed ingress, not
 proof that the remote sender was backlogged. Missing Linux counters or
 unsupported platforms leave it unknown.
+
+The minimum-rate test uses both queues in opposite directions. TCP port
+19775 has 4 Mbit/s upload and 12 Mbit/s download; port 19776 reverses them.
+It checks cached peaks against delivered application bytes, then uses only
+those peaks in a fresh Connection Context for each race, so earlier wins
+cannot bias the next result. The listener receiving the test payload
+identifies the winner. The 8/2 and 2/8 Mbit/s minimums must each promote
+the second candidate in the supplied order. Missing or expired samples,
+both paths qualifying, and neither qualifying must preserve the default
+order. To repeat the socket races using fixed peaks without a shaper::
+
+   python -m pytest -q -rP --show-capture=stdout tests/test_tcp_metrics.py::test_minimum_rate_selection_on_asymmetric_paths
 
 On macOS, run the unprivileged 4/12 Mbit/s sender-paced TCP and TLS controls::
 

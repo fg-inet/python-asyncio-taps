@@ -4,7 +4,7 @@ import re
 import socket
 import struct
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -495,6 +495,106 @@ async def send_and_count(conn, writer, size, pace=None):
         tasks.create_task(send())
         tasks.create_task(consume())
     return 8 * size / (asyncio.get_running_loop().time() - start)
+
+
+@asynccontextmanager
+async def rate_peer(accepted, ports, context, minimums=None):
+    host = "127.0.0.1"
+    pre = taps.Preconnection(
+        local_endpoint=taps.LocalEndpoint().with_address(host),
+        remote_endpoints=[taps.RemoteEndpoint().with_address(host).with_port(p).with_protocol("tcp") for p in ports],
+        connection_context=context, security_parameters=taps.SecurityParameters.disabled(),
+    )
+    if minimums:
+        pre.set_property("minSendRate", minimums[0])
+        pre.set_property("minRecvRate", minimums[1])
+    client = await pre.initiate(timeout=3)
+    try:
+        reader, writer = await asyncio.wait_for(accepted.get(), 3)
+        try:
+            yield client, reader, writer
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        client.close()
+        await client.wait_closed(timeout=3)
+
+
+async def measure_rate_path(accepted, port, upload, download):
+    context = taps.ConnectionContext()
+    async with rate_peer(accepted, [port], context) as (client, reader, writer):
+        sock = client.transports[0]._transport_socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+        block = b"u" * 65536
+        blocks = upload // len(block)  # eight seconds of backlogged traffic
+
+        async def send():
+            for _ in range(blocks):
+                await client.send(block)
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(send())
+            for _ in range(blocks):
+                assert await asyncio.wait_for(reader.readexactly(len(block)), 5) == block
+        sent = 8 * blocks * len(block) / (loop.time() - start)
+        received = await send_and_count(client, writer, download // 2)
+        metrics = context.get_performance_metrics(sock.getsockname(), sock.getpeername(), "tcp")
+        peaks = metrics["maxSendThroughputBps"], metrics["maxRecvThroughputBps"]
+        print(f"Minimum rate: port={port} app_send_recv={sent:.0f},{received:.0f} cached_send_recv={peaks}")
+        for link, goodput, peak in zip((upload, download), (sent, received), peaks, strict=True):
+            assert 0.6 * link <= goodput <= 1.15 * link
+            assert peak is not None and 0.75 * goodput <= peak <= 1.30 * goodput
+        return peaks
+
+
+@pytest.mark.asyncio
+async def test_minimum_rate_selection_on_asymmetric_paths():
+    # The portable run uses known peaks. In the network namespace obtain
+    # both directions from the TCP estimators on these very same sockets.
+    configured = os.getenv("PYTAPS_MIN_RATE_PORTS")
+    ports = map(int, configured.split(",")) if configured else (0, 0)
+    accepted = asyncio.Queue()
+
+    def accept(reader, writer):
+        accepted.put_nowait((reader, writer))
+
+    async with AsyncExitStack() as stack:
+        rates = {}
+        for port, link in zip(ports, ((4_000_000, 12_000_000), (12_000_000, 4_000_000)), strict=True):
+            server = await stack.enter_async_context(await asyncio.start_server(accept, "127.0.0.1", port))
+            port = server.sockets[0].getsockname()[1]
+            rates[port] = await measure_rate_path(accepted, port, *link) if configured else link
+        down, up = rates
+
+        async def race(label, order, minimums, expected):
+            # Isolate each race from prior connection outcomes and RTTs.
+            context = taps.ConnectionContext()
+            for port, (upload, download) in rates.items():
+                peer = ("127.0.0.1", port)
+                context.record_performance_observation(peer[0], peer, "tcp", recv_throughput_bps=download)
+                if label == "missing" and port == down:
+                    continue
+                ttl = 0.01 if label == "expired" and port == up else None
+                context.record_performance_observation(peer[0], peer, "tcp", send_throughput_bps=upload,
+                                                       throughput_lifetime=ttl)
+            if label == "expired":
+                await asyncio.sleep(0.03)
+            async with rate_peer(accepted, order, context, minimums) as (client, reader, writer):
+                await client.send(b"selected")
+                assert await asyncio.wait_for(reader.readexactly(8), 3) == b"selected"
+                winner = writer.get_extra_info("sockname")[1]
+                print(f"Minimum rate: {label} minimums={minimums} order={order} selected={winner}")
+                assert winner == expected
+
+        await race("upload", [down, up], (8e6, 2e6), up)
+        await race("download", [up, down], (2e6, 8e6), down)
+        await race("missing", [down, up], (8e6, 2e6), down)
+        await race("expired", [down, up], (8e6, 2e6), down)
+        await race("neither", [up, down], (8e6, 8e6), up)
+        await race("both", [down, up], (2e6, 2e6), down)
 
 
 @pytest.mark.asyncio

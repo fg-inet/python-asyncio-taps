@@ -370,6 +370,20 @@ use this state to order network paths and resolved endpoints and to tune
 staggered-racing delays. Hard requirements and unavailable-path policy always
 take precedence.
 
+For **every capacity profile**, including the default, PyTAPS first breaks
+remaining ties in favor of paths whose recent peaks meet all applicable
+minimums (``minSendRate``, ``minRecvRate``, in bits per second). Only active
+directions count. For example, with 4/12 and 12/4 Mbit/s paths (send/receive),
+minimums of 2/8 favor the first path, 8/2 favor the second, and 8/8 leave
+both as fallbacks. An ``Unlimited`` minimum or a maximum rate is not a target.
+PyTAPS does not combine upload and download measurements from different
+paths. Missing, expired or conflicting evidence in a tie skips this
+comparison. The usual profile rules below still apply within each tie.
+
+Minimums guide subsequent races, including those of group members after
+a property change. They do not exclude paths, reserve bandwidth or force
+an established Connection to migrate.
+
 For ``Low Latency/Interactive`` and ``Low Latency/Non-Interactive``, lower
 fresh smoothed RTT breaks remaining ties between otherwise equivalent paths
 or resolved addresses. Only the non-interactive profile breaks an equal-RTT
@@ -386,14 +400,8 @@ only if every candidate in the tied set has a fresh receive measurement.
 Otherwise it keeps their existing order. Send-only and bidirectional races
 continue to use send peaks.
 
-For ``connCapacityProfile="Constant-Rate Streaming"``, PyTAPS prefers an
-otherwise tied path that has met every requested minimum in the active
-directions (``minSendRate``, ``minRecvRate``, in bits per second). For
-example, a receive target of 8 Mbit/s favors a 12 Mbit/s path over a
-4 Mbit/s path; at 3 Mbit/s both qualify and their order stays unchanged.
-An unset (``Unlimited``) minimum or a maximum rate is not a target.
-Missing or expired evidence leaves the tied set in its original order.
-The minimums are advisory: no path is excluded and no bandwidth is reserved.
+For ``Constant-Rate Streaming``, ``Default`` and ``Scavenger``, exceeding a
+minimum by more does not improve the rank. Equal candidates keep their order.
 
 Applications and system integrations can inspect or add observations through
 the PyTAPS ``ConnectionContext`` extension::
@@ -994,7 +1002,8 @@ an interval short enough to precede it. Ordinary UDP does not send probes.
 
 TCP local reliable-delivery timeout requests use operating-system socket
 options where available. Capacity profiles map to DSCP classes on ordinary
-TCP, TLS/TCP and UDP sockets and on QUIC associations. Priority, minimum-rate, sender
+TCP, TLS/TCP and UDP sockets and on QUIC associations. Minimum rates are
+advisory preferences during candidate selection. Priority, sender
 checksum length, fragmentation, and segmentation requests remain advisory where
 the selected backend cannot enforce them. The read-only ``propertySupport``
 and ``propertyEffects`` values distinguish enforced, advisory,

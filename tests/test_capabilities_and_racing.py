@@ -467,6 +467,7 @@ async def test_receive_capacity_preserves_leaf_order_without_comparable_fresh_hi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["Default", "Scavenger", "Constant-Rate Streaming"])
 @pytest.mark.parametrize(("direction", "send", "recv", "initial", "expected"), [
     ("Unidirectional Send", 8, 20, "ab", "ba"),
     ("Unidirectional Receive", 20, 8, "ba", "ab"),
@@ -479,7 +480,7 @@ async def test_receive_capacity_preserves_leaf_order_without_comparable_fresh_hi
     ("Bidirectional", None, None, "ab", "ab"),
     ("Unidirectional Send", None, 8, "ba", "ba"),
 ])
-async def test_streaming_ranks_resolved_addresses_by_rate_fit(direction, send, recv, initial, expected):
+async def test_minimum_rates_rank_resolved_addresses(profile, direction, send, recv, initial, expected):
     ctx = taps.ConnectionContext()
     a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
     conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))
@@ -488,26 +489,59 @@ async def test_streaming_ranks_resolved_addresses_by_rate_fit(direction, send, r
                                            send_throughput_bps=upload, recv_throughput_bps=download)
     props = conn.transport_properties
     props.set_property("direction", direction)
-    for prop, mbps in (("minSendRate", send), ("minRecvRate", recv)):
-        if mbps is not None:
-            props.set_property(prop, mbps * 1_000_000)
+    props.set_property("connCapacityProfile", profile)
     props.set_property("maxSendRate", 20e6)  # a cap is not a minimum target
     paths = {"a": a, "b": b}
     original = [paths[key] for key in initial]
     assert order_candidates_for_racing(conn, original) == original
-    props.set_property("connCapacityProfile", "Constant-Rate Streaming")
+    for prop, mbps in (("minSendRate", send), ("minRecvRate", recv)):
+        if mbps is not None:
+            props.set_property(prop, mbps * 1_000_000)
     assert order_candidates_for_racing(conn, original) == [paths[key] for key in expected]
     conn._fail_initiate(RuntimeError("test cleanup"))
 
 
 @pytest.mark.asyncio
-async def test_streaming_compares_complete_unexpired_samples_from_one_path(monkeypatch):
+@pytest.mark.parametrize("profile", ["Capacity-Seeking", "Low Latency/Interactive", "Low Latency/Non-Interactive"])
+async def test_minimum_rates_break_ties_before_profile_metrics_and_follow_group_updates(profile):
+    ctx = taps.ConnectionContext()
+    a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
+    pre = taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx)
+    pre.set_property("connCapacityProfile", profile)
+    first, second = taps.Connection(pre), taps.Connection(pre)
+    first.connection_group.add_connection(second)
+    for candidate, upload, download, rtt in ((a, 4e6, 12e6, 0.045), (b, 12e6, None, 0.015)):
+        ctx.record_performance_observation(None, (candidate.remote_address, 443), "quic", rtt=rtt,
+                                           send_throughput_bps=upload, recv_throughput_bps=download)
+
+    def order():
+        return order_candidates_for_racing(second, [a, b])
+
+    first.set_property("minRecvRate", 8e6)
+    assert order() == [b, a]  # missing receive evidence: preserve the profile's choice
+    ctx.record_performance_observation(None, (b.remote_address, 443), "quic", recv_throughput_bps=4e6)
+    assert order() == [a, b]
+    first.set_property("minSendRate", 8e6)
+    assert order() == [b, a]  # neither qualifies
+    first.default_property("minSendRate")
+    assert order() == [a, b]
+    first.set_property("minRecvRate", 3e6)
+    assert order() == [b, a]  # both qualify
+    first.default_property("minRecvRate")
+    assert order() == [b, a]
+    for conn in (first, second):
+        conn._fail_initiate(RuntimeError("test cleanup"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["Default", "Constant-Rate Streaming"])
+async def test_minimum_rates_compare_complete_unexpired_samples_from_one_path(monkeypatch, profile):
     now = [100.0]
     monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
     a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
     ctx = taps.ConnectionContext()
     conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))
-    for prop, value in (("connCapacityProfile", "Constant-Rate Streaming"), ("minSendRate", 8e6), ("minRecvRate", 4e6)):
+    for prop, value in (("connCapacityProfile", profile), ("minSendRate", 8e6), ("minRecvRate", 4e6)):
         conn.transport_properties.set_property(prop, value)
     peer = (a.remote_address, 443)
     ctx.record_performance_observation(None, (b.remote_address, 443), "quic", send_throughput_bps=9e6, recv_throughput_bps=5e6)
@@ -532,7 +566,8 @@ async def test_streaming_compares_complete_unexpired_samples_from_one_path(monke
 
 
 @pytest.mark.asyncio
-async def test_streaming_path_race_keeps_secure_fallback_and_required_interface(monkeypatch):
+@pytest.mark.parametrize("profile", ["Default", "Constant-Rate Streaming"])
+async def test_minimum_rate_race_keeps_secure_fallback_and_required_interface(monkeypatch, profile):
     ctx = taps.ConnectionContext()
     peer = ("203.0.113.1", 443)
     locals_ = []
@@ -547,7 +582,7 @@ async def test_streaming_path_race_keeps_secure_fallback_and_required_interface(
     pre = taps.Preconnection(local_endpoints=locals_, remote_endpoints=[_remote(*peer, "tcp"), _remote(*peer, "tls-tcp")],
                              connection_context=ctx)
     pre.set_property("direction", "Unidirectional Receive")
-    pre.set_property("connCapacityProfile", "Constant-Rate Streaming")
+    pre.set_property("connCapacityProfile", profile)
     pre.set_property("minRecvRate", 8e6)
     constrained = taps.Connection(pre)
     constrained.transport_properties.add_interface_preference("slow", taps.PreferenceLevel.REQUIRE)

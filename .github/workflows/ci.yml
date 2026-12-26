@@ -143,6 +143,15 @@ jobs:
                    -e 's/^TCP receive: /::notice title=TCP receiver goodput::/p' "$log"
           fi
 
+      - name: Report minimum-rate races
+        if: always() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/throughput.log"
+          if [[ -f "$log" ]]; then
+            sed -n 's/^Minimum rate: /::notice title=Minimum rate selection::/p' "$log"
+          fi
+
       - name: Report QUIC measurements and throughput controls
         if: always() && matrix.python-version == '3.14'
         shell: bash
