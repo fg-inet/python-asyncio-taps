@@ -454,7 +454,7 @@ def delivery_trace(polls):
     return rows
 
 
-def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *, tolerance=0.30):
+def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *, tolerance=0.30, app_peak=None):
     tcp_bytes = tcp_metrics.read_received_bytes(sock) - before
     if conn.protocol == "tls-tcp":
         assert tcp_bytes > size  # includes TLS record overhead
@@ -469,14 +469,36 @@ def check_receive_estimate(conn, sock, before, size, app_bps, link_bps, role, *,
     )
     peak = metrics["maxRecvThroughputBps"]
     print(f"TCP receive: {conn.protocol} {role} link={link_bps} plaintext={size} tcp={tcp_bytes} "
-          f"app={app_bps:.0f} estimate={peak} samples={metrics['recvThroughputSamples']}")
+          f"app={app_bps:.0f} app_peak={app_peak} estimate={peak} samples={metrics['recvThroughputSamples']}")
     assert metrics["recvThroughputSamples"] >= 2
     assert 0.6 * link_bps <= app_bps <= 1.15 * link_bps
-    assert (1 - min(0.25, tolerance)) * app_bps <= peak <= (1 + tolerance) * app_bps
+    reference = app_bps
+    if app_peak is not None:
+        assert 0 < app_peak <= 1.15 * link_bps
+        reference = app_peak
+    assert (1 - min(0.25, tolerance)) * reference <= peak <= (1 + tolerance) * reference
     return peak
 
 
-async def send_and_count(conn, writer, size, pace=None):
+def peak_read_bps(arrivals):
+    """Fastest full second of cumulative application reads, excluding startup."""
+    first = 0
+    peak = 0
+    for now, count in arrivals:
+        while now - arrivals[first][0] >= 1:
+            start, before = arrivals[first]
+            peak = max(peak, 8 * (count - before) / (now - start))
+            first += 1
+    return peak
+
+
+def test_peak_read_bps_excludes_startup_and_short_bursts():
+    reads = [(0, 1000), (1, 1500), (1.5, 2000), (2, 2500), (2.1, 2510)]
+    assert peak_read_bps(reads) == 8000
+    assert peak_read_bps([(0, 0), (0.01, 10000)]) == 0
+
+
+async def send_and_count(conn, writer, size, pace=None, *, arrivals=None):
     payload = b"r" * (pace // 800 if pace else 32768)  # 10ms writes for the unprivileged control
     loop = asyncio.get_running_loop()
 
@@ -493,6 +515,8 @@ async def send_and_count(conn, writer, size, pace=None):
             chunk = (await conn.receive(1, len(payload), timeout=5)).data
             assert chunk and chunk == payload[:len(chunk)]
             count += len(chunk)
+            if arrivals is not None:
+                arrivals.append((loop.time(), count))
         assert count == size
 
     start = loop.time()
@@ -653,12 +677,18 @@ async def compare_receiver_links(monkeypatch, tls, passive, ports, *, paced):
             before = tcp_metrics.read_received_bytes(sock)
             assert before is not None
             size = link // 2  # four seconds of bulk traffic
+            arrivals = [] if sys.platform == "darwin" else None
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(trickle())
-                bulk = tasks.create_task(send_and_count(hot, writer, size, pace))
+                bulk = tasks.create_task(send_and_count(hot, writer, size, pace, arrivals=arrivals))
             role = "accepted" if passive else "initiating clone"
-            peaks.append(check_receive_estimate(hot, sock, before, size, bulk.result(), link, role,
-                                                tolerance=0.12 if sys.platform == "darwin" else 0.30))
+            # Compare a peak with a peer measurement over the same time
+            # scale, not a transfer average that includes recovery stalls.
+            peaks.append(check_receive_estimate(
+                hot, sock, before, size, bulk.result(), link, role,
+                tolerance=0.12 if arrivals is not None else 0.30,
+                app_peak=peak_read_bps(arrivals) if arrivals is not None else None,
+            ))
             # Cache entries are shared by path, but only the bulk socket may publish a sample.
             samples = [c for c in observed.call_args_list if c.kwargs.get("recv_throughput_bps")]
             assert {c.args[:2] for c in samples} == {(sock.getsockname(), sock.getpeername())}
