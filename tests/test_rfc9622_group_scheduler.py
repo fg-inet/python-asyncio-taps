@@ -476,13 +476,16 @@ async def test_writable_tcp_member_progresses_while_sibling_is_backpressured(rel
     async with _tcp_senders_and_peers(passive) as ((slow, fast), peers):
         slow.connection_group.add_connection(fast)
         slow_reader, slow_writer = peers[0]
+        await slow.send(b"ready")
+        assert await asyncio.wait_for(slow_reader.readexactly(5), 2) == b"ready"
         slow_writer.transport.pause_reading()
         raw = slow.transports[0].transport
         raw.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
         raw.set_write_buffer_limits(high=4096, low=2048)
+        # Fill the provider in one write. A multipart provider write via
+        # Send would itself stall and defer the next Send's ordered Expired event.
         filler = b"x" * (512 * 1024)
-        await slow.send(filler)
-        await asyncio.wait_for(asyncio.shield(slow._send_drain_waiter), 2)
+        raw.write(filler)
         assert raw.get_write_buffer_size() > 4096
 
         expired = asyncio.Event()
