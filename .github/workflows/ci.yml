@@ -105,6 +105,19 @@ jobs:
         run: |
           python -m ruff check .
 
+      - name: Verify interrupted stream Sends and scheduler backpressure
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/stream-sends.log"
+          status=0
+          timeout 90s python -m pytest -vv -W error --tb=short tests/test_partial_stream_sends.py \
+            tests/test_rfc9622_group_scheduler.py 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            tail -20 "$log" | tr '\n' '|' | sed 's/^/::error title=Stream send diagnostics::/'
+            exit "$status"
+          fi
+
       - name: Verify wildcard UDP and scoped DNS across two veth links
         if: matrix.python-version == '3.14'
         shell: bash
@@ -182,7 +195,10 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          python -m pytest -q -W error | tee "$RUNNER_TEMP/pytest.log" || status=$?
+          timeout 10m python -m pytest -v -W error | tee "$RUNNER_TEMP/pytest.log" || status=$?
+          if [[ "$status" == 124 ]]; then
+            tail -5 "$RUNNER_TEMP/pytest.log" | tr '\n' '|' | sed 's/^/::error title=Test timeout::/'
+          fi
           sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 

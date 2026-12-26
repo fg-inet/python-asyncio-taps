@@ -128,6 +128,9 @@ async def test_tcp_backpressure_interruption(monkeypatch, tls, framed, interrupt
         else:
             conn.abort("local interruption")
         await conn.wait_closed(timeout=3)
+        # A paused peer with unread data cannot finish a TLS close_notify
+        # exchange with an aborted sender. Do not wait for one in teardown.
+        writer.transport.abort()
         await check_interruption(conn, results, part, queued, len(accepted), len(wire), framed)
         assert accepted == wire[:len(accepted)]
         assert not tx._write_waiters
