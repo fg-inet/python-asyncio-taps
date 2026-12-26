@@ -222,7 +222,15 @@ class ConnectionGroup:
         return max(1, length)
 
     @staticmethod
-    def _connection_weight(connection):
+    def _service_cost(connection):
+        """Virtual service per payload byte, the inverse of the WFQ weight."""
+        priority = connection.transport_properties.get("connPriority")
+        if not isinstance(priority, (int, float)) or priority < 0:
+            priority = CONNECTION_PROPERTY_DEFAULTS["connPriority"]
+        return 1 + priority
+
+    @classmethod
+    def _connection_weight(cls, connection):
         """Weighted Fair Queueing weight derived from connPriority.
 
         RFC 9622 Section 8.1.2 gives higher priority to numerically lower
@@ -230,10 +238,7 @@ class ConnectionGroup:
         priority 0 gets twice the capacity of one at priority 1, matching the
         ratio rule of RFC 8260 Section 3.6.
         """
-        priority = connection.transport_properties.get("connPriority")
-        if not isinstance(priority, (int, float)) or priority < 0:
-            priority = CONNECTION_PROPERTY_DEFAULTS["connPriority"]
-        return 1.0 / (1.0 + priority)
+        return 1.0 / cls._service_cost(connection)
 
     def _capacity_budget(self, connection, contenders, window, stream_limit):
         """Share a byte window, subject to each stream's memory limit."""

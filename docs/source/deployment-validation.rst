@@ -232,6 +232,23 @@ the sum of the receiver's stream bytes with the single shared cache entry
 Sparse and rate-capped traffic before the bulk transfer must yield no sample;
 sparse traffic afterwards must not refresh it.
 
+For mixed scheduling the same runner uses both rates before and after
+enabling a drop every 97th forward packet. Run the portable equivalent
+without Linux privileges with::
+
+   python -m pytest -q -rP --show-capture=stdout tests/test_quic_mixed_scheduler.py
+
+Each run keeps one stream and one cloned DATAGRAM channel on one association.
+With stream credit withheld, DATAGRAMs must progress. After credit returns,
+the independent peer measures stream payload shares in six consecutive phases:
+Fair Capacity in both priority orders (50% each), then WFQ at 2:1, 1:2,
+10:1 and 1:10 (about 67%, 33%, 91% and 9%). Priorities change without
+draining either queue. Each phase discards in-flight traffic, then checks
+both members make progress in three shorter windows. The peer checks the
+stream digest and unique DATAGRAM IDs after drain. Lost frames count against
+the send budget but not the measured receiver shares. This tests relative
+priority within one congestion controller, not an end-to-end bandwidth floor.
+
 The final control adds a forward drop every 97th UDP packet on each queue.
 A reliable STREAM and a cloned RFC 9221 DATAGRAM channel send concurrently to
 one peer on one association. The peer checks the stream hash, records unique

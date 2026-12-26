@@ -1028,8 +1028,14 @@ policy.
 Group scheduling orders queued Messages at a group flush. For competing
 QUIC stream Sends, Fair Capacity and Weighted Fair Queueing also divide
 the available send window; WFQ uses weights of ``1 / (1 + connPriority)``.
-This regulates admission of new stream bytes, not retransmissions or
-already-buffered bytes, and is not an end-to-end minimum-rate guarantee.
+When the same established QUIC association also has a backlogged DATAGRAM
+channel, these two schedulers share packet space among eligible group members.
+Fair Capacity counts payload bytes equally. WFQ uses the same weights as for
+streams. Live priority changes apply to queued data not yet packetized.
+Idle or flow-blocked members earn no credit. Retransmitted stream bytes
+are not charged twice, and an indivisible DATAGRAM can wait for the next
+packet. This is sender scheduling, not an end-to-end minimum-rate guarantee.
+Other schedulers still order queued Messages at group flush only.
 
 On QUIC, ``connection.set_property("connTimeout", 5)`` allows five seconds
 without reliable delivery progress. The duration is shared by the Connection

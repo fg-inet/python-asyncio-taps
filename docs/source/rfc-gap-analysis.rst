@@ -574,13 +574,16 @@ Properties and groups
        over a shared, rate-limited loopback FIFO verify equal and proportional
        payload bandwidth (including reversed weights) for queued UDP and for
        queued and ordinary Sends on cloned QUIC streams. Stream admission
-       shares the association's congestion window under contention. These are
-       not on-wire share guarantees for independent TCP sockets, mixed
-       stream/DATAGRAM groups, arbitrary RTTs, or lossy paths. The two-socket
+       shares the association's congestion window under contention. On one
+       established QUIC association, Fair Capacity and WFQ also schedule
+       new STREAM and DATAGRAM bytes at packet construction (RFC 9622
+       Sections 8.1.2 and 8.1.5; RFC 9221 Section 5.1). The mixed matrix in
+       ``tests/test_quic_mixed_scheduler.py`` measures equal, 2:1 and 10:1
+       shares and live reversals, with loss, blocked credit and idle members.
+       Other policies order queued Messages only. The two-socket
        TCP test records receiver goodput during overlap; the Linux namespace
        matrix independently delays or drops packets for either member on a
-       shared 8 Mbit/s bottleneck. The mixed QUIC test checks progress on
-       one paced, lossy path, not proportional shares for unreliable data.
+       shared 8 Mbit/s bottleneck. These are not end-to-end share guarantees.
    * - ``Clone``
      - ``verified``
      - Clones preserve group entanglement and isolated context. An active TCP
@@ -1076,8 +1079,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
   of receiver shares and the CI command. They verify progress and payload
   integrity, not WFQ proportions across independent congestion controllers.
   Contention across actual network paths and physical-interface handover
-  remain field checks. Mixed QUIC stream/DATAGRAM progress is tested on one
-  lossy link, not under these five TCP profiles.
+  remain field checks. The mixed QUIC matrix uses 4 and 12 Mbit/s links
+  with and without loss, not independently delayed paths per member.
 - **Portability:** exercise the optional multicast bindings between real
   hosts and the Network.framework TLS listener with an authorized identity.
   Do not promote those combinations to verified based on a mocked binding

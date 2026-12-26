@@ -50,6 +50,7 @@ try:
     )
     from aioquic.quic.packet import pull_quic_header
     from .quic_datagram_metrics import DatagramDelivery
+    from .quic_scheduler import MixedScheduler
     from .quic_receive_metrics import ReceivedPayload
     from .quic_probes import (
         reset_path_mtu, restore_path_challenges, restore_path_mtu, send_standby_responses,
@@ -365,6 +366,7 @@ class PytapsQuicProtocol(
     def __init__(self, quic, *, association):
         super().__init__(quic, stream_handler=self._handle_stream)
         self.datagram_delivery = DatagramDelivery(quic)
+        self.mixed_scheduler = MixedScheduler(quic, association)
         self.received_payload = ReceivedPayload(quic)
         self._taps_readers = WeakValueDictionary()
         self._opening_on_stream_error = False

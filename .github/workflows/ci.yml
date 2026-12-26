@@ -182,6 +182,16 @@ jobs:
                    -e 's/^Control: /::notice title=Kernel control::/p' "$log"
           fi
 
+      - name: Report mixed QUIC scheduling
+        if: always() && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/throughput.log"
+          if [[ -f "$log" ]]; then
+            sed -n -e 's/^Mixed QUIC: /::notice title=Mixed QUIC::/p' \
+                   -e 's/^Control: mixed loss filter deltas: /::notice title=Mixed QUIC drops::/p' "$log"
+          fi
+
       - name: Report unicast UDP measurements
         if: always() && matrix.python-version == '3.14'
         shell: bash
@@ -189,7 +199,7 @@ jobs:
           log="$RUNNER_TEMP/throughput.log"
           if [[ -f "$log" ]]; then
             sed -n -e 's/^UDP receive: /::notice title=UDP receiver goodput::/p' \
-                   -e 's/^Control: UDP loss filter deltas: /::notice title=UDP kernel drop counters::/p' "$log"
+                   -e 's/^Control: udp loss filter deltas: /::notice title=UDP kernel drop counters::/p' "$log"
           fi
 
       - name: Test

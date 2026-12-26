@@ -63,18 +63,20 @@ for handle in 10 20; do
     test "$(printf '%s\n' "$new_stats" | overlimits "$handle")" -gt "$(printf '%s\n' "$after_rates" | overlimits "$handle")"
 done
 
-receive_control() {
+shaped_control() {
     protocol=$1
     scenario=$2
     shift 2
     case "$protocol" in
         quic) suite=tests/test_group_bandwidth.py::test_mixed_quic_receive_estimate; selection=$scenario ;;
         udp) suite=tests/test_udp_throughput.py::test_udp_receive_estimate_on_shaped_links; selection=udp ;;
+        mixed) suite=tests/test_quic_mixed_scheduler.py::test_mixed_quic_scheduler; selection=$scenario ;;
     esac
-    printf 'Control: %s receive %s\n' "$protocol" "$scenario"
+    printf 'Control: %s %s\n' "$protocol" "$scenario"
     before=$(tc -s qdisc show dev lo)
     setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
         env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \
+        PYTAPS_QUIC_SCHEDULER_PORTS=19771,19772 \
         PYTAPS_UDP_RECV_PORTS=19771,19772 PYTAPS_UDP_SCENARIO="$scenario" \
         "$1" -m pytest -p no:cacheprovider -q -rfP --tb=short --show-capture=stdout -W error \
         "$suite" -k "$selection"
@@ -83,8 +85,9 @@ receive_control() {
         test "$(printf '%s\n' "$after" | overlimits "$handle")" -gt "$(printf '%s\n' "$before" | overlimits "$handle")"
     done
 }
-receive_control quic clear "$@"
-receive_control udp clear "$@"
+shaped_control quic clear "$@"
+shaped_control udp clear "$@"
+shaped_control mixed clear "$@"
 
 # Preserve both token buckets and the unshaped reverse path. Only forward
 # UDP packets to the two shaped ports are eligible for deterministic loss.
@@ -107,18 +110,15 @@ done
 drops() {
     tc -s filter show dev lo parent ffff: pref "$1" | sed -n 's/.*(dropped \([0-9]*\),.*/\1/p'
 }
-slow_drops=$(drops 19771)
-fast_drops=$(drops 19772)
-receive_control quic loss "$@"
-printf 'Control: receive loss filter deltas: %s to %s; %s to %s\n' "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
-test "$(drops 19771)" -gt "$slow_drops"
-test "$(drops 19772)" -gt "$fast_drops"
-slow_drops=$(drops 19771)
-fast_drops=$(drops 19772)
-receive_control udp loss "$@"
-printf 'Control: UDP loss filter deltas: %s to %s; %s to %s\n' "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
-test "$(drops 19771)" -gt "$slow_drops"
-test "$(drops 19772)" -gt "$fast_drops"
+for control in quic udp mixed; do
+    slow_drops=$(drops 19771)
+    fast_drops=$(drops 19772)
+    shaped_control "$control" loss "$@"
+    printf 'Control: %s loss filter deltas: %s to %s; %s to %s\n' \
+        "$control" "$slow_drops" "$(drops 19771)" "$fast_drops" "$(drops 19772)"
+    test "$(drops 19771)" -gt "$slow_drops"
+    test "$(drops 19772)" -gt "$fast_drops"
+done
 printf 'Control: receive cap, buffer and handover\n'
 setpriv --reuid="$2" --regid="$3" --init-groups --no-new-privs \
     env HOME="$4" LD_LIBRARY_PATH="$5" PYTAPS_QUIC_RECV_PORTS=19771,19772 \

@@ -201,7 +201,7 @@ guarantee of bandwidth shares on the network.
 To measure **received payload bandwidth** rather than send order:
 
 ```sh
-python -m pytest -q -rP --show-capture=stdout tests/test_group_bandwidth.py
+python -m pytest -q -rP --show-capture=stdout tests/test_group_bandwidth.py tests/test_quic_mixed_scheduler.py
 ```
 
 The test uses a single rate-limited FIFO on IPv4 loopback, two senders with
@@ -211,8 +211,15 @@ data, then verifies every byte after drain. It covers queued UDP group sends
 and both queued and ordinary Sends on two streams of one QUIC association.
 For Fair Capacity and WFQ, PyTAPS limits how many unacknowledged stream bytes
 can enter aioquic from each competing writer. Idle and flow-control-blocked
-siblings do not reserve a share. This is not a bandwidth reservation, and
-the measured ratios do not apply to independent TCP sockets or QUIC DATAGRAMs.
+siblings do not reserve a share.
+
+On one established QUIC association, a cloned DATAGRAM channel competes
+with streams for the same packet space. Fair Capacity shares payload bytes
+equally. WFQ priorities 0 and 1 target 2:1, and changing them to 1 and 0
+reverses that target without reconnecting. The mixed tests measure receiver
+shares on 4 and 12 Mbit/s links with and without loss, including 10:1 and
+1:10 priorities. Lost DATAGRAMs consume send capacity but are not delivered
+bytes. These shares are not network reservations.
 
 For TCP, Linux CI measures two independent sockets at one 8 Mbit/s bottleneck
 with equal paths, added RTT on either member, and packet loss on either
