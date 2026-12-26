@@ -279,10 +279,14 @@ def prevent_fragmentation(sock):
     """Apply a persistent no-fragment policy to a QUIC UDP socket."""
     try:
         sock.setsockopt(*_df_option(sock.family))
-        if (sock.family == socket.AF_INET6 and sys.platform == "linux"
-                and not sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)):
-            # A dual-stack Listener can also send mapped IPv4 traffic.
-            sock.setsockopt(*_df_option(socket.AF_INET))
+        if sock.family == socket.AF_INET6 and sys.platform == "linux":
+            # aioquic's Listener enables PMTUDISC_PROBE, bypassing route
+            # MTUs even with DONTFRAG. Respect them as on our IPv4 sockets.
+            sock.setsockopt(socket.IPPROTO_IPV6, getattr(socket, "IPV6_MTU_DISCOVER", 23),
+                            getattr(socket, "IPV6_PMTUDISC_DO", 2))
+            if not sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY):
+                # A dual-stack Listener can also send mapped IPv4 traffic.
+                sock.setsockopt(*_df_option(socket.AF_INET))
     except (AttributeError, NotImplementedError, OSError):
         return "unsupported"
     return "applied:IPV6_DONTFRAG" if sock.family == socket.AF_INET6 else "applied:IPv4-DF"

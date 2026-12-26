@@ -147,6 +147,8 @@ async def test_quic_fragmentation_and_handover(host, wire):
                 sock = first.quic_association.protocol._transport.get_extra_info("socket")
                 if host == "::1":
                     assert sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_DONTFRAG) == 1
+                    if sys.platform == "linux":
+                        assert sock.getsockopt(socket.IPPROTO_IPV6, 23) == 2  # IPV6_PMTUDISC_DO
                 elif sys.platform == "linux":
                     assert sock.getsockopt(socket.IPPROTO_IP, 10) == 2  # IP_PMTUDISC_DO
                 elif sys.platform == "darwin":
