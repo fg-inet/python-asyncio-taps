@@ -2,9 +2,10 @@
 import asyncio
 import ipaddress
 import os
+import re
 import socket
+import subprocess
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import pytest
 from test_dns_srv import ServiceDNS
@@ -205,10 +206,15 @@ async def test_cancel_prefix_lookup(protocol):
 
 
 def counters():
-    # /proc/net follows the reader's network namespace, unlike a host sysfs mount.
-    lines = Path("/proc/net/dev").read_text().splitlines()
-    fields = next(line for line in lines if line.strip().startswith("nat64:")).split(":")[1].split()
-    return int(fields[1]), int(fields[9])
+    def packets(direction):
+        stats = subprocess.check_output(
+            ["tc", "-s", "filter", "show", "dev", "nat64", direction], text=True, timeout=2,
+        )
+        counts = re.findall(r"Sent \d+ bytes (\d+) pkt", stats)
+        assert len(counts) == 1, stats
+        return int(counts[0])
+
+    return packets("egress"), packets("ingress")
 
 
 @WIRE

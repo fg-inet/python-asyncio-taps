@@ -33,6 +33,13 @@ done
 ip link set nat64 up
 ip -6 route add 2001:db8:64:2::/96 dev nat64
 ip route add 192.0.2.1/32 dev nat64
+# Count the outbound request on both sides of translation. Whole-device
+# counters also include unrelated link-local IPv6 control traffic.
+tc qdisc add dev nat64 clsact
+tc filter add dev nat64 egress protocol ipv6 flower skip_hw \
+    src_ip 2001:db8:64:1::1 dst_ip 2001:db8:64:2::/96 action pass
+tc filter add dev nat64 ingress protocol ip flower skip_hw \
+    src_ip 192.0.2.1 dst_ip 198.51.100.2 action pass
 setpriv --reuid="$3" --regid="$4" --clear-groups --no-new-privs \
     env PYTAPS_NAT64=1 PYTHONPATH="$5" LD_LIBRARY_PATH="$6" \
     "$1" -B -m pytest -p no:cacheprovider -q -W error --tb=short -rP \
