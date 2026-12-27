@@ -81,7 +81,7 @@ def test_native_address_flags_and_lifetimes():
         {"family":"inet6","local":"2001:db8::1","mngtmpaddr":true,"valid_life_time":4294967295},
         {"family":"inet6","local":"2001:db8::2","temporary":true,"preferred_life_time":10,"valid_life_time":20},
         {"family":"inet6","local":"2001:db8::3","tentative":true,"dadfailed":true}]}]"""
-    assert dict(ipv6_sources._linux(linux, 1)) == dict(ipv6_sources._darwin(darwin, 1)) == {
+    assert dict(ipv6_sources._linux(linux, 2)) == dict(ipv6_sources._darwin(darwin, 1)) == {
         ("en0", STABLE["address"]): {"temporary": False},
         ("en0", TEMP["address"]): {"temporary": True, "preferredUntil": 11, "validUntil": 21},
         ("en0", UNKNOWN["address"]): {"temporary": False, "tentative": True, "dadFailed": True},
@@ -89,6 +89,17 @@ def test_native_address_flags_and_lifetimes():
     proc = "20010db8000000000000000000000002 02 40 00 21 eth0"
     assert dict(ipv6_sources._proc_linux(proc))[("eth0", TEMP["address"])] == {
         "temporary": True, "deprecated": True}
+
+
+def test_linux_fractional_age_cannot_extend_cached_source_lifetime(monkeypatch):
+    output = """[{"ifname":"eth0","addr_info":[
+        {"family":"inet6","local":"2001:db8::2","temporary":true,"preferred_life_time":1,"valid_life_time":2}
+    ]}]"""
+    entry = dict(ipv6_sources._linux(output, 5.9))[("eth0", TEMP["address"])]
+    monkeypatch.setattr(ipv6_sources, "time", SimpleNamespace(monotonic=lambda: 5.9))
+    assert ipv6_sources.deprecated(entry) and ipv6_sources.usable(entry)
+    monkeypatch.setattr(ipv6_sources, "time", SimpleNamespace(monotonic=lambda: 7.0))
+    assert not ipv6_sources.usable(entry)
 
 
 def test_native_metadata_is_scoped_and_read_failure_is_unknown(monkeypatch):

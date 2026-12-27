@@ -318,14 +318,31 @@ async def test_receive_requires_pktinfo_hop_limit_and_complete_message():
         events.close()
 
 
+def test_inherited_darwin_icmpv6_receiver(monkeypatch):
+    def offset(level, option):
+        assert (level, option) == (socket.IPPROTO_IPV6, socket.IPV6_CHECKSUM)
+        return 2
+
+    sock = SimpleNamespace(family=socket.AF_INET6, type=socket.SOCK_RAW, proto=0, getsockopt=offset)
+    monkeypatch.setattr(ra, "sys", SimpleNamespace(platform="darwin"))
+    assert ra._icmpv6_receiver(sock)
+    for key, value in (("proto", socket.IPPROTO_UDP), ("family", socket.AF_INET), ("type", socket.SOCK_DGRAM),
+                       ("getsockopt", lambda *_: -1)):
+        assert not ra._icmpv6_receiver(SimpleNamespace(**{**vars(sock), key: value}))
+    monkeypatch.setattr(ra, "sys", SimpleNamespace(platform="linux"))
+    assert not ra._icmpv6_receiver(sock)
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "darwin" or not os.getenv("PYTAPS_RA_TUN"),
                     reason="requires disposable Darwin utun and raw receiver")
-async def test_darwin_on_wire():
+async def test_darwin_on_wire(request):
     interface = os.environ["PYTAPS_RA_TUN"]
     tunnel = int(os.environ["PYTAPS_RA_INJECT"])
+    request.addfinalizer(lambda: os.close(tunnel))
     receiver = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6,
                              fileno=int(os.environ["PYTAPS_RA_RECEIVE"]))
+    request.addfinalizer(receiver.close)
     provider = taps.RouterAdvertisementPolicyProvider(interface, receive_socket=receiver)
     ctx = taps.ConnectionContext()
     monitor = taps.SystemPolicyMonitor(ctx, provider, interval=60, debounce_interval=0)
@@ -356,8 +373,6 @@ async def test_darwin_on_wire():
         await until(set())
     finally:
         await monitor.stop()
-        receiver.close()
-        os.close(tunnel)
 
 
 @pytest.mark.asyncio

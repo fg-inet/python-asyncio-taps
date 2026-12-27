@@ -4,6 +4,7 @@ import ipaddress
 import re
 import socket
 import struct
+import sys
 import time
 from dataclasses import dataclass
 
@@ -151,6 +152,22 @@ def parse_advertisement(packet, *, source, destination, hop_limit):
                          bool(header[5] & 0x40), (default, *_objects(options, bool(header[5] & 0x80))))
 
 
+def _icmpv6_receiver(sock):
+    if sock.family != socket.AF_INET6 or sock.type != socket.SOCK_RAW:
+        return False
+    if sock.proto == socket.IPPROTO_ICMPV6:
+        return True
+    if sys.platform != "darwin" or sock.proto != 0:
+        return False
+    # CPython loses the protocol when wrapping an inherited fd on Darwin
+    # (no SO_PROTOCOL). XNU reports the fixed ICMPv6 checksum offset, 2,
+    # rather than the default raw IPv6 offset of -1.
+    try:
+        return sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_CHECKSUM) == 2
+    except (OSError, AttributeError):
+        return False
+
+
 class RouterAdvertisementPolicyProvider(ProvisioningDomainPolicyProvider):
     """Opt-in RA and DHCP policy for selected interfaces. Does not configure the OS."""
 
@@ -164,9 +181,7 @@ class RouterAdvertisementPolicyProvider(ProvisioningDomainPolicyProvider):
         if not self.interfaces or not all(isinstance(i, str) and i for i in self.interfaces):
             raise ValueError("Select at least one RA interface")
         self.listen = listen
-        if receive_socket is not None and (not listen or receive_socket.family != socket.AF_INET6
-                                           or receive_socket.type != socket.SOCK_RAW
-                                           or receive_socket.proto != socket.IPPROTO_ICMPV6):
+        if receive_socket is not None and (not listen or not _icmpv6_receiver(receive_socket)):
             raise ValueError("RA monitoring needs a raw ICMPv6 socket")
         self.receive_socket = receive_socket
         self._selection_only = dns_routes is None

@@ -29,7 +29,7 @@ def deprecated(entry):
     return bool(entry.get("deprecated") or deadline is not None and time.monotonic() >= deadline)
 
 
-def _metadata(flags, preferred, valid, now):
+def _metadata(flags, preferred, valid, now, *, uncertainty=0):
     result = {"temporary": "temporary" in flags}
     for flag, key in (("deprecated", "deprecated"), ("tentative", "tentative"),
                       ("dadfailed", "dadFailed"), ("duplicated", "dadFailed")):
@@ -37,7 +37,7 @@ def _metadata(flags, preferred, valid, now):
             result[key] = True
     for key, seconds in (("preferredUntil", preferred), ("validUntil", valid)):
         if seconds not in (None, "infty", "forever", 0xffffffff):
-            result[key] = now + int(seconds)
+            result[key] = now + max(0, int(seconds) - uncertainty)
     return result
 
 
@@ -64,8 +64,10 @@ def _linux(output, now):
             # IFA_F_SECONDARY denotes IFA_F_TEMPORARY for IPv6 only.
             if "secondary" in flags:
                 flags.add("temporary")
+            # Linux subtracts the age rounded down to whole seconds. A
+            # cached source must not outlive the earliest possible expiry.
             yield (link["ifname"], str(ipaddress.IPv6Address(info["local"]))), _metadata(
-                flags, info.get("preferred_life_time"), info.get("valid_life_time"), now)
+                flags, info.get("preferred_life_time"), info.get("valid_life_time"), now, uncertainty=1)
 
 
 def _proc_linux(output):
