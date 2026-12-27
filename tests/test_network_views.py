@@ -312,6 +312,29 @@ async def test_tls_sessions_and_metrics_do_not_cross_views_with_identical_tuples
         assert await exchange(pre, peers)
 
 
+@pytest.mark.parametrize("host", [V4, V6])
+async def test_quic_handover_rechecks_split_dns_ownership(host):
+    pytest.importorskip("aioquic")
+    async with networks() as (public, vpn), server(host, "quic") as (port, received):
+        pre = client("quic", port)
+        require_vpn(pre)
+        pre.transport_properties.set_property("multipath", "Active")
+        attach(pre, public, vpn, hosts=[host], first={"dnsDomains": ["."]}, second={"dnsDomains": [ORIGIN]})
+        conn = await pre.initiate_with_send(b"winner", timeout=4)
+        try:
+            await check_winner(conn, host, received)
+            assert vpn.queries and not public.queries
+            previous = conn.quic_association.current_path.copy()
+            attach(pre, public, vpn, hosts=[host], first={"dnsDomains": [ORIGIN]}, second={"dnsDomains": ["."]})
+            candidate = taps.LocalEndpoint().with_network_view("work").with_interface(LO).with_address(host)
+            with pytest.raises(ValueError, match="DNS routing"):
+                await conn.migrate_path(candidate)
+            assert not public.queries and conn.quic_association.current_path == previous
+            assert conn._system_policy_migration_candidate(allow_current_path=True) is None
+        finally:
+            await conn.close()
+
+
 async def test_quic_session_ticket_reuse_stays_in_originating_view():
     pytest.importorskip("aioquic")
     from test_quic_integration import _close_connections, _quic_properties, _quic_security, _start_quic_listener

@@ -1086,9 +1086,15 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        PATH_CHALLENGE/PATH_RESPONSE validation, rollback, passive peer-path
        observation, group-wide PathChange, and automatic handover to a
        policy-ranked, constraint-compatible path when active multipath is
-       requested. Migration remains disabled when the Selection Property says
-       so. Other migration-capable transport mappings, NAT-rebinding
-       classification, and concurrent multipath scheduling remain absent.
+       requested. Named views retain their PvD, network identity, DNS
+       routing and Endpoint constraints. The Linux private-link test
+       observes IPv4 and IPv6 source replacement and interface changes
+       with a stream and DATAGRAMs on one association. On Linux and macOS
+       a UDP relay exercises validated port-only rebinding with an unchanged
+       connection ID. This is a hint, not proof of NAT. A deliberate client
+       migration rotating the ID is classified separately. Migration remains
+       disabled when the Selection Property says so. Other migration-capable
+       transport mappings and concurrent multipath scheduling remain absent.
    * - TCP
      - ``partial``
      - Establishment, listening, transfer, partial delivery, EOF, and

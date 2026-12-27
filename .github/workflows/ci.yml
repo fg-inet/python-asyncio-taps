@@ -81,7 +81,16 @@ jobs:
       - name: Verify native provisioning domain discovery
         run: python -m pytest -q -W error tests/test_pvd.py tests/test_router_advertisement.py tests/test_dhcp.py tests/test_pvd_https.py
       - name: Verify Router Advertisements on a disposable Darwin tunnel
-        run: sh tests/interop/darwin_ra.sh "$(command -v python)"
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/darwin-ra.log"
+          status=0
+          sh tests/interop/darwin_ra.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            tail -35 "$log" | tr '\n' '|' | sed 's/^/::error title=Darwin RA diagnostics::/'
+            exit "$status"
+          fi
       - name: Verify IPv4 and IPv6 QUIC DSCP and fragmentation controls
         run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py tests/test_quic_path_mtu.py -k 'not capture'
       - name: Verify directional UDP and QUIC message limits
@@ -97,7 +106,7 @@ jobs:
       - name: Verify incremental dual-stack DNS and bounded candidate racing
         run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
       - name: Verify IPv4 and IPv6 listener bindings and admission across PvDs
-        run: python -m pytest -q -W error tests/test_listener_views.py
+        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py
       - name: Verify strict DoT and DoH and plaintext fallback isolation
         run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver
@@ -212,9 +221,22 @@ jobs:
         if: matrix.python-version == '3.14'
         run: timeout 60s sh tests/interop/linux_listener_views.sh "$(command -v python)"
 
+      - name: Verify QUIC address replacement and same-PvD handover across private links
+        if: matrix.python-version == '3.14'
+        run: timeout 60s sh tests/interop/linux_quic_handover.sh "$(command -v python)"
+
       - name: Verify native temporary IPv6 sources on a private link
         if: matrix.python-version == '3.14'
-        run: timeout 60s sh tests/interop/linux_temporary_ipv6.sh "$(command -v python)"
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/linux-ipv6.log"
+          status=0
+          timeout 60s sh tests/interop/linux_temporary_ipv6.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            tail -35 "$log" | tr '\n' '|' | sed 's/^/::error title=Temporary IPv6 diagnostics::/'
+            exit "$status"
+          fi
 
       - name: Verify IPv6-only paths through an isolated NAT64 translator
         if: matrix.python-version == '3.14'

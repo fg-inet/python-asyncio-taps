@@ -1655,15 +1655,55 @@ class Connection:
             local_endpoint = LocalEndpoint()
         if not isinstance(local_endpoint, LocalEndpoint):
             raise TypeError("local_endpoint must be a LocalEndpoint")
-        if self.local_endpoint and self.local_endpoint._attachment != local_endpoint._attachment:
-            raise ValueError("Migration cannot change network views; initiate a new connection")
-        if not path_satisfies_constraints(local_endpoint, self.transport_properties, self.connection_context):
-            raise ValueError("Migration path does not satisfy the required path constraints")
+        # Freeze the request even if we have to wait behind another migration.
+        local_endpoint = local_endpoint.clone()
+        if local_endpoint.network_view and not local_endpoint._attachment:
+            matches = [
+                endpoint for endpoint in self.connection_context.get_system_local_endpoints()
+                if endpoint.network_view == local_endpoint.network_view
+                and local_endpoint.interface in (None, endpoint.interface)
+                and self._system_addresses_equal(endpoint.address, local_endpoint.address)
+            ]
+            if len(matches) != 1:
+                raise ValueError("Migration requires an unambiguous network view and source address")
+            local_endpoint.interface = matches[0].interface
+            local_endpoint._attachment = matches[0]._attachment
+        self._check_migration_path(local_endpoint)
         return await self.quic_association.migrate_local_path(
             self,
             local_endpoint,
             timeout=timeout,
         )
+
+    def _check_migration_path(self, endpoint):
+        context = self.connection_context
+        old = self.local_endpoint._attachment if self.local_endpoint else None
+        new = endpoint._attachment
+        if old or new:
+            if (not old or not new or (old.name, old.pvd, old.network) != (new.name, new.pvd, new.network)
+                    or endpoint.network_view != new.name or endpoint.interface != new.interface):
+                raise ValueError("Migration cannot change network views; initiate a new connection")
+            constraint = self._system_policy_endpoint_constraint(endpoint)
+            if constraint is False or (constraint and constraint.effective_port("quic") not in
+                                       (None, 0, endpoint.port)):
+                raise ValueError("Migration conflicts with the configured Local Endpoint")
+            association = self.quic_association
+            remote = self.remote_endpoint
+            if association._migration_remote and not network_views.matches(association._migration_remote, endpoint):
+                raise ValueError("Migration conflicts with the configured Remote Endpoint")
+            if old != new and (remote.discovered_service or remote._nat64):
+                raise ValueError("Migration requires fresh discovery for this peer")
+            try:
+                network_views.current(context, endpoint)
+                if not network_views.permits_destination(context, endpoint, remote.effective_address()):
+                    raise ValueError("Migration destination is outside advertised routes")
+                if any(not network_views.accepts(context, endpoint, host)
+                       for host in association._migration_dns_names):
+                    raise ValueError("Migration conflicts with DNS routing policy")
+            except OSError as error:
+                raise ValueError("Migration network view is no longer available") from error
+        if not path_satisfies_constraints(endpoint, self.transport_properties, context):
+            raise ValueError("Migration path does not satisfy the required path constraints")
 
     def remove_local(self, local_endpoints):
         remove_values = [endpoint._identifiers() for endpoint in local_endpoints]
@@ -2446,6 +2486,7 @@ class Connection:
                     resolution_duration=resolution_duration,
                     dns_view=view,
                     service_target=service,
+                    configured_remote=branch.remote_endpoint,
                 )
             )
         if not candidates and checksum_error is not None:
@@ -2586,6 +2627,15 @@ class Connection:
 
         if candidate.protocol == "quic":
             association = QuicAssociationManager(loop=self.loop)
+            # A clone's template describes its current socket, not the
+            # application's constraints on the association's next path.
+            association._migration_locals = tuple(ep.clone() for ep in self._originating_preconnection.local_endpoints)
+            if candidate.configured_remote:
+                association._migration_remote = candidate.configured_remote.clone()
+            if target:
+                association._migration_dns_names = (target.owner, target.record.target)
+            elif candidate.dns_view is not None and candidate_remote.host_name:
+                association._migration_dns_names = (candidate_remote.host_name,)
             open_quic = (
                 association.open_datagram_connection
                 if self.transport_properties.get(
@@ -3085,13 +3135,14 @@ class Connection:
                     ),
                     current_address,
                 )
-                for entry in policy_addresses
+                for entry in policy_addresses if ipv6_sources.usable(entry)
             )
         )
         network_changed = (
             previous_network is not None
             and current_network is not None
-            and previous_network != current_network
+            and (previous_network != current_network
+                 or (scope is not None and scope.pvd != current_policy.get("pvdId")))
         )
         if current_policy.get("available") is False:
             reason = (
@@ -3153,10 +3204,6 @@ class Connection:
             remote_is_loopback = False
 
         for endpoint in self.connection_context.get_system_local_endpoints():
-            if endpoint._attachment != self.local_endpoint._attachment:
-                continue
-            if not path_satisfies_constraints(endpoint, self.transport_properties, self.connection_context):
-                continue
             constraint = self._system_policy_endpoint_constraint(endpoint)
             if constraint is False:
                 continue
@@ -3187,6 +3234,10 @@ class Connection:
                 if constraint is not None
                 else 0
             ) or 0
+            try:
+                self._check_migration_path(candidate)
+            except ValueError:
+                continue
             if (
                 allow_current_path
                 and candidate.port != 0
@@ -3201,11 +3252,15 @@ class Connection:
         return None
 
     def _system_policy_endpoint_constraint(self, candidate):
-        configured = self._originating_preconnection.local_endpoints
+        configured = getattr(self.quic_association, "_migration_locals", None)
+        if configured is None:
+            configured = self._originating_preconnection.local_endpoints
         if not configured:
             return None
         candidate_address = candidate.effective_address()
         for constraint in configured:
+            if constraint.network_view not in (None, candidate.network_view):
+                continue
             if (
                 constraint.interface is not None
                 and constraint.interface != candidate.interface

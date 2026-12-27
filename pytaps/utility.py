@@ -136,6 +136,7 @@ class Candidate:
     resolution_duration: float | None = None
     dns_view: object | None = None
     service_target: object | None = None
+    configured_remote: object | None = None
 
 
 @dataclass(frozen=True)

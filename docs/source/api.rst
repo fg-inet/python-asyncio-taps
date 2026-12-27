@@ -511,6 +511,12 @@ The ``quicAssociation`` read-only snapshot includes ``currentPath``,
 properties expose their shared current and previous path and path-change
 count.
 
+``lastPathChangeReason`` is initially ``None``. After validation it reports
+``local_migration``, ``peer_migration``, or ``possible_nat_rebinding``.
+The last is a hint: the peer port changed, but neither IP address, the
+local port nor the observed QUIC connection ID changed. It is not proof
+that a NAT is present and does not relax validation or policy.
+
 ``quicAssociation["pathMtuDiscovery"]`` indicates whether native discovery
 is enabled. ``quicAssociation["maxUdpPayloadSize"]`` is the current outgoing
 UDP payload budget in bytes, **including** QUIC overhead. It is shared by
@@ -673,8 +679,8 @@ refreshes re-establishment guidance without forcibly closing the Connection.
 An initiating QUIC association that already uses ``multipath=Active`` and
 ``multipathPolicy=Handover`` also attempts a validated handover to the
 highest-ranked available same-family local path that satisfies every
-application-provided Local Endpoint constraint. A network identity change may
-validate a fresh socket on the same local address. Fixed local ports are
+application-provided Local Endpoint constraint. On unscoped paths a network
+identity change may validate a fresh socket on the same local address. Fixed local ports are
 retained and are never silently replaced by ephemeral ports. Validation
 failure records ``path_adaptation_failed``, leaves the old association usable,
 and allows configured automatic re-establishment to use the refreshed System
@@ -803,8 +809,17 @@ to select a particular view rather than a PvD. Resolve returns separate
 remote Endpoints pinned to their originating views even for identical
 addresses. Inspect ``connection.local_endpoint.network_view`` for the
 winner. Changing a view's ``networkId`` invalidates its cached answers
-and pending candidates, not its siblings. Re-resolve after a change;
-QUIC migration cannot move an existing association between views.
+and pending candidates, not its siblings. Re-resolve after an identity change.
+
+An active QUIC association can replace its source address or switch interfaces
+when the view name, ``pvdId`` and ``networkId`` all stay the same. Pass a fresh
+Endpoint from ``get_system_local_endpoints()`` to ``migrate_path``, or specify
+the view, interface and new address explicitly. Original Endpoint pins,
+required source properties, DNS suffix ownership and advertised routes still
+apply. A stale attachment or a policy change during validation rejects the
+candidate without publishing a path change. A scoped association never
+migrates to an unscoped socket. Discovery tied to a particular link (DNS-SD
+or NAT64) requires a new lookup when the attachment changes.
 
 Use the actual interface, addresses and routing rules for the host.
 PyTAPS binds DNS, unicast and scoped multicast sockets to the interface

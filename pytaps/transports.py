@@ -614,6 +614,11 @@ class QuicAssociationManager:
             "remote": None,
         }
         self.path_change_count = 0
+        self.last_path_change_reason = None
+        self._validated_host_cid = None
+        self._migration_locals = None
+        self._migration_remote = None
+        self._migration_dns_names = ()
         self.path_validation_successes = 0
         self.path_validation_failures = 0
         self.migration_in_progress = False
@@ -1011,6 +1016,7 @@ class QuicAssociationManager:
         )
         if initial_association_path:
             self.current_path = path.copy()
+            self._validated_host_cid = getattr(self.protocol._quic, "host_cid", None)
             self.previous_path = {
                 "local": None,
                 "remote": None,
@@ -1042,6 +1048,8 @@ class QuicAssociationManager:
         self.previous_path = previous_path
         self.current_path = path.copy()
         self.path_change_count += 1
+        self.last_path_change_reason = reason
+        self._validated_host_cid = getattr(self.protocol._quic, "host_cid", None)
         self._ingress.reset_window()
         self._reset_datagram_delivery_window()
 
@@ -1068,18 +1076,17 @@ class QuicAssociationManager:
 
         for index, connection in enumerate(members):
             connection._backend_property_effects["noFragmentation"] = self.fragmentation_effect
+            # Attribute the transition and the first RTT sample to the
+            # validated attachment, never to the withdrawn one.
+            if local_endpoint is not None:
+                connection.local_endpoint = local_endpoint.clone()
+                if connection.remote_endpoint is not None:
+                    network_views.pin(connection.remote_endpoint, local_endpoint)
             connection.note_path_change(
                 **self._path_arguments(self.current_path),
                 _record_transition=index == 0,
                 _update_group=False,
             )
-            if (
-                local_endpoint is not None
-                and connection.local_endpoint is not None
-            ):
-                connection.local_endpoint.interface = (
-                    local_endpoint.interface
-                )
             self._sync_transport_path(connection)
 
         self._record_association_event(
@@ -1144,6 +1151,7 @@ class QuicAssociationManager:
             self._initialize_connection_path(self.anchor_connection)
             return
         if path == self.current_path:
+            self._validated_host_cid = getattr(quic, "host_cid", None)
             return
         mode = self.anchor_connection.transport_properties.get(
             "multipath"
@@ -1152,10 +1160,18 @@ class QuicAssociationManager:
             "multipathPolicy"
         )
         if mode != "Disabled" and policy == "Handover":
+            # RFC 9000 section 9.3: port-only changes on the same CID
+            # suggest rebinding, but cannot prove the presence of a NAT.
+            old, new = self.current_path["remote"], path["remote"]
+            possible_rebinding = (
+                old and new and old[0] == new[0] and old[1] != new[1]
+                and self.current_path["local"] == path["local"]
+                and self._validated_host_cid and self._validated_host_cid == getattr(quic, "host_cid", None)
+            )
             self.path_validation_successes += 1
             self._commit_validated_path(
                 path,
-                reason="peer_migration",
+                reason="possible_nat_rebinding" if possible_rebinding else "peer_migration",
             )
 
     def migration_datagram_received(self, token, data, addr):
@@ -1347,6 +1363,7 @@ class QuicAssociationManager:
             if not network_paths:
                 raise RuntimeError("The QUIC association has no active path")
 
+            connection._check_migration_path(local_endpoint)
             old_transport = getattr(protocol, "_transport", None)
             old_transport_token = self._active_client_transport_token
             network_path = network_paths[0]
@@ -1383,10 +1400,13 @@ class QuicAssociationManager:
                     raw_transport,
                     family,
                 )
+                connection._check_migration_path(local_endpoint)
                 self._client_transports.add(candidate_transport)
             except BaseException as error:
                 if sock is not None:
                     sock.close()
+                if candidate_transport is not None:
+                    candidate_transport.close()
                 self.path_validation_failures += 1
                 self._record_association_event(
                     "quic_path_validation_failed",
@@ -1436,6 +1456,8 @@ class QuicAssociationManager:
                 quic.send_ping(id(self._migration_waiter))
                 protocol.transmit()
                 await self._await_migration_validation(timeout)
+                # The device, routes or VPN policy can change during the RTT.
+                connection._check_migration_path(local_endpoint)
 
                 migration_bytes_received = max(
                     0,
@@ -1770,6 +1792,7 @@ class QuicAssociationManager:
             "currentPath": self.current_path.copy(),
             "previousPath": self.previous_path.copy(),
             "pathChangeCount": self.path_change_count,
+            "lastPathChangeReason": self.last_path_change_reason,
             "pathValidationSuccesses": (
                 self.path_validation_successes
             ),
