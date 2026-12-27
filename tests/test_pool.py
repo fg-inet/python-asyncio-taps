@@ -93,6 +93,8 @@ async def test_member_loss_preserves_pending_receive_and_does_not_replay(protoco
     async with service(protocol) as (pre, accept, stack):
         pool = await pre.initiate_with_send(b"non-idempotent", pool_size=2, timeout=4)
         stack.push_async_callback(pool.close)
+        # Exercise total loss before a replacement can establish.
+        pool._pool.REPAIR_DELAY = 10
         lost = await accept()
         assert (await lost.receive(timeout=3)).data == b"non-idempotent"
         await pool.send(b"before")
@@ -116,7 +118,7 @@ async def test_member_loss_preserves_pending_receive_and_does_not_replay(protoco
         waiting = asyncio.create_task(pool.receive(timeout=3))
         await asyncio.sleep(0)
         if protocol == "udp":
-            pool._pool._members[1].abort("device lost")
+            pool._pool._members[0].abort("device lost")
         else:
             survivor.abort("reset")
         with pytest.raises(ConnectionError):
@@ -325,11 +327,329 @@ async def test_live_pool_settings_and_limits(protocol):
         pool.default_property("connCapacityProfile")
         assert all(m.get_property("connCapacityProfile") == "Default" for m in pool._pool._members)
         for name in ("maxSendRate", "maxRecvRate"):
-            with pytest.raises(NotImplementedError, match="Aggregate"):
-                pool.set_property(name, 1000)
+            pool.set_property(name, 1000)
+            assert pool.get_property(name) == 1000
+            assert pool.get_property("propertyEffects")[name] == "applied:pool-window"
+            pool.default_property(name)
             assert pool.get_property(name) == "Unlimited"
         with pytest.raises(NotImplementedError, match="Clone"):
             await pool.clone()
+
+
+@PROTOCOLS
+async def test_rate_windows_span_members_and_count_only_application_bytes(protocol):
+    async with service(protocol) as (pre, accept, stack):
+        pre.set_property("maxSendRate", 32)
+        pre.set_property("maxRecvRate", 32)
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        now = asyncio.get_running_loop().time
+        start = now()
+        await pool.send(b"aaaa")
+        await pool.send(b"bbbb")
+        first = await accept()
+        assert (await first.receive(timeout=2)).data == b"aaaa"
+        # The second member has its own socket/stream, not a second budget.
+        await _wait_until(lambda: len(pool._send_calls) == 1)
+        second = await accept()
+        assert (await second.receive(timeout=2)).data == b"bbbb"
+        assert now() - start >= .99
+        await first.send(b"1111")
+        start = now()
+        assert (await pool.receive(timeout=2)).data == b"1111"
+        await second.send(b"2222")
+        assert (await pool.receive(timeout=2)).data == b"2222"
+        assert now() - start >= .99
+
+
+@PROTOCOLS
+async def test_live_pool_rate_updates_wake_all_writers_and_preserve_unread_bytes(protocol):
+    async with service(protocol) as (pre, accept, stack):
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        pool.set_property("maxSendRate", 64)
+        pool.set_property("maxRecvRate", 64)
+        await pool.send(b"aaaa")
+        await pool.send(b"bbbb")
+        first, second = await accept(), await accept()
+        assert (await first.receive(timeout=2)).data == b"aaaa"
+        assert (await second.receive(timeout=2)).data == b"bbbb"
+        await pool.send(b"cccc")
+        await pool.send(b"dddd")
+        await first.send(b"12345678")
+        assert (await pool.receive(timeout=2)).data == b"12345678"
+        await second.send(b"ijkl")
+        with pytest.raises(asyncio.TimeoutError):
+            await pool.receive(timeout=.05)
+        assert len(pool._send_calls) == 2
+        pool.set_property("maxSendRate", 128)
+        assert (await first.receive(timeout=.5)).data == b"cccc"
+        assert (await second.receive(timeout=.5)).data == b"dddd"
+        waiting = asyncio.create_task(pool.receive(timeout=.5))
+        await _wait_until(lambda: bool(pool._receive_waiters))
+        pool.set_property("maxRecvRate", 96)
+        assert (await waiting).data == b"ijkl"
+        # Reducing a finite cap retains previous charges. Removing it wakes
+        # blocked readers/writers without dropping or duplicating the Message.
+        pool.set_property("maxSendRate", 32)
+        pool.set_property("maxRecvRate", 32)
+        await pool.send(b"send")
+        await first.send(b"longer")
+        with pytest.raises(ValueError, match="maxRecvRate"):
+            await pool.receive(timeout=1)
+        waiting = asyncio.create_task(pool.receive(max_length=4, timeout=.5))
+        await asyncio.sleep(.03)
+        assert not waiting.done() and pool._send_calls
+        pool.default_property("maxRecvRate")
+        pool.default_property("maxSendRate")
+        assert (await waiting).data == b"long"
+        assert (await pool.receive(timeout=.5)).data == b"er"
+        assert (await first.receive(timeout=.5)).data == b"send"
+
+
+@PROTOCOLS
+@HOSTS
+async def test_repair_keeps_network_security_and_aggregate_debt(protocol, host):
+    async with service(protocol, host) as (pre, accept, stack):
+        attach(pre, host, work={"pvdId": "vpn"}, public={"pvdId": "isp"})
+        pre.transport_properties.add_pvd_preference("vpn", "require")
+        pre.set_property("maxSendRate", 64)
+        pre.set_property("maxRecvRate", 32)
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        old, survivor = pool._pool._members
+        await pool.send(b"lost")
+        lost = await accept()
+        assert (await lost.receive(timeout=2)).data == b"lost"
+        await pool.send(b"stay")
+        live = await accept()
+        assert (await live.receive(timeout=2)).data == b"stay"
+        await lost.send(b"debt")
+        assert (await pool.receive(timeout=2)).data == b"debt"
+        # Subsequent edits to the initiating template must not affect repair.
+        pre.local_endpoint = taps.LocalEndpoint().with_interface(LO).with_network_view("public")
+        if protocol in ("tls-tcp", "quic"):
+            pre.security_parameters.with_server_name("different.invalid")
+            pre.security_parameters.trustedCA.clear()
+        if protocol == "udp":
+            old.abort("local socket failed")
+        else:
+            lost.abort("reset")
+        await _wait_until(lambda: old not in pool._pool._members and pool.get_property("poolSize") == 2)
+        original, replacement = pool._pool._members
+        assert original is survivor and replacement.local_endpoint.network_view == "work"
+        assert replacement.connection_context is survivor.connection_context
+        assert replacement.security_parameters.get_configuration() == survivor.security_parameters.get_configuration()
+        if protocol == "quic":
+            assert replacement.quic_association is survivor.quic_association
+        else:
+            assert replacement.local_endpoint.port != survivor.local_endpoint.port
+        await pool.send(b"next")
+        await pool.send(b"back")
+        await live.send(b"wait")
+        with pytest.raises(asyncio.TimeoutError):
+            await pool.receive(timeout=.03)
+        assert len(pool._send_calls) == 2
+        pool.set_property("maxSendRate", 128)
+        pool.default_property("maxRecvRate")
+        assert (await pool.receive(timeout=.5)).data == b"wait"
+        assert (await live.receive(timeout=.5)).data == b"next"
+        fresh = await accept()
+        assert (await fresh.receive(timeout=1)).data == b"back"
+        await fresh.send(b"okay")
+        assert (await pool.receive(timeout=1)).data == b"okay"
+        assert sum(e["name"] == "pool_member_added" for e in pool.get_event_history()) == 1
+        assert not pool._pool._reapers and len(pool._pool._readers) == 2
+
+
+@PROTOCOLS
+async def test_two_losses_and_failed_replacement_retry_without_overfilling(protocol):
+    opened = []
+
+    class FailOnce(LengthPrefixFramer):
+        async def start(self, connection):
+            opened.append(connection)
+            if len(opened) == 4:
+                raise ConnectionError("first repair failed")
+
+    async with service(protocol) as (pre, _, stack):
+        pre.framers = [FailOnce()]
+        pool = await pre.initiate(pool_size=3, timeout=4)
+        stack.push_async_callback(pool.close)
+        first, second, survivor = opened
+        first.abort("first loss")
+        second.abort("second loss")
+        await _wait_until(lambda: len(opened) == 6 and pool.get_property("poolSize") == 3)
+        await _wait_until(lambda: not pool._pool._reapers)
+        assert pool._pool._members == [survivor, *opened[-2:]]
+        assert len(survivor.connection_group) == len(pool._pool._readers) == 3
+        assert all(m._is_terminal() and not m.connection_group for m in [first, second, opened[3]])
+        events = [event["name"] for event in pool.get_event_history()]
+        assert events.count("ready") == 1
+        assert events.count("pool_repair_failed") == 1
+        assert events.count("pool_member_added") == 2
+        assert events.count("pool_member_lost") == 2
+        await pool.close()
+        assert not survivor.connection_context.connection_groups
+        assert not pool._pool._repair and not pool._pool._readers
+
+
+@PROTOCOLS
+async def test_repair_timeout_then_retry_inherits_live_limits(protocol):
+    opened = []
+    blocked = asyncio.Event()
+
+    class StallOnce(LengthPrefixFramer):
+        async def start(self, connection):
+            opened.append(connection)
+            if len(opened) == 3:
+                blocked.set()
+                await asyncio.Event().wait()
+
+    async with service(protocol) as (pre, _, stack):
+        pre.framers = [StallOnce()]
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        pool._pool.REPAIR_TIMEOUT = .4
+        opened[0].abort("replace me")
+        # A rate change can arrive before the first reader notices the loss.
+        pool.set_property("maxSendRate", 80)
+        await asyncio.wait_for(blocked.wait(), 2)
+        pool.set_property("maxSendRate", 160)
+        pool.set_property("maxRecvRate", 240)
+        await _wait_until(lambda: len(opened) == 4 and pool.get_property("poolSize") == 2)
+        assert opened[2]._is_terminal() and not opened[2].connection_group
+        assert pool._pool._members == [opened[1], opened[3]]
+        assert all(m.transports[0]._send_window is pool._pool._send_window for m in pool._pool._members)
+        assert pool._pool._send_window.byte_limit == 20 and pool._pool._recv_window.byte_limit == 30
+        assert sum(e["name"] == "pool_repair_failed" for e in pool.get_event_history()) == 1
+
+
+@PROTOCOLS
+@pytest.mark.parametrize("stop", ["close", "abort", "replace-vpn"])
+async def test_pending_replacement_cannot_outlive_pool_or_network(protocol, stop):
+    opened = []
+    blocked, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Gate(LengthPrefixFramer):
+        async def start(self, connection):
+            opened.append(connection)
+            if len(opened) == 3:
+                blocked.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+    async with service(protocol) as (pre, _, stack):
+        attach(pre, V4, work={"pvdId": "vpn", "networkId": "old"}, public={"pvdId": "isp"})
+        pre.transport_properties.add_pvd_preference("vpn", "require")
+        pre.set_property("isolateSession", True)
+        pre.framers = [Gate()]
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        opened[0].abort("please replace")
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert pool.get_property("poolSize") == 1
+        if stop == "replace-vpn":
+            attach(pre, V4, work={"pvdId": "vpn", "networkId": "new"}, public={"pvdId": "isp"})
+        elif stop == "abort":
+            pool.abort()
+        else:
+            await asyncio.wait_for(pool.close(), 2)
+        await pool.wait_closed(timeout=2)
+        assert cancelled.is_set()
+        assert len(opened) == 3 and all(m._is_terminal() for m in opened)
+        assert not opened[0].connection_context.connection_groups
+        assert not pool._pool._members and not pool._pool._readers
+        assert not pool._pool._repair and not pool._pool._reapers
+        assert not pre.connection_context._policy_dependents
+        assert not any(e["name"] == "pool_member_added" for e in pool.get_event_history())
+        if protocol == "quic":
+            assert not opened[0].quic_association._client_transports
+
+
+async def test_tls_repair_rechecks_trust_without_downgrade():
+    checks = []
+
+    def trust(chain):
+        checks.append(bool(chain))
+        return len(checks) != 3
+
+    async with service("tls-tcp") as (pre, accept, stack):
+        pre.security_parameters.set_trust_verification_callback(trust)
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        lost = await accept()
+        peer = await accept()
+        lost.abort("reset")
+        await _wait_until(lambda: any(e["name"] == "pool_repair_failed" for e in pool.get_event_history()))
+        assert pool.get_property("poolSize") == 1
+        await pool.send(b"authenticated survivor")
+        assert (await peer.receive(timeout=1)).data == b"authenticated survivor"
+        await _wait_until(lambda: pool.get_property("poolSize") == 2)
+        assert len(checks) == 4
+        assert all(m.protocol == "tls-tcp" for m in pool._pool._members)
+
+
+@PROTOCOLS
+async def test_abort_while_rate_limited_cleans_up_waiters(protocol):
+    async with service(protocol) as (pre, accept, stack):
+        pre.set_property("maxSendRate", 32)
+        pre.set_property("maxRecvRate", 32)
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        await pool.send(b"ping")
+        peer = await accept()
+        assert (await peer.receive(timeout=1)).data == b"ping"
+        await peer.send(b"pong")
+        assert (await pool.receive(timeout=1)).data == b"pong"
+        await peer.send(b"more")
+        await pool.send(b"wait")
+        waiting = asyncio.create_task(pool.receive())
+        await _wait_until(lambda: pool._pool.framer_buffer and pool._receive_waiters)
+        assert pool._send_calls and not waiting.done()
+        await asyncio.wait_for(pool.abort_group(), .75)
+        with pytest.raises(ConnectionError):
+            await waiting
+        assert not pool._send_calls and not pool._receive_waiters and not pool._pool._credits
+        assert not pool._pool._readers and not pool._pool._members
+
+
+@PROTOCOLS
+async def test_repair_with_unread_reply_preserves_delivery_and_bounds_queue(protocol):
+    async with service(protocol) as (pre, accept, stack):
+        pre.set_property("maxRecvRate", 32)
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        peers = []
+        for data in (b"one", b"two"):
+            await pool.send(data)
+            peer = await accept()
+            assert (await peer.receive(timeout=2)).data == data
+            peers.append(peer)
+        await peers[0].send(b"hold")
+        await _wait_until(lambda: len(pool._pool._credits) == 1)
+        old = pool._pool._members[0]
+        old.abort("lost with unread reply")
+        await _wait_until(lambda: old not in pool._pool._members and pool.get_property("poolSize") == 2)
+        await pool.send(b"again")
+        assert (await peers[1].receive(timeout=1)).data == b"again"
+        await peers[1].send(b"more")
+        await _wait_until(lambda: len(pool._pool._credits) == 2)
+        await pool.send(b"fresh")
+        fresh = await accept()
+        assert (await fresh.receive(timeout=1)).data == b"fresh"
+        await fresh.send(b"last")
+        await asyncio.sleep(.03)
+        assert len(pool._pool._credits) == len(pool._pool._readers) == 2
+        assert (await pool.receive(timeout=1)).data == b"hold"
+        with pytest.raises(asyncio.TimeoutError):
+            await pool.receive(timeout=.03)
+        pool.default_property("maxRecvRate")
+        assert (await pool.receive(timeout=1)).data == b"more"
+        assert (await pool.receive(timeout=1)).data == b"last"
+        assert not pool._pool._credits
 
 
 @pytest.mark.parametrize("protocol", ["tcp", "tls-tcp", "quic"])

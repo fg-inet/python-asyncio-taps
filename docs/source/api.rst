@@ -251,11 +251,25 @@ Complete Sends rotate across live members. Receive returns available Messages
 without waiting for slower members. A partial Receive continues the same
 Message. If a member fails, later Sends use survivors; an interrupted Send
 is never automatically replayed. ``get_property("poolSize")`` reports the
-remaining count. Losing the last member fails the Connection. Start a new
-Initiate to replenish the pool.
+live count, excluding replacements still opening. PyTAPS clones one survivor
+at a time until the requested size is restored. Each attempt has a ten-second
+timeout. Retries back off from 100 ms to five seconds. A replacement must
+match the original peer, protocol, security configuration and network view.
+With ``isolateSession``, withdrawing the originating view still stops use
+of that view. Loss of the last member fails the Connection; it never
+silently switches to another peer or association. Close and Abort cancel
+pending repairs.
 
-This mode does not support ordered Messages, partial Sends, Clone, aggregate
-rate caps, multicast, Rendezvous or QUIC DATAGRAMs.
+``maxSendRate`` and ``maxRecvRate`` each apply to the entire pool, in
+application bits per rolling second. For example, at 8000 bit/s the pool
+can send two 500-byte Messages per second in total, regardless of how many
+members are live. Frame headers do not count. Receive charges only bytes
+delivered to the application, not buffered replies. Replacing a member or
+changing a finite cap preserves recent charges. To remove a cap use
+``conn.default_property("maxSendRate")`` or its receive counterpart.
+
+This mode does not support ordered Messages, partial Sends, Clone, multicast,
+Rendezvous or QUIC DATAGRAMs.
 
 Listening for a Connection
 --------------------------

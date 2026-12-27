@@ -1078,9 +1078,12 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        on one association. The application sees one Connection. Stream
        members require a Framer. ``tests/test_pool.py`` checks IPv4 and IPv6,
        reversed replies, PvD and peer authentication isolation, surviving
-       member failover without replay, cancellation and cleanup. Pools are
-       bounded to 16 members, do not replenish or span Initiates and do not
-       implement aggregate rate caps.
+       member failover without replay, cancellation and cleanup. Automatic
+       replacement clones a surviving member with bounded backoff. Tests
+       cover authentication failure, loss of a required PvD during repair,
+       stalled opens, aggregate rolling send and delivery limits, buffered
+       replies and live cap changes. Pools are bounded to 16 members and
+       do not span Initiates or acquire new paths after total loss.
    * - Path changes and migration
      - ``partial``
      - Advisories, path snapshots, and re-establishment suggestions exist.
@@ -1331,7 +1334,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Managed DNS views,
-   TLS/TCP server ticket-key management, automatic pool replenishment and
+   TLS/TCP server ticket-key management, cross-Initiate pooling and
    concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
 

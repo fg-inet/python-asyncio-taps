@@ -13,6 +13,10 @@ from .utility import ConnectionState, path_satisfies_constraints
 class PooledTransport(FramedPayloadReceiver, StreamTransport):
     """A pool is owned by a single Initiate, never keyed just by destination."""
 
+    REPAIR_DELAY = 0.1
+    MAX_REPAIR_DELAY = 5
+    REPAIR_TIMEOUT = 10
+
     @staticmethod
     def validate(pre, size):
         if type(size) is not int or not 1 <= size <= 16:
@@ -30,18 +34,19 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             raise ValueError("QUIC pooling requires bidirectional streams")
         if not pre.framers and not all(ep.protocol == "udp" for ep in pre.remote_endpoints):
             raise ValueError("Stream pooling requires a Message Framer")
-        if any(props.get(name) != "Unlimited" for name in ("maxSendRate", "maxRecvRate")):
-            raise NotImplementedError("Aggregate rate caps are not supported on pooled Connections")
 
-    def __init__(self, connection, size):
+    def __init__(self, connection, size, policy_context):
         # The private stacks, not the multiplexer, own the Framers.
         connection.framers = ()
         super().__init__(connection)
         connection._pool = self
         self.target = size
+        self._policy_context = policy_context if policy_context is not connection.connection_context else None
         self._members = []
         self._live = deque()
         self._readers = set()
+        self._repair = None
+        self._reapers = set()
         self._credits = deque()
         self._stopping = False
         self._cleanup = None
@@ -53,7 +58,12 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     async def open(self):
         owner = self.connection
         try:
+            if self._policy_context is not None:
+                self._policy_context._policy_dependents.add(owner)
             template = owner._originating_preconnection.clone()
+            # Only public Receive consumes the delivery budget. A private
+            # reader must be able to fetch a Message larger than that budget.
+            template.transport_properties.default_property("maxRecvRate")
             template.connection_context = owner.connection_context.isolated()
             template._reuse_isolated_context = True
             template.ready = template.initiate_error = template.establishment_error = None
@@ -69,27 +79,39 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 await member.wait_ready()
             for member in self._members:
                 self._validate_member(member)
-                member.on_sent(self._sent)
-                member.on_send_error(self._error)
-                member.on_expired(self._expired)
 
-            self._live.extend(self._members)
             owner.protocol = first.protocol
             owner.active = True
             owner._protocol_capabilities = dict(first._selected_protocol_details(),
                                                preserveOrder=False, preserveMsgBoundaries=True)
-            owner._backend_property_effects = first._backend_property_effects.copy()
+            # Properties can change between Initiate and Ready.
+            rate = owner.transport_properties.get("maxSendRate")
+            if first.transport_properties.get("maxSendRate") != rate:
+                first.connection_group.set_property("maxSendRate", rate)
+            self._send_window.configure(rate)
+            self._configure_receive_rate()
             self._select_path(first)
-            owner._mark_ready()
             for member in self._members:
-                task = self.loop.create_task(self._pump(member))
-                self._readers.add(task)
-                task.add_done_callback(self._readers.discard)
+                self._admit(member)
+            self._update_effects()
+            owner._mark_ready()
         except BaseException as error:
             await self._shutdown(abort=True)
             if not isinstance(error, Exception):
                 raise
             owner._fail_initiate(error)
+
+    def _admit(self, member):
+        # All backends check and charge this same window synchronously at
+        # the first write, after framing. Replacing a writer preserves debt.
+        member.transports[0]._send_window = self._send_window
+        member.on_sent(self._sent)
+        member.on_send_error(self._error)
+        member.on_expired(self._expired)
+        self._live.append(member)
+        task = self.loop.create_task(self._pump(member))
+        self._readers.add(task)
+        task.add_done_callback(self._readers.discard)
 
     def _validate_member(self, member):
         first = self._members[0]
@@ -103,7 +125,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 or local._attachment != first.local_endpoint._attachment
                 or member.quic_association is not first.quic_association):
             raise ConnectionError("Pool member changed protocol, peer or network")
-        ctx = self.connection.connection_context
+        self._validate_path(member, self.connection.connection_context)
+        if self._policy_context is not None:
+            self._validate_path(member, self._policy_context)
+
+    def _validate_path(self, member, ctx):
+        local = member.local_endpoint
+        remote = member.remote_endpoint
         if (ctx.protocol_policy.get(member.protocol, {}).get("available") is False
                 or not path_satisfies_constraints(local, member.transport_properties, ctx)):
             raise ConnectionError("Pool path no longer satisfies System Policy")
@@ -145,14 +173,60 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         if self._stopping or member not in self._live:
             return
         self._live.remove(member)
-        if not member._is_terminal():
-            member.abort(error)
+        self._members.remove(member)
+        self._discard(member, error)
         owner = self.connection
         owner._record_event("pool_member_lost", remaining=self.size, error=str(error))
         if not self._live:
             owner.abort(ConnectionError(f"All pool members failed: {error}"))
-        elif owner.local_endpoint.port == member.local_endpoint.port:
+            return
+        if owner.local_endpoint.port == member.local_endpoint.port:
             self._select_path(self._live[0])
+        if self._needs_repair() and (self._repair is None or self._repair.done()):
+            self._repair = self.loop.create_task(self._replenish())
+
+    def _needs_repair(self):
+        return (not self._stopping and not self.connection._close_requested
+                and self.connection.state is ConnectionState.ESTABLISHED and 0 < self.size < self.target)
+
+    async def _replenish(self):
+        # One outstanding open per pool. Never race fresh endpoints or
+        # initiate a new association after losing the last trusted member.
+        delay = self.REPAIR_DELAY
+        while self._needs_repair():
+            await asyncio.sleep(delay)
+            self.check_policy()
+            if not self._needs_repair():
+                return
+            candidate = None
+            try:
+                async with asyncio.timeout(self.REPAIR_TIMEOUT):
+                    candidate = await self._live[0].clone()
+                    await candidate.wait_ready()
+                # The attachment may have changed during DNS, handshake or
+                # Framer startup. A pending member never receives a Send.
+                self.check_policy()
+                if not self._needs_repair():
+                    return
+                self._validate_member(candidate)
+                self._members.append(candidate)
+                self._admit(candidate)
+                candidate = None
+                self.connection._record_event("pool_member_added", size=self.size)
+                delay = self.REPAIR_DELAY
+            except Exception as error:
+                delay = min(delay * 2, self.MAX_REPAIR_DELAY)
+                self.connection._record_event("pool_repair_failed", error=str(error), retryDelay=delay)
+            finally:
+                if candidate is not None:
+                    self._discard(candidate, "Pool replacement not admitted")
+
+    def _discard(self, member, reason):
+        if not member._is_terminal():
+            member.abort(reason)
+        task = self.loop.create_task(self._release(member))
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
 
     def send(self, data, message_context, end_of_message, send_call_id):
         self.check_policy()
@@ -190,8 +264,10 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                     raise ConnectionError("A pooled Framer must deliver complete Messages")
                 if self._stopping or member not in self._live:
                     return
-                # At most one unread Message per member. Completing a partial
-                # application Receive does not give the member another turn.
+                # A retired member can leave a complete Message queued.
+                # Replacements may not grow that queue beyond the pool size.
+                while len(self._credits) >= self.target:
+                    await self._wait_for_credit(member, self._credits[0])
                 consumed = self.loop.create_future()
                 self._credits.append(consumed)
                 context = message.context
@@ -200,11 +276,19 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 if isinstance(message.data, (bytes, memoryview)):
                     self._decoded_bytes += len(message.data)
                 self._enqueue_decoded(message.data, context, True)
-                await consumed
+                await self._wait_for_credit(member, consumed)
                 if final:
                     raise EOFError("Pool member reached its final Message")
         except Exception as error:
             self._retire(member, error)
+
+    @staticmethod
+    async def _wait_for_credit(member, consumed):
+        # A partial Receive or a slow application must not hide a dead
+        # member from the repair loop. Only the public reader frees credit.
+        await asyncio.wait((consumed, member._closed_waiter), return_when=asyncio.FIRST_COMPLETED)
+        if member._is_terminal():
+            raise member.last_error or ConnectionError("Pool member closed")
 
     async def read(self, minimum, maximum, *, waiter=None):
         def release():
@@ -221,18 +305,42 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         limits = [member._send_limits() for member in self._live]
         return {key: min(item[key] for item in limits) for key in limits[0]}
 
+    def _configure_receive_rate(self):
+        if self._recv_window.configure(self.connection.transport_properties.get("maxRecvRate")):
+            self._wake_receive_waiter()
+
+    def _update_effects(self):
+        self.connection._backend_property_effects = self._live[0]._backend_property_effects.copy()
+        for name, window in (("maxSendRate", self._send_window), ("maxRecvRate", self._recv_window)):
+            self._record_property_effect(name, "disabled" if window.byte_limit is None else "applied:pool-window")
+
     def apply_connection_properties(self, *, strict_property=None):
-        if not self._live or strict_property is None:
+        if strict_property is None:
+            return
+        # A member may have detached synchronously, before its reader wakes.
+        self.check_policy()
+        if not self._live:
             return
         properties = self.connection.transport_properties
         explicit = strict_property in properties.explicit_connection_properties
         value = properties.get(strict_property)
-        if strict_property == "connPriority":
+        if strict_property == "maxRecvRate":
+            self._configure_receive_rate()
+        elif strict_property == "connPriority":
             for member in self._live:
                 member._set_local_connection_property(strict_property, value, explicit=explicit)
         else:
             self._live[0].connection_group.set_property(strict_property, value, explicit=explicit)
-        self.connection._backend_property_effects = self._live[0]._backend_property_effects.copy()
+            if strict_property == "maxSendRate":
+                # Only the first configure() on a shared window sees a
+                # change. Wake blocked writers on every other member too.
+                for member in self._live:
+                    transport = member.transports[0]
+                    if member.protocol == "udp":
+                        transport._wake_datagram_writers()
+                    else:
+                        transport._wake_next_writer()
+        self._update_effects()
 
     async def _shutdown(self, *, abort):
         # A cancelled opening race and Abort can both request teardown.
@@ -242,6 +350,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
 
     async def _finish(self, abort):
         self._stopping = True
+        if self._policy_context is not None:
+            self._policy_context._policy_dependents.discard(self.connection)
+            self._policy_context = None
+        if self._repair is not None:
+            self._repair.cancel()
+            await asyncio.gather(self._repair, return_exceptions=True)
+            self._repair = None
         readers = tuple(self._readers)
         for task in readers:
             task.cancel()
@@ -253,22 +368,26 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             for member, result in zip(self._members, results):
                 if isinstance(result, BaseException):
                     member.abort(result)
-        await asyncio.gather(*readers, *(m.wait_closed() for m in self._members), return_exceptions=True)
-        # A TCP abort can report Closed before asyncio returns the socket or
-        # stops its Framer. Do not retain callbacks into the public Connection.
-        for member in self._members:
-            member.sent = member.expired = member.send_error = None
-            for transport in member.transports:
-                if member.protocol in {"tcp", "tls-tcp", "udp"}:
-                    await transport._cancel_send_tasks()
-                    await transport._wait_for_raw_close()
-                await asyncio.gather(transport._stop_framers(), return_exceptions=True)
+        await asyncio.gather(*readers, *self._reapers, *(self._release(m) for m in self._members),
+                             return_exceptions=True)
         self._live.clear()
         self._members.clear()
         self._credits.clear()
         self.framer_buffer.clear()
         self._decoded_bytes = 0
         self._wake_receive_waiter()
+
+    @staticmethod
+    async def _release(member):
+        await member.wait_closed()
+        # A TCP abort can report Closed before asyncio returns the socket or
+        # stops its Framer. Do not retain callbacks into the public Connection.
+        member.sent = member.expired = member.send_error = None
+        for transport in member.transports:
+            if member.protocol in {"tcp", "tls-tcp", "udp"}:
+                await transport._cancel_send_tasks()
+                await transport._wait_for_raw_close()
+            await asyncio.gather(transport._stop_framers(), return_exceptions=True)
 
     async def abort(self, reason):
         await self._shutdown(abort=True)

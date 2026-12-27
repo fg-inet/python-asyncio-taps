@@ -1210,7 +1210,6 @@ class Connection:
             self.transport_properties,
         )
         if self._pool is not None:
-            support["connection"].update(maxSendRate="unsupported", maxRecvRate="unsupported")
             support["message"]["msgOrdered"] = "unsupported"
         multicast_sender = self._is_multicast_sender()
         if multicast_sender and self._backend_property_effects.get("connCapacityProfile") == "unsupported":
@@ -1320,9 +1319,6 @@ class Connection:
     ):
         properties = transport_properties or self.transport_properties
         selected_protocol = self.protocol if protocol is None else protocol
-        if self._pool is not None and canonical in {"maxSendRate", "maxRecvRate"} and value != "Unlimited":
-            raise NotImplementedError("Aggregate rate caps are not supported on pooled Connections")
-
         if (canonical == "recvChecksumLen" and value != 0 and selected_protocol == "udp"
                 and self.transports and getattr(self.transports[0], "checksum_mode", None) == "unchecked-permitted"):
             raise NotImplementedError("This IPv4 UDP socket cannot guarantee receive checksum coverage")

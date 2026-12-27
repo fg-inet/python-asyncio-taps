@@ -68,6 +68,9 @@ class ConnectionContext:
         self._performance_cache = OrderedDict()
         self._connections = weakref.WeakSet()
         self._listeners = weakref.WeakSet()
+        # A session-isolated pool still depends on the originating network
+        # policy, but must not join its session caches or connection counts.
+        self._policy_dependents = weakref.WeakSet()
 
     @staticmethod
     def _performance_cache_capacity(value):
@@ -984,6 +987,12 @@ class ConnectionContext:
         self.system_policy_source = "manual"
         self.system_policy_generation += 1
         self.system_policy_updated_at = time.time()
+        self._notify_policy_dependents({})
+
+    def _notify_policy_dependents(self, changes):
+        for connection in list(self._policy_dependents):
+            if not connection.loop.is_closed():
+                connection.loop.call_soon_threadsafe(connection._handle_system_policy_update, changes)
 
     @staticmethod
     def _policy_value(policy, canonical, python_name, default):
@@ -1313,6 +1322,7 @@ class ConnectionContext:
                 connection._handle_system_policy_update,
                 changes,
             )
+        self._notify_policy_dependents(changes)
         self._notify_policy_listeners(changes)
         return True
 

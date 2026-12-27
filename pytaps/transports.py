@@ -4431,7 +4431,9 @@ class UdpTransport(FramedDatagramTransport):
         if self._recv_window.byte_limit is not None or was_capped:
             self._reset_ingress()
             self._uncapped_since = time.time()
-        if self.checksum_mode is not None:
+        # A group update can reach a pending clone during Framer.start.
+        # Commit reapplies these settings after creating the capabilities.
+        if self.checksum_mode is not None and self.connection._protocol_capabilities is not None:
             self.connection._protocol_capabilities["fullChecksumRecv"] = (
                 self.checksum_mode in {"native-ipv6", "kernel-filter"}
             )

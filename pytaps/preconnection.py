@@ -731,7 +731,7 @@ class Preconnection:
         PooledTransport.validate(self, pool_size)
         new_connection = self._prepare_initiate()
         if pool_size > 1:
-            pool = PooledTransport(new_connection, pool_size)
+            pool = PooledTransport(new_connection, pool_size, self.connection_context)
             new_connection.race_task = self.loop.create_task(pool.open())
         else:
             new_connection.race_task = self.loop.create_task(new_connection.race())
