@@ -242,13 +242,27 @@ jobs:
         if: matrix.python-version == '3.14'
         shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/nat64"
-          pushd "$RUNNER_TEMP/nat64"
-          sudo apt-get update -qq
-          apt-get download tayga
-          dpkg-deb -x tayga_*.deb .
-          popd
-          timeout 100s sh tests/interop/linux_nat64.sh "$(command -v python)" "$RUNNER_TEMP/nat64/usr/sbin/tayga"
+          set -o pipefail
+          log="$RUNNER_TEMP/nat64.log"
+          report_nat64_failure() {
+            sed -n -e 's/^FAILED /::error title=NAT64 regression::/p' \
+                   -e 's/^E  *\(.*\)/::warning title=NAT64 assertion::\1/p' "$log"
+            tail -35 "$log" | tr '\n' '|' | sed 's/^/::error title=NAT64 diagnostics::/'
+          }
+          trap report_nat64_failure ERR
+          (
+            set -e
+            mkdir "$RUNNER_TEMP/nat64"
+            pushd "$RUNNER_TEMP/nat64"
+            sudo apt-get update -qq
+            apt-get download tayga
+            dpkg-deb -x tayga_*.deb .
+            dpkg-deb -f tayga_*.deb Version
+            translator=$(find "$PWD" -type f -name tayga -executable -print -quit)
+            test -n "$translator"
+            popd
+            timeout 100s sh tests/interop/linux_nat64.sh "$(command -v python)" "$translator"
+          ) 2>&1 | tee "$log"
 
       - name: Verify wildcard UDP and scoped DNS across two veth links
         if: matrix.python-version == '3.14'

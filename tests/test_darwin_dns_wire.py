@@ -127,13 +127,27 @@ async def test_native_vpn_dns_lifecycle():
                 if f": {public.server['port']}\n" in default and ": 127.0.0.1\n" in default:
                     break
                 await asyncio.sleep(.05)
-        pre = template()
-        rows, _, _ = await lookup(pre, None, HOST + ".", 80, "tcp", socket.AF_INET)
-        assert rows == [(socket.AF_INET, public.ipv4)] and public.queries
+        # scutil can show the new table before mDNSResponder has adopted it.
+        # Use a fresh control name on each attempt to avoid a cached negative
+        # response. Never look up the VPN's service name on the public path.
+        async with asyncio.timeout(8):
+            attempt = 0
+            while True:
+                control = f"ready-{attempt}.split.test."
+                try:
+                    rows, _, _ = await lookup(template(), None, control, 80, "tcp", socket.AF_INET)
+                except socket.gaierror:
+                    attempt += 1
+                    await asyncio.sleep(.1)
+                    continue
+                assert rows == [(socket.AF_INET, public.ipv4)]
+                assert any(name.lower() == control for _, name, _ in public.queries)
+                break
         print(f"Darwin DNS: default positive control={public.ipv4} queries={len(public.queries)}")
         public.queries.clear()
         await publish(vpn_key, vpn.server, vpn_id)
         await wait_scoped(((address, vpn.server["port"]),))
+        pre = template()
         pre.connection_context.apply_system_policy({"interfaces": {
             interface: {"addresses": ["192.0.2.249"], "networkId": "same-network", "pvdId": "vpn"}}})
         pre.transport_properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
@@ -190,5 +204,5 @@ async def test_native_vpn_dns_lifecycle():
         assert not public.queries
         # A fresh, unconstrained query must still reach the same live counter.
         await lookup(template(), None, "control.split.test.", 80, "tcp", socket.AF_INET)
-        assert {name for _, name, _ in public.queries} == {"control.split.test."}
+        assert {name.lower() for _, name, _ in public.queries} == {"control.split.test."}
         print("Darwin DNS: split views, same-interface switch, stale reply/candidate, timeout and removal; default fallback queries=0")
