@@ -63,6 +63,23 @@ An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
 establishment. Restarting the server checks full-handshake fallback without
 changing the address, port or certificate. These controls do not test 0-RTT.
 
+TCP Fast Open
+-------------
+
+Run ``python -m pytest -q tests/test_tcp_fastopen.py`` for portable
+handoff and replay-policy tests. Linux CI additionally runs
+``tests/interop/linux_tcp_fastopen.sh`` in a fresh loopback network
+namespace. The runner needs tcpdump, iproute2, setcap, sudo and a writable
+runner temporary directory. Only the namespace enables TFO client and
+server support. Pytest runs without root privileges.
+
+The capture checks the Fast Open option on a cold SYN, the issued cookie
+and its reuse, payload bytes and SYN-ACK sequence numbers on IPv4 and IPv6.
+The receiver reads through FIN to check suffix ordering and detect duplicate
+bytes. Controls include unsafe Messages, prohibited early data, two live
+candidates (one handoff deliberately delayed), and a peer declining SYN data.
+This tests local kernel behavior, not middlebox or WAN support.
+
 Unicast UDP capacity profiles
 -----------------------------
 

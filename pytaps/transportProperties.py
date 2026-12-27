@@ -1,6 +1,8 @@
 import math
 from enum import Enum
 
+from . import tcp_fastopen
+
 
 class PreferenceLevel(Enum):
     REQUIRE = 2
@@ -227,7 +229,7 @@ PROTOCOLS = [
         "preserveMsgBoundaries": False,
         "perMsgReliability": False,
         "preserveOrder": True,
-        # The asyncio backend does not currently issue TCP Fast Open data.
+        # Linux TFO is opt-in and depends on the role and network namespace.
         "zeroRttMsg": False,
         "multistreaming": False,
         "fullChecksumSend": True,
@@ -480,6 +482,13 @@ def get_protocol_capabilities(protocol_name, transport_properties=None):
         if protocol["name"] != protocol_name:
             continue
         capabilities = protocol.copy()
+        if (protocol_name == "tcp" and transport_properties is not None
+                and transport_properties.get("zeroRttMsg") in {PreferenceLevel.PREFER, PreferenceLevel.REQUIRE}
+                and not transport_properties.get("isolateSession")
+                and transport_properties.action in {"initiate", "listen"}):
+            listener = transport_properties.action == "listen"
+            if listener or transport_properties.get("maxSendRate") == "Unlimited":
+                capabilities["zeroRttMsg"] = tcp_fastopen.available(listener=listener)
         if transport_properties is not None and transport_properties.get("keepAlive") is PreferenceLevel.PROHIBIT:
             # Optional probes can be switched off without excluding the stack.
             capabilities["keepAlive"] = False

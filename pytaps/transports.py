@@ -5490,6 +5490,8 @@ class TcpTransport(FramedStreamTransport):
     ):
         super().__init__(connection, local_endpoint, remote_endpoint)
         self.protocol_name = protocol_name
+        self.fast_open_prefix = None
+        self.fast_open_unavailable = self.framer_stack is not None
         self._write_paused = False
         self._write_waiters = deque()
         self._frame_in_progress = False
@@ -5577,6 +5579,11 @@ class TcpTransport(FramedStreamTransport):
             rtt=rtt, rtt_variation=variation, source=source,
         )
 
+    def _commit_candidate(self):
+        super()._commit_candidate()
+        if self.fast_open_unavailable:
+            self.connection._protocol_capabilities["zeroRttMsg"] = False
+
     def finish_passive_open(self, listener):
         accepted = super().finish_passive_open(listener)
         if accepted:
@@ -5642,6 +5649,13 @@ class TcpTransport(FramedStreamTransport):
                 remote_port=self.remote_endpoint.port,
             )
         self.connection._mark_ready()
+        if self.fast_open_prefix is not None:
+            # Until this leaf won the race, no other candidate could assume
+            # any bytes had been accepted on its own stream.
+            entry = self.connection._pre_ready_sends[0]
+            self.connection._record_stream_write(
+                entry["context"], self.fast_open_prefix[1], len(entry["data"]), framed=False,
+            )
         self._sample_tcp_rtt()
 
     def _capture_tls_ticket(self):
@@ -5862,6 +5876,12 @@ class TcpTransport(FramedStreamTransport):
 
     async def _write_chunks(self, turn, data, context, *, frame_charge=None):
         offset = 0
+        if (self.fast_open_prefix is not None
+                and self.fast_open_prefix[0] == getattr(context, "_pytaps_send_call_id", None)):
+            _, offset = self.fast_open_prefix
+            self.fast_open_prefix = None
+            if offset == len(data):
+                return True
         framed = frame_charge is not None
         while True:
             turn.clear()

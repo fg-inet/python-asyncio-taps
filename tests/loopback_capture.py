@@ -68,7 +68,7 @@ class TcpSegment(NamedTuple):
     fin: bool
 
 
-async def ip_packets(reader, version, protocol):
+async def ip_packets(reader, version, protocol, *, snaplen=128):
     """Decode tcpdump's native-endian pcap on Darwin lo0 or Linux lo."""
     magic, link = struct.unpack("=I16xI", await reader.readexactly(24))
     assert magic in (0xA1B2C3D4, 0xA1B23C4D)
@@ -76,7 +76,7 @@ async def ip_packets(reader, version, protocol):
     header = 4 if link == 0 else 14  # DLT_NULL or Ethernet
     while True:
         size, = struct.unpack("=8xI4x", await reader.readexactly(16))
-        assert 0 < size <= 128
+        assert 0 < size <= snaplen
         ip = (await reader.readexactly(size))[header:]
         assert ip[0] >> 4 == version
         if version == 4:

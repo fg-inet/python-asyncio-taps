@@ -473,6 +473,9 @@ class Preconnection:
         backend = transport_impl.aioquic_serve if listener else transport_impl.aioquic_connect
         security = self.security_parameters
         available = security.eligible_protocols(quic_available=backend is not None)
+        if self.framers and self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
+            # A TCP Framer may need to exchange control data before the first Send.
+            available.discard("tcp")
         send_cap = self.transport_properties.get("maxSendRate") != "Unlimited"
         recv_cap = self.transport_properties.get("maxRecvRate") != "Unlimited"
         if send_cap or recv_cap:

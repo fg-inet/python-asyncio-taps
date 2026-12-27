@@ -373,8 +373,8 @@ RFC 9621 audit
        On wildcard listeners each datagram also needs kernel evidence of
        its destination and incoming interface. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction.
-       Scoped DNS answers honor record and alias TTLs. TFO, persistence, and subnet
-       aggregation are absent.
+       Scoped DNS answers honor record and alias TTLs. Linux manages TCP Fast
+       Open cookies outside PyTAPS. Persistence and subnet aggregation are absent.
    * - Cache and session isolation
      - ``verified``
      - Independent Initiate calls with ``isolateSession`` receive separate
@@ -435,8 +435,10 @@ Endpoint and pre-establishment objects
      - ``verified``
      - The API rejects partial messages, snapshots the Message Context, and
        produces one completion event. QUIC stream and DATAGRAM candidates can
-       transmit a ``safelyReplayable`` Message in genuine 0-RTT. Unsafe or
-       fresh-session Messages wait for establishment. Rejected early data
+       transmit a ``safelyReplayable`` Message in genuine 0-RTT. Opt-in
+       Linux TCP Fast Open tracks accepted bytes per candidate and sends
+       only the winning stream's remaining suffix. Unsafe Messages wait
+       for establishment. Rejected QUIC early data
        discards speculative association state and completes the queued Send
        once on a fresh authenticated association.
    * - ``Listen``
@@ -862,7 +864,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        listener for each race, including missing and expired evidence and
        fallback when neither path meets both minimums.
        Rates expire independently (five minutes by default, at most 64 per
-       cache entry). Subnet aggregation, persistent state and TFO are not integrated.
+       cache entry). Subnet aggregation and persistent state are not integrated.
+       Isolated Connections do not opt into the kernel's TFO cookie cache.
    * - Connection pooling
      - ``missing``
      - No general Pooled Connection abstraction or pool selection and reuse
@@ -910,8 +913,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        estimate above delivered goodput. Darwin send peaks use unique TCP
        bytes acknowledged under sustained kernel backlog; they stay unknown
        without usable extended XNU counters. Neither measures general link
-       capacity. TCP Fast Open and RFC 5482 User Timeout advertisement
-       remain incomplete. Keep-alive idle periods have kernel granularity;
+       capacity. For Section 5.3, ``tests/test_tcp_fastopen.py`` covers
+       opt-in plain TCP on Linux, cookie acquisition and reuse, replay
+       safety, fallback, partial early writes and racing. Other platforms,
+       Framers and rate-capped sends use ordinary TCP. RFC 5482 User Timeout
+       advertisement is absent. Keep-alive idle periods have kernel granularity;
        probe retry intervals and counts remain OS policy.
    * - UDP
      - ``partial``

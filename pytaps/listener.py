@@ -20,7 +20,7 @@ from .multicast import (
     leave_subscription,
 )
 from .transports import QuicAssociationManager, TcpTransport, UdpTransport
-from .transportProperties import PreferenceLevel
+from .transportProperties import PreferenceLevel, get_protocol_capabilities
 from .udp import checksum_mode, open_udp_endpoint, peer_dscp_effect, send_with_controls, set_udp_reading, start_udp_metadata_reader
 from .utility import (
     EVENT_HISTORY_LIMIT,
@@ -1368,22 +1368,39 @@ class Listener:
                 local_endpoint.address,
                 local_endpoint.port,
             )
+            fast_open = (protocol == "tcp" and not self.framers
+                         and get_protocol_capabilities("tcp", self.transport_properties)["zeroRttMsg"])
             resource = await self.loop.create_server(
                 lambda protocol_name=protocol, endpoint=local_endpoint: (
                     StreamHandler(
                         self,
                         protocol_name,
                         endpoint,
+                        fast_open=fast_open,
                     )
                 ),
                 local_endpoint.socket_address(),
                 local_endpoint.port,
+                start_serving=not fast_open,
                 ssl=(
                     self.security_context
                     if protocol == "tls-tcp"
                     else None
                 ),
             )
+            if fast_open:
+                try:
+                    for sock in resource.sockets:
+                        try:
+                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_FASTOPEN, 100)
+                        except OSError:
+                            if self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
+                                raise
+                            fast_open = False
+                    await resource.start_serving()
+                except BaseException:
+                    resource.close()
+                    raise
             self._servers.append(resource)
             if ephemeral_port and resource.sockets:
                 local_endpoint.port = resource.sockets[0].getsockname()[1]
@@ -1780,7 +1797,7 @@ class DatagramHandler(asyncio.DatagramProtocol):
 
 class StreamHandler(asyncio.Protocol):
 
-    def __init__(self, listener, protocol_name="tcp", local_endpoint=None):
+    def __init__(self, listener, protocol_name="tcp", local_endpoint=None, *, fast_open=False):
         new_connection = listener._new_connection()
         self.listener = listener
         if local_endpoint is not None:
@@ -1788,6 +1805,7 @@ class StreamHandler(asyncio.Protocol):
             new_connection.local_endpoints = [new_connection.local_endpoint]
         self.connection = new_connection
         self.protocol_name = protocol_name
+        self.fast_open = fast_open
 
     def connection_made(self, transport):
         new_remote_endpoint = RemoteEndpoint()
@@ -1804,6 +1822,7 @@ class StreamHandler(asyncio.Protocol):
                                new_remote_endpoint,
                                protocol_name=self.protocol_name)
         new_tcp.transport = transport
+        new_tcp.fast_open_unavailable = not self.fast_open
         self.connection.protocol = self.protocol_name
         if new_tcp.framer_stack is not None:
             task = self.connection.loop.create_task(

@@ -672,10 +672,16 @@ def test_quic_keep_alive_is_optional_for_streams_and_datagrams():
             assert build_protocol_candidates(props, available_protocols={"quic"}) == ["quic"]
 
 
-def test_zero_rtt_requirement_selects_quic():
+def test_zero_rtt_requirement_tracks_fast_open_support(monkeypatch):
     properties = taps.TransportProperties()
     properties.require("zeroRttMsg")
 
+    monkeypatch.setattr("pytaps.tcp_fastopen.available", lambda *, listener: False)
+    assert build_protocol_candidates(properties) == ["quic"]
+    monkeypatch.setattr("pytaps.tcp_fastopen.available", lambda *, listener: not listener)
+    assert set(build_protocol_candidates(properties)) == {"tcp", "quic"}
+    assert build_protocol_candidates(properties.for_action("listen")) == ["quic"]
+    properties.set_property("isolateSession", True)
     assert build_protocol_candidates(properties) == ["quic"]
 
 

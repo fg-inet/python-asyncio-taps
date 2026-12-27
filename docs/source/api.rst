@@ -597,6 +597,32 @@ policy invalidates that view, including work still waiting to race.
 Session resumption and 0-RTT
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+On Linux, plain TCP can use TCP Fast Open (TFO) for the first Message.
+Opt in with ``zeroRttMsg`` on the initiating Preconnection and, for a
+PyTAPS server, on the listening Preconnection. For example, on an existing
+plain TCP Preconnection::
+
+    preconnection.set_property("zeroRttMsg", "prefer")
+    connection = await preconnection.initiate_with_send(
+        b"idempotent request", taps.MessageContext(safely_replayable=True),
+    )
+
+With the usual cookie-based policy, the first SYN requests a cookie.
+Linux may use a cached cookie on later SYNs to send up to 512 initial
+bytes. The successful candidate writes any remaining bytes before later
+Messages. If the peer declines SYN data, the kernel handles retransmission.
+``Prefer`` permits ordinary TCP when TFO is unavailable. ``Require``
+selects a capable stack, not a guarantee of SYN data on a given attempt.
+PyTAPS does not change host policy. The kernel manages cookies outside
+``ConnectionContext``, so PyTAPS does not request TFO with ``isolateSession``.
+
+Only mark a Message replayable if repeated delivery is safe. Multiple
+racing candidates can transmit the same prefix; one local Sent event
+does not imply exactly-once peer delivery. The TCP fast path is limited
+to complete, nonempty byte strings (including encoded text) without a
+Framer, finite lifetime, fragmentation controls or a send rate cap.
+Ordinary Send and TLS/TCP never use this path.
+
 TLS/TCP clients can resume a TLS 1.2 or TLS 1.3 session when two
 Connections share a ``ConnectionContext``, authenticated peer identity,
 destination and security policy. No application data is sent before Ready.

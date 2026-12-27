@@ -9,6 +9,7 @@ try:
 except ImportError:
     netifaces = None
 
+from . import tcp_fastopen
 from .connection_group import ConnectionGroup
 from .resolver import lookup, resolver_view
 from .datagram_send import DatagramSends, PartialSeries
@@ -413,8 +414,6 @@ class Connection:
             )
         self._record_establishment_performance()
         self.sleeper_for_racing.cancel_all()
-        if not self._ready_waiter.done():
-            self._ready_waiter.set_result(self)
         if self._pre_ready_sends and (
             self._pre_ready_flush_task is None
             or self._pre_ready_flush_task.done()
@@ -422,6 +421,10 @@ class Connection:
             self._pre_ready_flush_task = self.loop.create_task(
                 self._flush_pre_ready_sends()
             )
+        # Queue any unsent Fast Open suffix before a wait_ready() caller
+        # can start a subsequent Send.
+        if not self._ready_waiter.done():
+            self._ready_waiter.set_result(self)
         if not self._rendezvous_mode:
             schedule_callback(self.loop, self.ready, (self,))
 
@@ -1870,6 +1873,23 @@ class Connection:
                 return self._pre_ready_sends.pop(index)
         return None
 
+    def _tcp_fast_open_entry(self):
+        if self.framers or not self._pre_ready_sends:
+            return None
+        entry = self._replayable_initiate_with_send_entry()
+        if entry is not self._pre_ready_sends[0] or not isinstance(entry["data"], bytes):
+            return None
+        context = entry["context"]
+        # These need the established socket or may expire during the handshake.
+        if context.no_fragmentation or context.no_segmentation or context.lifetime is not None:
+            return None
+        details = get_protocol_capabilities("tcp", self.transport_properties)
+        if not details["zeroRttMsg"] or self._validate_message_context(
+            entry["data"], context, protocol_details=details
+        ) is not None:
+            return None
+        return entry
+
     def _dispatch_send(self, entry):
         context = self._apply_message_defaults(entry["context"])
         if entry.get("series") is not None and self._uses_datagrams():
@@ -2461,6 +2481,26 @@ class Connection:
                 if cached:
                     transport._tls_offered_id = cached[1].id
             try:
+                if candidate.protocol == "tcp":
+                    entry = self._tcp_fast_open_entry()
+                    if entry is not None:
+                        result = await tcp_fastopen.connect(
+                            self.loop, (candidate_remote.socket_address(), candidate_remote.port),
+                            local_address_to_use, entry["data"],
+                        )
+                        if result is not None:
+                            sock, consumed = result
+                            transport.fast_open_prefix = (entry["send_call_id"], consumed)
+                            try:
+                                return await _open_asyncio_candidate(
+                                    self.loop.create_connection(lambda: transport, sock=sock), transport,
+                                )
+                            except BaseException:
+                                sock.close()
+                                raise
+                        if self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
+                            raise NotImplementedError("This TCP socket does not support Fast Open")
+                        transport.fast_open_unavailable = True
                 with offer_session(self.security_context, server_hostname, cached):
                     return await _open_asyncio_candidate(
                         self.loop.create_connection(
