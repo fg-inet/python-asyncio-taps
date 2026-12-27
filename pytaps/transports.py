@@ -5648,14 +5648,7 @@ class TcpTransport(FramedStreamTransport):
                 remote_address=self.remote_endpoint.address,
                 remote_port=self.remote_endpoint.port,
             )
-        self.connection._mark_ready()
-        if self.fast_open_prefix is not None:
-            # Until this leaf won the race, no other candidate could assume
-            # any bytes had been accepted on its own stream.
-            entry = self.connection._pre_ready_sends[0]
-            self.connection._record_stream_write(
-                entry["context"], self.fast_open_prefix[1], len(entry["data"]), framed=False,
-            )
+        self.connection._mark_ready(stream_prefix=self.fast_open_prefix)
         self._sample_tcp_rtt()
 
     def _capture_tls_ticket(self):
@@ -5876,9 +5869,8 @@ class TcpTransport(FramedStreamTransport):
 
     async def _write_chunks(self, turn, data, context, *, frame_charge=None):
         offset = 0
-        if (self.fast_open_prefix is not None
-                and self.fast_open_prefix[0] == getattr(context, "_pytaps_send_call_id", None)):
-            _, offset = self.fast_open_prefix
+        if self.fast_open_prefix is not None and self.fast_open_prefix[0] is context:
+            _, offset, _ = self.fast_open_prefix
             self.fast_open_prefix = None
             if offset == len(data):
                 return True

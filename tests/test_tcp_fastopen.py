@@ -142,6 +142,58 @@ async def test_no_speculative_data(monkeypatch, control):
 
 
 @pytest.mark.asyncio
+async def test_failure_after_fast_open_prefix_reports_progress(monkeypatch):
+    async def open_prefix(loop, remote, local, data):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        await loop.sock_connect(sock, remote)
+        await loop.sock_sendall(sock, data[:3])
+        return sock, 3
+
+    async def interrupted(*args, **kwargs):
+        raise ConnectionError("interrupted suffix")
+
+    monkeypatch.setattr(tcp_fastopen, "available", lambda *, listener: not listener)
+    monkeypatch.setattr(tcp_fastopen, "connect", open_prefix)
+    monkeypatch.setattr("pytaps.transports.TcpTransport._write_raw", interrupted)
+    async with listening(HOSTS[0]) as listener:
+        pre = client_for(HOSTS[0], listener)
+        client = await pre.initiate_with_send(b"abcdefgh", taps.MessageContext(safely_replayable=True))
+        await client.send(b"never")
+        await client.wait_closed(timeout=3)
+        peer = await listener.accept(timeout=3)
+        try:
+            assert (await peer.receive(timeout=3)).data == b"abc"
+            outcomes = [e for e in client.get_event_history() if e["name"] in {"sent", "expired", "send_error"}]
+            assert [(e["name"], e["details"]["message_id"]) for e in outcomes] == [
+                ("send_error", 1), ("send_error", 2),
+            ]
+            assert outcomes[0]["details"]["bytesSent"] == 3
+            assert outcomes[0]["details"]["totalBytes"] == 8
+            assert "bytesSent" not in outcomes[1]["details"]
+        finally:
+            await peer.close()
+
+
+@pytest.mark.asyncio
+async def test_established_tcp_uses_committed_capabilities(monkeypatch):
+    async with listening(HOSTS[0]) as listener, AsyncExitStack() as stack:
+        pre = client_for(HOSTS[0], listener)
+        client = await pre.initiate(timeout=3)
+        stack.push_async_callback(client.close)
+        server = await listener.accept(timeout=3)
+        stack.push_async_callback(server.close)
+
+        def unexpected(*, listener):
+            pytest.fail("established TCP must not re-read kernel Fast Open policy")
+
+        monkeypatch.setattr(tcp_fastopen, "available", unexpected)
+        await client.send(b"ordinary")
+        assert (await server.receive(8, 8, timeout=3)).data == b"ordinary"
+        assert client.get_property("backendCapabilities")["name"] == "tcp"
+
+
+@pytest.mark.asyncio
 async def test_unsupported_kernel_closes_socket(monkeypatch):
     class Unsupported(socket.socket):
         def sendto(self, *args):

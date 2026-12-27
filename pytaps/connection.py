@@ -393,9 +393,13 @@ class Connection:
         )
         self._performance_establishment_recorded = recorded
 
-    def _mark_ready(self):
+    def _mark_ready(self, *, stream_prefix=None):
         self.last_error = None
         self._set_state(ConnectionState.ESTABLISHED)
+        if stream_prefix is not None:
+            # Only the winner owns a prefix. Record it before an eager
+            # task factory can drain the pre-Ready queue or run callbacks.
+            self._record_stream_write(*stream_prefix, framed=False)
         if not self._context_ready_recorded:
             self.connection_context.mark_connection_ready()
             self._context_ready_recorded = True
@@ -1125,6 +1129,10 @@ class Connection:
     def _selected_protocol_details(self):
         if self.protocol is None:
             return None
+        # A committed stack already has a full snapshot. In particular,
+        # don't probe Linux Fast Open policy on every established TCP Send.
+        if self._protocol_capabilities and self._protocol_capabilities.get("name") == self.protocol:
+            return self._protocol_capabilities.copy()
         selected = get_protocol_capabilities(
             self.protocol,
             self.transport_properties,
@@ -2490,7 +2498,8 @@ class Connection:
                         )
                         if result is not None:
                             sock, consumed = result
-                            transport.fast_open_prefix = (entry["send_call_id"], consumed)
+                            if consumed:
+                                transport.fast_open_prefix = (entry["context"], consumed, len(entry["data"]))
                             try:
                                 return await _open_asyncio_candidate(
                                     self.loop.create_connection(lambda: transport, sock=sock), transport,
