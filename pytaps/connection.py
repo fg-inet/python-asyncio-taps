@@ -3,7 +3,7 @@ import ipaddress
 import socket
 import weakref
 from collections import deque
-from copy import deepcopy
+from copy import copy, deepcopy
 try:
     import netifaces
 except ImportError:
@@ -11,6 +11,8 @@ except ImportError:
 
 from . import tcp_fastopen
 from .connection_group import ConnectionGroup
+from . import dns_sd, ipv6_sources, nat64, network_views, resolver
+from .racing import CandidateRace, MAX_BRANCHES
 from .resolver import lookup, resolver_view
 from .datagram_send import DatagramSends, PartialSeries
 from .endpoint import LocalEndpoint, RemoteEndpoint
@@ -65,13 +67,23 @@ MAXIMUM_RACING_DELAY = 2.0
 
 
 async def _open_asyncio_candidate(open_awaitable, transport):
+    # asyncio's protocol callback can publish Ready before this task
+    # resumes from create_connection() or wait_open().
+    task = asyncio.current_task()
+    task._pytaps_transport = transport
     try:
         result = await open_awaitable
         await transport.wait_open()
+        connection = transport.connection
+        if (connection.state is ConnectionState.ESTABLISHED and connection.transports
+                and connection.transports[0] is not transport and transport in connection.transports):
+            connection.transports.remove(transport)
         return result
     except BaseException:
         await transport._close_raw()
         raise
+    finally:
+        del task._pytaps_transport
 
 
 def _require_netifaces():
@@ -129,6 +141,7 @@ class Connection:
         self.local_endpoints = [
             endpoint.clone() for endpoint in preconnection.local_endpoints
         ]
+        self._temporary_source = False
         self.remote_endpoints = [
             endpoint.clone() for endpoint in preconnection.remote_endpoints
         ]
@@ -167,6 +180,10 @@ class Connection:
         self._backend_property_effects = {}
         self._resolution_tasks = []
         self.multicast_open = False
+        self._multicast_source = None
+        # None for ordinary opens; even an empty dict denotes a pending
+        # clone whose group overrides must wait for Ready.
+        self._pending_clone_properties = None
         self.quic_association = None
         self.connection_group = ConnectionGroup(self)
         self.race_task = None
@@ -186,11 +203,13 @@ class Connection:
         self._receive_sequence = 0
         self._queued_messages = []
         self._race_gates = []
+        self._race_stats = {}
         self._final_message_id = None
         self._sent_final_message = False
         self._received_final_message = False
         self._close_requested = False
         self._close_task = None
+        self._aborting_race = False
         self._rendezvous_mode = getattr(preconnection, "_rendezvous_mode", False)
         self._rendezvous_companions = []
         self._context_ready_recorded = False
@@ -299,6 +318,9 @@ class Connection:
 
     def _set_state(self, state, error=None):
         self.state = state
+        if state is ConnectionState.ESTABLISHED:
+            # Rotation can withdraw the address while this connection still uses it.
+            self._temporary_source = uses_temporary_address(self.local_endpoint, self.connection_context)
         if error is not None:
             self.last_error = error
 
@@ -333,6 +355,12 @@ class Connection:
             self,
             was_ready=self._context_ready_recorded,
         )
+        # A QUIC association may outlive its members. Only live Connections
+        # occupy group slots or receive shared property changes.
+        if self._multicast_source is not None:
+            self._multicast_source.detach(self)
+        if self.connection_group is not None:
+            self.connection_group.remove_connection(self)
         self._context_detached = True
 
     def _performance_network_id(self):
@@ -345,9 +373,12 @@ class Connection:
         return self.connection_context.get_network_id(
             interface_id,
             local_address=local_address,
+            endpoint=self.local_endpoint,
         )
 
     def _records_protocol_establishment(self):
+        if self._multicast_source is not None and self.active:
+            return False  # A local receiver clone reused the publisher's subscription.
         if self.protocol != "quic":
             return True
         return (
@@ -415,6 +446,7 @@ class Connection:
                 self._current_path.get("remote"),
                 self.protocol,
                 True,
+                network_id=self._performance_network_id(),
             )
         self._record_establishment_performance()
         self.sleeper_for_racing.cancel_all()
@@ -443,6 +475,7 @@ class Connection:
                 self._current_path.get("remote"),
                 self.protocol,
                 True,
+                network_id=self._performance_network_id(),
             )
         if not self._ready_waiter.done():
             self._ready_waiter.set_result(self)
@@ -518,10 +551,14 @@ class Connection:
     async def _discard_failed_clone(self, error):
         for transport in list(self.transports):
             try:
-                await transport._stop_framers()
-                await transport._close_raw()
+                try:
+                    await transport._stop_framers()
+                finally:
+                    await transport._close_raw()
             except Exception:
                 pass
+        if self._is_terminal():
+            return
         self._fail_pending_sends(
             error,
             suppress_initiate_with_send=True,
@@ -557,6 +594,7 @@ class Connection:
                 reason=error,
                 penalty=5,
                 lifetime=180,
+                network_id=self._performance_network_id(),
             )
         self.connection_context.record_candidate_outcome(
             self._current_path.get("local"),
@@ -564,6 +602,7 @@ class Connection:
             self.protocol,
             False,
             error,
+            network_id=self._performance_network_id(),
         )
         if suggest_reestablishment:
             self._refresh_reestablishment_guidance("connection_error")
@@ -653,6 +692,7 @@ class Connection:
         advisory = self.connection_context.get_path_advisory(
             current_local,
             current_remote,
+            network_id=self._performance_network_id(),
         )
         if not candidates:
             self._reestablishment_advice = None
@@ -912,9 +952,6 @@ class Connection:
             return
         exc = task.exception()
         if exc is None:
-            if self.state is ConnectionState.ESTABLISHED:
-                for pending in list(self.pending):
-                    pending.cancel()
             return
         candidate = getattr(task, "_pytaps_candidate", None)
         if candidate is not None:
@@ -934,6 +971,7 @@ class Connection:
                 candidate.protocol,
                 False,
                 exc,
+                network_id=self._candidate_network_id(candidate),
             )
             self.connection_context.record_performance_observation(
                 local_path,
@@ -945,9 +983,6 @@ class Connection:
             )
         if self.state is ConnectionState.ESTABLISHING:
             self.last_error = exc
-            # RFC 9623 Section 4.3.2: do not make the next candidate sit out
-            # the rest of its stagger once this one has failed.
-            self._open_next_race_gate()
         logger.warning("Connection attempt failed: %s", exc)
 
     def _candidate_racing_delay(self, candidate):
@@ -992,6 +1027,7 @@ class Connection:
         return self.connection_context.get_network_id(
             interface_id,
             local_address=candidate.local_address,
+            endpoint=candidate.local_endpoint,
         )
 
     def _deliver_received(self, data, context):
@@ -1144,6 +1180,9 @@ class Connection:
     def _runtime_available_protocols(self):
         return self._originating_preconnection._available_protocols()
 
+    def _is_multicast_sender(self):
+        return bool(self.transports) and isinstance(self.transports[0], MulticastSendTransport)
+
     def _unsupported_multicast_rates(self):
         if not self.transports:
             return ()
@@ -1163,11 +1202,11 @@ class Connection:
             self.protocol,
             self.transport_properties,
         )
-        if self.transports and isinstance(self.transports[0], MulticastSendTransport):
-            support["message"].update(noFragmentation="unsupported", noSegmentation="unsupported",
-                                      msgCapacityProfile="unsupported")
-        if self.protocol in {"tcp", "tls-tcp", "quic"} and "noFragmentation" in self._backend_property_effects:
-            effect = self._backend_property_effects["noFragmentation"]
+        multicast_sender = self._is_multicast_sender()
+        if multicast_sender and self._backend_property_effects.get("connCapacityProfile") == "unsupported":
+            support["message"]["msgCapacityProfile"] = "unsupported"
+        effect = self._backend_property_effects.get("noFragmentation")
+        if effect is not None and (self.protocol in {"tcp", "tls-tcp", "quic"} or multicast_sender):
             status = "unsupported" if effect == "unsupported" else "enforced"
             support["message"]["noFragmentation"] = status
             if self._uses_datagrams():
@@ -1189,7 +1228,7 @@ class Connection:
         properties = {}
         for prop, value in self.transport_properties.get_selection_properties().items():
             if prop == "useTemporaryLocalAddress":
-                properties[prop] = uses_temporary_address(self.local_endpoint, self.connection_context)
+                properties[prop] = self._temporary_source
             elif prop in PREFERENCE_SELECTION_PROPERTIES:
                 properties[prop] = bool(selected_protocol.get(prop))
             else:
@@ -1250,12 +1289,13 @@ class Connection:
             return
         self._queue_send_event("send_error", message_context, reason)
 
-    def _propose_connection_property(self, canonical, value, *, explicit):
+    def _propose_connection_properties(self, changes, *, explicit):
         proposed = self.transport_properties.clone()
-        if explicit:
-            proposed.set_property(canonical, value)
-        else:
-            proposed.default(canonical)
+        for canonical, value in changes.items():
+            if explicit:
+                proposed.set_property(canonical, value)
+            else:
+                proposed.default(canonical)
         return proposed
 
     def _validate_connection_property(
@@ -1327,11 +1367,7 @@ class Connection:
         *,
         explicit,
     ):
-        proposed = self._propose_connection_property(
-            canonical,
-            value,
-            explicit=explicit,
-        )
+        proposed = self._propose_connection_properties({canonical: value}, explicit=explicit)
         normalized = proposed.get(canonical)
         self._validate_connection_property(
             canonical,
@@ -1546,11 +1582,22 @@ class Connection:
             await asyncio.wait_for(action, timeout)
         return self
 
+    def _needs_close_cleanup(self):
+        # A cancelled candidate can still own DNS sockets or be stopping a Framer.
+        return (self._aborting_race or self._pending_clone_properties is not None
+                or self.protocol == "quic" or self._is_multicast_sender())
+
     async def wait_closed(self, timeout=None):
-        if timeout is None:
+        async def wait_for_cleanup():
             await asyncio.shield(self._closed_waiter)
+            if (self._needs_close_cleanup() and self._close_task is not None
+                    and self._close_task is not current_task_or_none()):
+                await asyncio.shield(self._close_task)
+
+        if timeout is None:
+            await wait_for_cleanup()
         else:
-            await asyncio.wait_for(asyncio.shield(self._closed_waiter), timeout)
+            await asyncio.wait_for(wait_for_cleanup(), timeout)
         return self
 
     @staticmethod
@@ -1608,6 +1655,8 @@ class Connection:
             local_endpoint = LocalEndpoint()
         if not isinstance(local_endpoint, LocalEndpoint):
             raise TypeError("local_endpoint must be a LocalEndpoint")
+        if self.local_endpoint and self.local_endpoint._attachment != local_endpoint._attachment:
+            raise ValueError("Migration cannot change network views; initiate a new connection")
         if not path_satisfies_constraints(local_endpoint, self.transport_properties, self.connection_context):
             raise ValueError("Migration path does not satisfy the required path constraints")
         return await self.quic_association.migrate_local_path(
@@ -1635,6 +1684,13 @@ class Connection:
     async def clone(self, framer=None, connection_properties=None):
         """Create another Connection entangled with this Connection.
 
+        TCP, TLS/TCP and unicast UDP clones actively open a separate
+        socket to the selected peer, even on an accepted Connection.
+        A multicast sender clone opens its own publication to the same group.
+        Only an explicitly requested local port is a bind constraint.
+        A multicast receiver clone gets its own queue for future datagrams
+        from the same publisher, without a second join or Listener event.
+
         On QUIC, a Clone normally creates another stream on the same
         association. ``_pytaps.quicStreamType`` can select a bidirectional or
         unidirectional stream, while
@@ -1647,9 +1703,14 @@ class Connection:
         template.local_endpoints = [
             self.local_endpoint.clone()
         ] if self.local_endpoint else []
-        if self.active and self.protocol in {"tcp", "tls-tcp"} and template.local_endpoints:
+        multicast_receiver = self.protocol == "udp" and self.local_endpoint is not None and self.local_endpoint.is_multicast
+        socket_clone = self.protocol in {"tcp", "tls-tcp"} or (
+            self.protocol == "udp" and not multicast_receiver and self.remote_endpoint is not None
+        )
+        quic_clone = self.protocol == "quic" and self.quic_association is not None
+        if template.local_endpoints and socket_clone:
             # The selected ephemeral port is an observation, not a bind
-            # constraint: an independent stream needs a new socket tuple.
+            # constraint. This also applies to an ephemeral Listener.
             if not any(ep.effective_port(self.protocol) == self.local_endpoint.port
                        for ep in self._originating_preconnection.local_endpoints):
                 template.local_endpoints[0].with_port(0)
@@ -1659,8 +1720,10 @@ class Connection:
         template.transport_properties = self.transport_properties.clone()
         template.message_properties = deepcopy(self.message_properties)
         if framer is not None:
-            template.framers = [framer]
+            template.framers = []
+            template.add_framer(framer)
         protocol_specific_properties = set()
+        shared_overrides = {}
         if connection_properties:
             for prop, value in connection_properties.items():
                 template.transport_properties.set_property(prop, value)
@@ -1670,6 +1733,10 @@ class Connection:
                     in template.transport_properties.protocol_properties
                 ):
                     protocol_specific_properties.add(canonical)
+                elif (socket_clone or quic_clone) and canonical in ConnectionGroup.ENTANGLED_PROPERTIES:
+                    shared_overrides[canonical] = template.transport_properties.get(canonical)
+                elif (socket_clone or quic_clone) and canonical != "connPriority":
+                    raise ValueError(f"Selection Property {canonical} is read-only on a Connection")
         if (
             template.transport_properties.get("_pytaps.quicTransportMode")
             == "Datagram"
@@ -1682,26 +1749,41 @@ class Connection:
         template._reuse_isolated_context = True
         cloned_connection = None
         try:
-            if (
-                self.protocol == "quic"
-                and self.quic_association is not None
+            if (socket_clone or self.protocol == "quic") and (
+                self.state is not ConnectionState.ESTABLISHED or self._close_requested
             ):
+                raise ConnectionError(f"{self.protocol} connection is not open")
+            if socket_clone:
+                template.remote_endpoint.with_protocol(self.protocol)
+                template._rendezvous_mode = False
+                cloned_connection = template._prepare_initiate()
+                cloned_connection.protocol = self.protocol
+                # Attach before starting the race, including with an eager
+                # task factory. CloseGroup and AbortGroup own pending opens.
+                self.connection_group.add_connection(cloned_connection)
+                cloned_connection._pending_clone_properties = shared_overrides
+                cloned_connection.race_task = self.loop.create_task(cloned_connection.race())
+                return cloned_connection
+            if multicast_receiver:
+                if self._multicast_source is None or not self._can_receive():
+                    raise ConnectionError("Multicast receiver is not open")
+                cloned_connection = Connection(template)
+                cloned_connection.active = True
+                cloned_connection.protocol = "udp"
+                transport = self._multicast_source.attach(cloned_connection)
+                self.connection_group.add_connection(cloned_connection)
+                # A Framer can wait for input during Start. Group shutdown
+                # must be able to cancel that work without cancelling its caller.
+                cloned_connection.race_task = self.loop.create_task(transport._activate_candidate())
+                if not await cloned_connection.race_task or cloned_connection._is_terminal():
+                    raise ConnectionAbortedError("Multicast clone stopped during establishment")
+            elif quic_clone:
                 cloned_connection = Connection(template)
                 cloned_connection.protocol = "quic"
                 self.connection_group.add_connection(cloned_connection)
-                if (
-                    template.transport_properties.get(
-                        "_pytaps.quicTransportMode"
-                    )
-                    == "Datagram"
-                ):
-                    await self.quic_association.open_datagram_connection(
-                        cloned_connection
-                    )
-                else:
-                    await self.quic_association.open_stream_connection(
-                        cloned_connection
-                    )
+                cloned_connection._pending_clone_properties = shared_overrides
+                await self.quic_association.open_clone(cloned_connection)
+                return cloned_connection
             else:
                 cloned_connection = await template.initiate()
                 self.connection_group.add_connection(cloned_connection)
@@ -1710,6 +1792,8 @@ class Connection:
                     canonical = canonicalize_property_name(prop)
                     if canonical not in protocol_specific_properties:
                         cloned_connection.set_property(prop, value)
+            if multicast_receiver:
+                cloned_connection._mark_ready()
             return cloned_connection
         except BaseException as exc:
             if (
@@ -1719,6 +1803,7 @@ class Connection:
                 await cloned_connection._discard_failed_clone(exc)
             if (
                 cloned_connection is not None
+                and self.connection_group is not None
                 and cloned_connection.connection_group is self.connection_group
             ):
                 self.connection_group.remove_connection(cloned_connection)
@@ -2084,11 +2169,13 @@ class Connection:
         if self._is_terminal():
             return
         self._close_requested = True
+        pending_clone = self._pending_clone_properties is not None
         if (
             self.state is ConnectionState.ESTABLISHING
             and self.race_task is not None
             and not self.race_task.done()
         ):
+            self._aborting_race = True
             self.race_task.cancel()
         self._report_connection_error(reason, suggest_reestablishment=False)
         for transport in list(self.transports):
@@ -2108,6 +2195,13 @@ class Connection:
                     transport.transport.close()
             else:
                 self.loop.create_task(transport.close())
+        if (self._aborting_race or pending_clone) and self.race_task is not None:
+            # Cancelling a race starts, but does not finish, Framer and
+            # socket teardown. Group shutdown also awaits this close task.
+            cleanup = [self.race_task]
+            if self._close_task is not None:
+                cleanup.append(self._close_task)
+            self._close_task = asyncio.gather(*cleanup, return_exceptions=True)
 
     async def abort_group(self):
         if self.connection_group:
@@ -2122,7 +2216,13 @@ class Connection:
         )
 
     def _expanded_local_endpoints_for_racing(self):
-        if has_path_constraints(self.transport_properties):
+        if self.remote_endpoints and all(ep.dns_sd for ep in self.remote_endpoints):
+            return list({path._identifiers(): path for ep in self.remote_endpoints
+                         for path in dns_sd.paths(self, ep)}.values())
+        if (has_path_constraints(self.transport_properties) or network_views.active(self.connection_context)
+                or ipv6_sources.classified(self.connection_context.interface_policy)
+                or "useTemporaryLocalAddress" in self.transport_properties.get_explicit_selection_properties()
+                or any(ep.network_view for ep in self.local_endpoints)):
             return [
                 concrete for endpoint in self.local_endpoints or [None]
                 for concrete in constrained_bindings(
@@ -2138,6 +2238,9 @@ class Connection:
         for endpoint in self.local_endpoints:
             if endpoint.address is not None or endpoint.interface is None:
                 expanded.append(endpoint.clone())
+                continue
+            if bindings := resolver.ipv6_only_bindings(self, endpoint):
+                expanded.extend(bindings)
                 continue
             _require_netifaces()
             try:
@@ -2181,20 +2284,54 @@ class Connection:
             return socket.AddressFamily.AF_INET6
         return socket.AddressFamily.AF_INET
 
-    async def _resolve_candidate_branch(self, branch: CandidateBranch):
+    async def _resolve_candidate_branch(self, branch: CandidateBranch, target=None, *, family=None):
         remote_endpoint = branch.remote_endpoint.clone()
+        if remote_endpoint.interface and nat64.enabled(self, branch.local_endpoint):
+            local = branch.local_endpoint
+            interface = local.interface or self.connection_context.get_interface_for_address(local.address)
+            if remote_endpoint.interface != interface:
+                return []
+        requested_family = self._branch_address_family(branch) if family is None else family
+        if remote_endpoint.needs_discovery:
+            started = self.loop.time()
+            rows, source, view = await lookup(
+                self, branch.local_endpoint, target.record.target, target.record.port,
+                branch.protocol, requested_family, service=target,
+            )
+            endpoint = remote_endpoint.with_port(target.record.port)
+            if target.identity:
+                endpoint.with_hostname(target.identity)
+            if target.discovered:
+                endpoint.with_interface(target.discovered.interface)
+                endpoint.discovered_service = target.discovered
+            if source == "nat64":
+                resolver.mark_translation(self, endpoint, view, target.record.target)
+            return self._address_candidates(
+                branch, endpoint, rows, "dns" if target.source == "dns" and source != "nat64" else source,
+                self.loop.time() - started, view, target,
+            )
         remote_endpoint.port = remote_endpoint.effective_port(branch.protocol)
         if remote_endpoint.port is None:
             raise ValueError(
                 f"Remote Endpoint has no port for {branch.protocol}"
             )
-        requested_family = self._branch_address_family(branch)
         configured_address = remote_endpoint.effective_address()
         resolution_source = "configured"
         resolution_duration = 0.0
         view = None
 
-        if configured_address is not None:
+        if remote_endpoint.discovered_service:
+            dns_sd.validate(self, branch.local_endpoint, remote_endpoint, remote_endpoint.discovered_service)
+        if (configured_address and ":" not in configured_address and not remote_endpoint.has_multicast_address
+                and nat64.enabled(self, branch.local_endpoint)):
+            started = self.loop.time()
+            resolved_addresses, resolution_source, view = await resolver.translate(
+                self, branch.local_endpoint, literal=configured_address, limit=branch.address_limit,
+            )
+            resolution_duration = self.loop.time() - started
+            remote_endpoint.host_name = remote_endpoint.host_name or configured_address
+            resolver.mark_translation(self, remote_endpoint, view, nat64.DISCOVERY_NAME)
+        elif configured_address is not None:
             address_family = (
                 socket.AddressFamily.AF_INET6
                 if ":" in configured_address
@@ -2208,52 +2345,74 @@ class Connection:
                 branch.protocol, requested_family,
             )
             resolution_duration = self.loop.time() - started
+            if resolution_source == "nat64":
+                resolver.mark_translation(self, remote_endpoint, view, remote_endpoint.host_name)
         else:
             raise ValueError(
                 "A Remote Endpoint needs a hostname, IP address, "
                 "or multicast group"
             )
 
-        resolved_addresses = order_remote_addresses(
-            resolved_addresses,
-            connection_context=self.connection_context,
+        return self._address_candidates(
+            branch, remote_endpoint, resolved_addresses, resolution_source, resolution_duration, view,
         )
-        expanded_addresses = []
-        for address_family, address in resolved_addresses:
+
+    async def _synthesize_fallback(self, branch, native):
+        endpoint = native.remote_endpoint.clone()
+        target = native.service_target
+        host = target.record.target if target else endpoint.host_name
+        started = self.loop.time()
+        rows, source, view = await resolver.translate(
+            self, branch.local_endpoint, host=host, protocol=branch.protocol,
+            view=native.dns_view, limit=branch.address_limit,
+        )
+        resolver.mark_translation(self, endpoint, view, host)
+        return self._address_candidates(branch, endpoint, rows, source, self.loop.time() - started, view, target)
+
+    def _address_candidates(self, branch, remote_endpoint, resolved_addresses, resolution_source,
+                            resolution_duration, view, service=None):
+        requested_family = self._branch_address_family(branch)
+        # RFC 7050 preserves the resolver's Pref64 order, not lexical IP order.
+        if resolution_source != "nat64":
+            resolved_addresses = order_remote_addresses(
+                resolved_addresses,
+                connection_context=self.connection_context,
+            )
+        expanded_addresses = {}
+        limit = branch.address_limit
+        for index, (address_family, address) in enumerate(resolved_addresses):
+            if limit is not None and len(expanded_addresses) >= limit:
+                self._race_stats["addressesDiscarded"] += len(resolved_addresses) - index
+                break
             if (
                 requested_family != socket.AddressFamily.AF_UNSPEC
                 and address_family != requested_family
             ):
                 continue
-            for alternate_family, alternate_address in (
-                self.connection_context.get_alternate_remotes(
-                    address,
-                    protocol=branch.protocol,
-                )
-            ):
-                expanded_addresses.append(
-                    (
-                        alternate_family
-                        or (
-                            socket.AddressFamily.AF_INET6
-                            if ":" in alternate_address
-                            else socket.AddressFamily.AF_INET
-                        ),
-                        alternate_address,
-                    )
-                )
-            expanded_addresses.append((address_family, address))
+            # A socket clone connects to the same peer, not
+            # a new choice among that peer's advertised alternatives.
+            alternates = ()
+            if (self._pending_clone_properties is None and service is None
+                    and not remote_endpoint.dns_sd and not remote_endpoint._nat64
+                    and not (branch.local_endpoint and branch.local_endpoint.network_view)):
+                alternates = self.connection_context.get_alternate_remotes(address, protocol=branch.protocol)
+            for offset, (alternate_family, alternate_address) in enumerate(alternates):
+                if limit is not None and len(expanded_addresses) >= limit:
+                    self._race_stats["addressesDiscarded"] += len(alternates) - offset
+                    break
+                family = alternate_family or (socket.AF_INET6 if ":" in alternate_address else socket.AF_INET)
+                if requested_family in (socket.AF_UNSPEC, family):
+                    expanded_addresses[family, alternate_address] = None
+            expanded_addresses[address_family, address] = None
 
         candidates = []
         checksum_error = None
-        seen = set()
-        for address_family, address in expanded_addresses:
-            if requested_family not in (socket.AF_UNSPEC, address_family):
+        for index, (address_family, address) in enumerate(expanded_addresses):
+            if not network_views.permits_destination(self.connection_context, branch.local_endpoint, address):
                 continue
-            key = (address_family, address, remote_endpoint.port)
-            if key in seen:
-                continue
-            seen.add(key)
+            if limit is not None and len(candidates) >= limit:
+                self._race_stats["addressesDiscarded"] += len(expanded_addresses) - index
+                break
             candidate_remote = remote_endpoint.clone()
             candidate_remote.address = address
             if branch.protocol == "udp" and not candidate_remote.is_multicast:
@@ -2268,6 +2427,7 @@ class Connection:
                 if branch.local_endpoint is not None
                 else None
             )
+            network_views.pin(candidate_remote, candidate_local)
             candidates.append(
                 Candidate(
                     protocol=branch.protocol,
@@ -2285,6 +2445,7 @@ class Connection:
                     resolution_source=resolution_source,
                     resolution_duration=resolution_duration,
                     dns_view=view,
+                    service_target=service,
                 )
             )
         if not candidates and checksum_error is not None:
@@ -2303,43 +2464,14 @@ class Connection:
             self,
             local_endpoints=local_endpoints,
             available_protocols=protocol_candidates,
+            limit=MAX_BRANCHES,
         )
 
     async def _gather_candidate_leaves(self):
         branches = self._candidate_branches_for_racing()
         if not branches:
             return []
-
-        tasks = [
-            self.loop.create_task(self._resolve_candidate_branch(branch))
-            for branch in branches
-        ]
-        self._resolution_tasks = tasks
-        try:
-            results = await asyncio.gather(
-                *tasks,
-                return_exceptions=True,
-            )
-        except asyncio.CancelledError:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-        finally:
-            self._resolution_tasks = []
-
-        candidates = []
-        for result in results:
-            if isinstance(result, BaseException):
-                if not isinstance(result, asyncio.CancelledError):
-                    self.last_error = result
-                    logger.warning(
-                        "Candidate branch resolution failed: %s",
-                        result,
-                    )
-                continue
-            candidates.extend(result)
-        return order_candidates_for_racing(self, candidates)
+        return await CandidateRace(self, branches).run(gather_only=True)
 
     @staticmethod
     def _candidate_local_address(candidate):
@@ -2372,6 +2504,8 @@ class Connection:
             await transport._close_raw()
 
     async def _open_candidate(self, candidate):
+        if self.state is not ConnectionState.ESTABLISHING:
+            return
         logger.info(
             "Trying candidate protocol=%s path=%s remote=%s local=%s "
             "branch=%s source=%s",
@@ -2389,11 +2523,31 @@ class Connection:
             udp_multicast=candidate_remote.has_multicast_address if candidate.protocol == "udp" else None,
         )
         candidate_local = self._candidate_local_address(candidate)
-        if candidate.dns_view is not None and candidate.dns_view != await resolver_view(self, candidate_local, candidate_remote.host_name):
-            raise OSError("DNS network attachment changed before candidate attempt")
+        if candidate_remote.network_view:
+            if not network_views.matches(candidate_remote, candidate_local):
+                raise OSError("Candidate belongs to another network view")
+            network_views.current(self.connection_context, candidate_local)
+            if not network_views.permits_destination(self.connection_context, candidate_local, candidate_remote.address):
+                raise OSError("Destination is outside advertised routes")
+        target = candidate.service_target
+        if candidate_remote.discovered_service:
+            dns_sd.validate(self, candidate_local, candidate_remote, candidate_remote.discovered_service)
+        else:
+            if target and target.view != await resolver_view(self, candidate_local, target.owner):
+                raise OSError("DNS network attachment changed before service candidate attempt")
+            lookup_name = target.record.target if target else candidate_remote.host_name
+            if candidate_remote._nat64:
+                await resolver.check_translation(self, candidate_local, candidate_remote)
+            elif candidate.dns_view is not None and candidate.dns_view != await resolver_view(self, candidate_local, lookup_name):
+                raise OSError("DNS network attachment changed before candidate attempt")
         if not path_satisfies_constraints(candidate_local, self.transport_properties, self.connection_context):
             raise ValueError("Candidate no longer satisfies the required path constraints")
         local_address_to_use = self._candidate_local_bind(candidate_local)
+        binding = candidate_remote.binding
+        if binding:
+            offers = binding.offers(self.security_parameters, candidate_remote)
+            if candidate.protocol not in offers:
+                raise ValueError(f"No compatible service binding for {candidate.protocol}")
 
         if candidate.protocol == "udp":
             if candidate_remote.is_multicast:
@@ -2417,6 +2571,7 @@ class Connection:
                 return await _open_asyncio_candidate(
                     open_udp_endpoint(
                         self.loop, lambda: transport, transport.checksum_mode,
+                        attachment=candidate_local._attachment if candidate_local else None,
                         remote_addr=(
                             candidate_remote.socket_address(),
                             candidate_remote.port,
@@ -2440,23 +2595,35 @@ class Connection:
                 else association.open_stream_connection
             )
             try:
-                result = await open_quic(
+                return await open_quic(
                     self,
                     local_endpoint=candidate_local,
                     remote_endpoint=candidate_remote,
                 )
+            finally:
                 if self.quic_association is not association:
-                    await association.close_association()
-                return result
-            except BaseException:
-                await association.close_association()
-                raise
+                    # A stream may already be registered while a Framer
+                    # holds Ready. Remove only this attempt's transports.
+                    try:
+                        for transport in list(self.transports):
+                            if getattr(transport, "association", None) is association:
+                                await self._discard_candidate_transport(transport)
+                    finally:
+                        await association.close_association()
 
         if candidate.protocol in {"tcp", "tls-tcp"}:
             server_hostname = None
+            context = self.security_context
+            parameters = self.security_parameters
             if candidate.protocol == "tls-tcp":
-                if self.security_context is None:
+                if context is None:
                     raise ValueError("No TLS/TCP context can enforce the requested security parameters")
+                if binding and parameters.alpn_protocols != offers["tls-tcp"]:
+                    # The snapshot's context may be in use by another candidate.
+                    parameters = copy(parameters)
+                    parameters.alpn_protocols = offers["tls-tcp"]
+                    context = self._originating_preconnection._build_security_context(is_listener=False)
+                    context.set_alpn_protocols(parameters.alpn_protocols)
                 server_hostname = (
                     self.security_parameters.server_name
                     if (
@@ -2477,18 +2644,47 @@ class Connection:
             cached = None
             if candidate.protocol == "tls-tcp":
                 transport._tls_session_key = tls_client_key(
-                    self.security_parameters, self.security_context, candidate_remote, server_hostname,
+                    parameters, context, candidate_remote, server_hostname,
                 )
                 cached = self.connection_context._tls_client_sessions.take(transport._tls_session_key)
                 # OpenSSL requires the originating SSLContext even if the
                 # peer declines the ticket and performs a full handshake.
                 if cached and tls_client_key(
-                    self.security_parameters, cached[0], candidate_remote, server_hostname,
+                    parameters, cached[0], candidate_remote, server_hostname,
                 ) != transport._tls_session_key:
                     cached = None
                 if cached:
                     transport._tls_offered_id = cached[1].id
             try:
+                if candidate_local and candidate_local._attachment:
+                    # The kernel Fast Open cookie cache is not partitioned
+                    # by logical view. Never issue an unscoped early SYN.
+                    if candidate.protocol == "tcp":
+                        if self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
+                            raise NotImplementedError("TCP Fast Open cannot isolate network views")
+                        transport.fast_open_unavailable = True
+
+                    async def connect_scoped():
+                        sock = socket.socket(candidate.address_family, socket.SOCK_STREAM)
+                        try:
+                            sock.setblocking(False)
+                            network_views.bind_socket(sock, candidate_local._attachment)
+                            sock.bind(local_address_to_use)
+                            await self.loop.sock_connect(sock, (candidate_remote.socket_address(), candidate_remote.port))
+                            network_views.current(self.connection_context, candidate_local)
+                            with offer_session(context, server_hostname, cached):
+                                return await self.loop.create_connection(
+                                    lambda: transport, sock=sock,
+                                    ssl=context if candidate.protocol == "tls-tcp" else None,
+                                    server_hostname=server_hostname,
+                                )
+                        except BaseException:
+                            if transport.transport is None:
+                                sock.close()
+                            raise
+
+                    # Once asyncio accepts the fd, only its transport may close it.
+                    return await _open_asyncio_candidate(connect_scoped(), transport)
                 if candidate.protocol == "tcp":
                     entry = self._tcp_fast_open_entry()
                     if entry is not None:
@@ -2510,13 +2706,13 @@ class Connection:
                         if self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
                             raise NotImplementedError("This TCP socket does not support Fast Open")
                         transport.fast_open_unavailable = True
-                with offer_session(self.security_context, server_hostname, cached):
+                with offer_session(context, server_hostname, cached):
                     return await _open_asyncio_candidate(
                         self.loop.create_connection(
                             lambda: transport,
                             candidate_remote.socket_address(),
                             candidate_remote.port,
-                            ssl=self.security_context if candidate.protocol == "tls-tcp" else None,
+                            ssl=context if candidate.protocol == "tls-tcp" else None,
                             server_hostname=server_hostname,
                             local_addr=local_address_to_use,
                         ),
@@ -2529,38 +2725,6 @@ class Connection:
         raise RuntimeError(
             f"No backend is registered for protocol {candidate.protocol}"
         )
-
-    def _open_next_race_gate(self):
-        """Release the next scheduled candidate without waiting out its delay.
-
-        Section 4.3.2 of RFC 9623: if a child node fails to establish
-        connectivity before the delay for the next child has expired, the next
-        child is started immediately. Exactly one gate is opened per failure,
-        so the race stays staggered rather than becoming simultaneous.
-        """
-        while self._race_gates:
-            gate = self._race_gates.pop(0)
-            if not gate.done():
-                gate.set_result(None)
-                return True
-        return False
-
-    async def _attempt_candidate_after_delay(self, candidate, delay, gate=None):
-        if delay > 0:
-            if gate is None:
-                await asyncio.sleep(delay)
-            else:
-                # Start when the stagger elapses, or as soon as an earlier
-                # candidate has failed, whichever happens first.
-                try:
-                    await asyncio.wait_for(asyncio.shield(gate), delay)
-                except (asyncio.TimeoutError, TimeoutError):
-                    pass
-        if gate is not None and not gate.done():
-            gate.set_result(None)
-        if self.state is not ConnectionState.ESTABLISHING:
-            return None
-        return await self._open_candidate(candidate)
 
     async def race(self):
         self.active = True
@@ -2577,130 +2741,7 @@ class Connection:
             self._fail_initiate(error)
             return
 
-        race_started = self.loop.time()
-        resolution_tasks = {}
-        for branch_index, branch in enumerate(branches):
-            task = self.loop.create_task(
-                self._resolve_candidate_branch(branch)
-            )
-            resolution_tasks[task] = (branch_index, branch)
-        self._resolution_tasks = list(resolution_tasks)
-        pending_attempts = set()
-        all_attempts = []
-        try:
-            while (
-                (resolution_tasks or pending_attempts)
-                and self.state is ConnectionState.ESTABLISHING
-            ):
-                done, _pending = await asyncio.wait(
-                    set(resolution_tasks) | pending_attempts,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                ordered_done = sorted(
-                    done,
-                    key=lambda task: (
-                        0,
-                        resolution_tasks[task][0],
-                    )
-                    if task in resolution_tasks
-                    else (1, 0),
-                )
-                for task in ordered_done:
-                    if task in resolution_tasks:
-                        branch_index, branch = resolution_tasks.pop(task)
-                        self._resolution_tasks = list(resolution_tasks)
-                        try:
-                            candidate_set = task.result()
-                        except asyncio.CancelledError:
-                            continue
-                        except BaseException as error:
-                            self.last_error = error
-                            logger.warning(
-                                "Candidate branch %s resolution failed: %s",
-                                branch.branch_id,
-                                error,
-                            )
-                            continue
-
-                        candidate_set = order_candidates_for_racing(
-                            self,
-                            candidate_set,
-                        )
-                        if not candidate_set:
-                            continue
-                        logger.info(
-                            "Resolved candidate branch %s: %s",
-                            branch.branch_id,
-                            candidate_set,
-                        )
-                        first_delay = self._candidate_racing_delay(
-                            candidate_set[0]
-                        )
-                        target_offset = branch_index * first_delay
-                        for candidate in candidate_set:
-                            delay = max(
-                                0,
-                                race_started
-                                + target_offset
-                                - self.loop.time(),
-                            )
-                            gate = self.loop.create_future()
-                            self._race_gates.append(gate)
-                            attempt = self.loop.create_task(
-                                self._attempt_candidate_after_delay(
-                                    candidate,
-                                    delay,
-                                    gate,
-                                )
-                            )
-                            attempt._pytaps_candidate = candidate
-                            self.pending.append(attempt)
-                            attempt.add_done_callback(
-                                self._handle_attempt_done
-                            )
-                            pending_attempts.add(attempt)
-                            all_attempts.append(attempt)
-                            target_offset += self._candidate_racing_delay(
-                                candidate
-                            )
-                        continue
-
-                    pending_attempts.discard(task)
-                    if not task.cancelled():
-                        error = task.exception()
-                        if (
-                            error is not None
-                            and self.state is ConnectionState.ESTABLISHING
-                        ):
-                            self.last_error = error
-
-            if self.state is ConnectionState.ESTABLISHED:
-                for task in resolution_tasks:
-                    task.cancel()
-                for attempt in pending_attempts:
-                    attempt.cancel()
-        except asyncio.CancelledError:
-            for task in resolution_tasks:
-                task.cancel()
-            for attempt in pending_attempts:
-                attempt.cancel()
-            raise
-        finally:
-            if resolution_tasks:
-                await asyncio.gather(
-                    *resolution_tasks,
-                    return_exceptions=True,
-                )
-            self._resolution_tasks = []
-            if all_attempts:
-                await asyncio.gather(
-                    *all_attempts,
-                    return_exceptions=True,
-                )
-            for attempt in all_attempts:
-                if attempt in self.pending:
-                    self.pending.remove(attempt)
-            self._race_gates.clear()
+        await CandidateRace(self, branches).run()
 
         if self.state is not ConnectionState.ESTABLISHED:
             self._fail_initiate(
@@ -2847,6 +2888,11 @@ class Connection:
 
     def close(self):
         """Request a graceful close and return an awaitable, even after peer EOF."""
+        task = self._request_close()
+        # Timing out a Close waiter must not interrupt resource cleanup.
+        return asyncio.shield(task) if self._needs_close_cleanup() else task
+
+    def _request_close(self):
         if self._is_terminal():
             return self._close_task or self._closed_waiter
         if self._close_task is not None and not self._close_task.done():
@@ -2917,6 +2963,8 @@ class Connection:
             if self.local_endpoint is None:
                 self.local_endpoint = LocalEndpoint()
             self.local_endpoint.address = local_address
+            if self.state is ConnectionState.ESTABLISHED:
+                self._temporary_source = uses_temporary_address(self.local_endpoint, self.connection_context)
         if local_port is not None and self.local_endpoint is not None:
             self.local_endpoint.port = local_port
         if remote_address is not None:
@@ -2955,6 +3003,7 @@ class Connection:
             current_path["local"],
             current_path["remote"],
             protocol=self.protocol,
+            network_id=self._performance_network_id(),
         )
         self._report_path_change(
             previous_path,
@@ -2974,6 +3023,7 @@ class Connection:
                 reason=reason,
                 penalty=penalty,
                 lifetime=lifetime,
+                network_id=self._performance_network_id(),
             )
         self._report_soft_error(reason)
         self._refresh_reestablishment_guidance("soft_error")
@@ -2982,6 +3032,9 @@ class Connection:
     def _handle_system_policy_update(self, changes):
         if self._is_terminal() or self.local_endpoint is None:
             return
+        if self._multicast_source is not None and self.local_endpoint.network_view:
+            # Only the Listener can replace the shared membership atomically.
+            return
         interface_id = (
             self.local_endpoint.interface
             or self.connection_context.get_interface_for_address(
@@ -2989,10 +3042,23 @@ class Connection:
             )
         )
         interface_change = changes.get("interfaces", {}).get(interface_id)
-        if interface_change is None:
+        scope = self.local_endpoint._attachment
+        pvd_change = changes.get("pvds", {}).get(scope.pvd) if scope else None
+        if interface_change is None and not pvd_change:
             return
-        previous_policy = interface_change.get("previous") or {}
-        current_policy = interface_change["current"]
+        if interface_change is not None:
+            previous_policy = interface_change.get("previous") or {}
+            current_policy = interface_change["current"]
+        else:
+            previous_policy = current_policy = self.connection_context.interface_policy.get(interface_id, {})
+        if self.local_endpoint.network_view:
+            name = self.local_endpoint.network_view
+            previous_policy = network_views.policies(previous_policy).get(name, {})
+            current_policy = network_views.policies(current_policy).get(name, {"available": False})
+            if network_views.same_attachment(previous_policy, current_policy) and not pvd_change:
+                return
+            if pvd_change and pvd_change["current"].get("available") is False:
+                current_policy = {**current_policy, "available": False}
         previous_network = previous_policy.get("networkId")
         current_network = current_policy.get("networkId")
         self._record_event(
@@ -3087,6 +3153,8 @@ class Connection:
             remote_is_loopback = False
 
         for endpoint in self.connection_context.get_system_local_endpoints():
+            if endpoint._attachment != self.local_endpoint._attachment:
+                continue
             if not path_satisfies_constraints(endpoint, self.transport_properties, self.connection_context):
                 continue
             constraint = self._system_policy_endpoint_constraint(endpoint)
@@ -3419,6 +3487,7 @@ class Connection:
     def get_monitoring_snapshot(self):
         return {
             "connectionContext": self.connection_context.get_snapshot(),
+            "candidateRace": self._race_stats.copy(),
             "events": self.get_event_history(),
             "properties": self.get_properties(),
             "reestablishmentAdvice": self._reestablishment_advice,

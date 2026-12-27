@@ -238,16 +238,17 @@ async def test_two_network_dns_views_on_wire(monkeypatch):
         assert len(public.queries) == 1 and len(vpn.queries) == 3
 
 
+def change_vpn(action):
+    with open("/run/change-vpn", "w") as command:
+        print(action, file=command)
+    with open("/run/changed-vpn") as reply:
+        assert reply.readline().strip() == "ok"
+
+
 @pytest.mark.skipif(not os.getenv("PYTAPS_DNS_NEXT_FD"), reason="requires private Linux systemd-resolved and two veths")
 async def test_resolved_vpn_on_wire(monkeypatch):
     fds = [*os.environ["PYTAPS_DNS_FDS"].split(","), os.environ["PYTAPS_DNS_NEXT_FD"]]
     sockets = [socket.fromfd(int(fd), socket.AF_INET, socket.SOCK_DGRAM) for fd in fds]
-
-    def change(action):
-        with open("/run/change-vpn", "w") as command:
-            print(action, file=command)
-        with open("/run/changed-vpn") as reply:
-            assert reply.readline().strip() == "ok"
 
     async with authority(sockets[0]) as public, authority(sockets[1]) as vpn, authority(sockets[2]) as new:
         vpn.ipv4, new.ipv4 = "203.0.113.41", "203.0.113.42"
@@ -269,13 +270,23 @@ async def test_resolved_vpn_on_wire(monkeypatch):
         assert (await leaves(pre))[0].resolution_source == "cache"
         assert not public.queries and len(vpn.queries) == 1
 
+        automatic = template()
+        automatic.local_endpoint = taps.LocalEndpoint().with_address("0.0.0.0")
+        monitor = taps.SystemPolicyMonitor(automatic.connection_context, taps.ProvisioningDomainPolicyProvider())
+        await monitor.refresh()
+        detected, = await leaves(automatic)
+        assert detected.local_endpoint.network_view == "resolved:rx2"
+        assert detected.remote_address == vpn.ipv4 and not public.queries
+
         path = taps.LocalEndpoint().with_address("198.51.100.1").with_interface("rx2")
         vpn.hold = True
         vpn.arrived.clear()
         pending = asyncio.create_task(lookup(pre, path, "late.split.test", 80, "tcp", socket.AF_INET))
         try:
             await asyncio.wait_for(vpn.arrived.wait(), 5)
-            await asyncio.to_thread(change, "switch")
+            await asyncio.to_thread(change_vpn, "switch")
+            assert await monitor.refresh()
+            assert (await leaves(automatic))[0].remote_address == new.ipv4
             fresh, = await leaves(pre)
             assert fresh.remote_address == new.ipv4 and fresh.resolution_source == "dns"
             vpn.transport.sendto(*vpn.pending)
@@ -295,7 +306,9 @@ async def test_resolved_vpn_on_wire(monkeypatch):
         with pytest.raises(OSError):
             await lookup(pre, path, "timeout.split.test", 80, "tcp", socket.AF_INET)
         assert any(q[1] == "timeout.split.test." for q in new.queries)
-        await asyncio.to_thread(change, "remove")
+        await asyncio.to_thread(change_vpn, "remove")
+        await monitor.refresh()
+        assert not await leaves(automatic)
         assert not await leaves(pre)  # even a still-valid cached VPN answer is forbidden
         assert not public.queries
         print("Resolved DNS: split views, same-interface change, late reply, timeout and removal; public fallback queries=0")

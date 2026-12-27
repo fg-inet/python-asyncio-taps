@@ -2,6 +2,7 @@ import math
 from enum import Enum
 
 from . import tcp_fastopen
+from .path_types import InterfaceType, PvDType, validate_selector
 
 
 class PreferenceLevel(Enum):
@@ -641,7 +642,7 @@ class TransportProperties:
                 raise ValueError(f"{prop} must be a set of (Preference, value) pairs")
             normalized = set()
             for preference, identifier in value:
-                normalized.add((_normalize_preference(preference), identifier))
+                normalized.add((_normalize_preference(preference), validate_selector(prop, identifier)))
             return normalized
         if prop == "multipath":
             return _normalize_multipath(value)
@@ -864,17 +865,25 @@ class TransportProperties:
 
     def add_interface_preference(self, interface_id, preference):
         self.selection_properties["interface"].add(
-            (_normalize_preference(preference), interface_id)
+            (_normalize_preference(preference), validate_selector("interface", interface_id))
         )
         self.explicit_selection_properties.add("interface")
         return self
 
+    def add_interface_type_preference(self, interface_type, preference):
+        """Select an interface category without matching an interface name."""
+        return self.add_interface_preference(InterfaceType(interface_type), preference)
+
     def add_pvd_preference(self, pvd_id, preference):
         self.selection_properties["pvd"].add(
-            (_normalize_preference(preference), pvd_id)
+            (_normalize_preference(preference), validate_selector("pvd", pvd_id))
         )
         self.explicit_selection_properties.add("pvd")
         return self
+
+    def add_pvd_type_preference(self, pvd_type, preference):
+        """Select a provisioning service category or explicit metering state."""
+        return self.add_pvd_preference(PvDType(pvd_type), preference)
 
     def apply_profile(self, profile_name):
         normalized = profile_name.replace("_", "-").lower()

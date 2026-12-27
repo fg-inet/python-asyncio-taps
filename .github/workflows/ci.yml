@@ -77,7 +77,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'
-      - run: python -m pip install -e '.[test,quic]'
+      - run: python -m pip install -e '.[test,quic,system-policy]'
+      - name: Verify native provisioning domain discovery
+        run: python -m pytest -q -W error tests/test_pvd.py tests/test_router_advertisement.py tests/test_dhcp.py tests/test_pvd_https.py
+      - name: Verify Router Advertisements on a disposable Darwin tunnel
+        run: sh tests/interop/darwin_ra.sh "$(command -v python)"
       - name: Verify IPv4 and IPv6 QUIC DSCP and fragmentation controls
         run: python -m pytest -q -W error tests/test_quic_dscp.py tests/test_quic_fragmentation.py tests/test_quic_path_mtu.py -k 'not capture'
       - name: Verify directional UDP and QUIC message limits
@@ -90,6 +94,12 @@ jobs:
         run: python -m pytest -q -W error tests/test_tls_sessions.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
+      - name: Verify incremental dual-stack DNS and bounded candidate racing
+        run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
+      - name: Verify IPv4 and IPv6 listener bindings and admission across PvDs
+        run: python -m pytest -q -W error tests/test_listener_views.py
+      - name: Verify strict DoT and DoH and plaintext fallback isolation
+        run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver
         shell: bash
         run: |
@@ -183,6 +193,40 @@ jobs:
             tail -20 "$log" | tr '\n' '|' | sed 's/^/::error title=Stream send diagnostics::/'
             exit "$status"
           fi
+
+      - name: Verify Router Advertisements and DNS source isolation on a private IPv6 link
+        if: matrix.python-version == '3.14'
+        run: timeout 60s sh tests/interop/linux_ra.sh "$(command -v python)"
+
+      - name: Verify provisioning domains with a private NetworkManager bus
+        if: matrix.python-version == '3.11'
+        run: |
+          python -m pip install dbus-next
+          timeout 60s sh tests/interop/linux_pvd.sh "$(command -v python)"
+
+      - name: Verify split DNS and data routing on one interface
+        if: matrix.python-version == '3.14'
+        run: timeout 90s sh tests/interop/linux_network_views.sh "$(command -v python)"
+
+      - name: Verify overlapping PvD listener addresses on two isolated links
+        if: matrix.python-version == '3.14'
+        run: timeout 60s sh tests/interop/linux_listener_views.sh "$(command -v python)"
+
+      - name: Verify native temporary IPv6 sources on a private link
+        if: matrix.python-version == '3.14'
+        run: timeout 60s sh tests/interop/linux_temporary_ipv6.sh "$(command -v python)"
+
+      - name: Verify IPv6-only paths through an isolated NAT64 translator
+        if: matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/nat64"
+          pushd "$RUNNER_TEMP/nat64"
+          sudo apt-get update -qq
+          apt-get download tayga
+          dpkg-deb -x tayga_*.deb .
+          popd
+          timeout 100s sh tests/interop/linux_nat64.sh "$(command -v python)" "$RUNNER_TEMP/nat64/usr/sbin/tayga"
 
       - name: Verify wildcard UDP and scoped DNS across two veth links
         if: matrix.python-version == '3.14'

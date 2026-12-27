@@ -81,7 +81,7 @@ python -m pip install -e '.[multicast]'
 That multicast extra now includes both:
 
 - `mcrx-core-py` for multicast receive support
-- `mctx-core-py` for multicast sender tooling and examples
+- `mctx-core-py` for multicast sending
 
 For QUIC support, install the optional QUIC extra:
 
@@ -225,6 +225,69 @@ For TCP, Linux CI measures two independent sockets at one 8 Mbit/s bottleneck
 with equal paths, added RTT on either member, and packet loss on either
 member. See the [measured shares and reproduction command](docs/source/deployment-validation.rst#tcp-contention-controlled-results).
 
+## Multicast Rendezvous
+
+For any-source multicast (ASM), `rendezvous()` returns a send-only Connection
+and a live Listener without waiting for a publisher. This IPv4 example uses
+loopback and permits unchecked reception because some native IPv4 receivers
+cannot enforce checksum coverage:
+
+~~~python
+group, port = "239.255.42.19", 5000
+local = taps.LocalEndpoint().with_any_source_multicast_group_ip(group).with_port(port)
+remote = taps.RemoteEndpoint().with_multicast_group_ip(group).with_port(port)
+pre = taps.Preconnection(
+    local_endpoint=local.with_address("127.0.0.1"),
+    remote_endpoint=remote.with_hop_limit(0),
+    transport_properties=taps.TransportProperties().unreliable_datagram().allow_unchecked_receive(),
+    security_parameters=taps.SecurityParameters.disabled(),
+)
+sender, listener = await pre.rendezvous(timeout=3)
+try:
+    await sender.send(b"hello multicast")
+    source = await listener.accept(timeout=3)
+    try:
+        print((await source.receive(timeout=3)).data)
+    finally:
+        await source.close_group()
+finally:
+    await listener.stop()
+    await sender.close()
+~~~
+
+Each publisher address and port gets a separate receive-only Connection in
+one group per Listener. Changes to `maxRecvRate` apply to all members, but
+each has its own delivery budget. Closing the group does not stop the Listener
+or close the sender. For source-specific multicast (SSM), use `listen()`;
+an SSM Local Endpoint is invalid for `rendezvous()`.
+
+Use `copy = await source.clone()` to receive future datagrams from the same
+publisher on an independent queue. Clones reuse the membership and do not
+replay the datagram that created the original Connection. Stopping the
+Listener prevents new publishers; close the accepted group as well to
+release the membership. Try `--clone` on the multicast receiver example.
+
+Multicast senders support all six capacity profiles when the publication
+exposes a Unix socket descriptor. Set `connCapacityProfile` for the default
+or `msgCapacityProfile` on a Message Context for one send. Both preserve the
+socket's ECN bits. Marking is advisory: if unavailable, `propertyEffects`
+reports `unsupported` and sends still work.
+
+On both ASM and SSM receivers, `message.get("ecn")` returns the incoming
+datagram's two ECN bits when available. Check `is None` for missing metadata:
+`0` is a reported Not-ECT codepoint.
+
+With kernel timestamps and packet information, sustained multicast arrivals
+also populate `maxRecvThroughputBps` in the Connection Context's performance
+cache, separately by publisher address and port, group address and receiving
+network. This measures received UDP payload, not available bandwidth.
+
+For one unfragmented multicast datagram, set `noFragmentation` or
+`noSegmentation` on its Message Context. Unlike a DSCP preference, a
+missing fragmentation control results in a `SendError`. The multicast
+`singularTransmissionMsgMaxLen` estimate uses the sending interface MTU
+when known, includes framing bytes and is not a group-wide path guarantee.
+
 ## NAT Binding Discovery (STUN)
 
 Section 7.3 of RFC 9622 uses the Resolve action to discover NAT bindings so a
@@ -333,29 +396,77 @@ No available protocol satisfies the Transport Properties for initiate:
 no single available protocol satisfies prohibit congestionControl, require reliability
 ~~~
 
+## Network views
+
+One interface can carry several [network views](docs/source/api.rst#network-views).
+Supply them explicitly or use [native provisioning domain discovery](docs/source/api.rst#discovering-network-views)
+with NetworkManager, systemd-resolved or macOS SystemConfiguration.
+The optional [Router Advertisement provider](docs/source/api.rst#router-advertisements)
+also discovers explicit RFC 8801 PvDs on selected IPv6 links. It can
+[associate DHCPv4 and DHCPv6 leases](docs/source/api.rst#dhcp-association)
+from NetworkManager, macOS SystemConfiguration or a trusted lease feed.
+Enable [PvD Additional Information](docs/source/api.rst#pvd-additional-information)
+with `additional_information=True` to retrieve authenticated HTTPS metadata
+on the advertising PvD. Discovery is off by default.
+Use split DNS or require a particular provisioning domain for outbound TCP,
+TLS/TCP and QUIC. [Interface and PvD types](docs/source/api.rst#interface-and-pvd-types)
+let applications prefer Wi-Fi or require a VPN without naming a device.
+Views keep separate DNS answers and session caches even
+when their IP addresses overlap. Distinct forwarding paths require OS routing
+policy; PyTAPS does not install routes.
+[PvD-aware listeners](docs/source/api.rst#listening-on-network-views)
+scope TCP, TLS/TCP, UDP and QUIC bindings and peer DNS filters to each
+eligible view. Inspect `boundLocalEndpoints` for the actual per-view ports.
+
+## Strict DNS over TLS and HTTPS
+
+On Linux and macOS, an interface or provisioning domain can specify
+`dnsServers` entries such as
+`{"address": "10.8.0.53", "transport": "tls", "serverName": "resolver.office.example"}`.
+For DNS over HTTPS use `"transport": "https"` instead. It defaults to
+port 443 and `/dns-query`, with POST over HTTP/2 or HTTPS using HTTP/1.1.
+PyTAPS authenticates the resolver before sending DNS messages and never retries
+a strict query in plaintext. Require the VPN interface or provisioning domain
+to exclude other paths. See the [DoT](docs/source/api.rst#strict-dns-over-tls)
+and [DoH](docs/source/api.rst#strict-dns-over-https) examples for private CAs,
+cache behavior and platform limits.
+
+## Local DNS-SD
+
+Use `RemoteEndpoint().with_dns_sd("_chat._tcp").with_interface("en0")`
+to discover a local service on a specific link on macOS or Linux.
+`pre.browse()` yields additions, updates and removals. `await pre.resolve()`
+returns a snapshot; `await pre.initiate()` races the advertised endpoints.
+Use your own interface name and specify the expected peer name separately
+for TLS/TCP or QUIC. See [local service discovery](docs/source/api.rst#local-service-discovery)
+for VPN scoping, lifetime and cancellation.
+
 ## Candidate Racing
 
 Section 4.3.2 of RFC 9623 points at the Happy Eyeballs algorithm of
 [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305.html) for racing between IP
-addresses, so PyTAPS follows it in two respects:
+addresses. PyTAPS uses the following rules:
 
-- **Interleaved address families** (RFC 8305 Section 4). Resolved addresses are
-  ranked by System Policy and family preference, then the two families are
-  interleaved, so a long run of one family cannot stall establishment when
-  connectivity over that family is impaired. The "First Address Family Count" —
-  how many contiguous addresses of the leading family are attempted before
-  alternating — defaults to 1 and is a parameter of `order_remote_addresses`.
-- **Bounded staggered delays** (RFC 8305 Section 5). Racing is staggered, never
-  simultaneous. The Connection Attempt Delay defaults to 250 ms and is scaled by
-  cached path history, bounded to 100 ms at the low end and 2 s at the high end
-  — the recommended minimum and maximum. Because the delay is computed from
-  history, the bound matters: an attempt must never start within 10 ms of the
-  previous one.
-- **Failure accelerates the next candidate** (RFC 9623 Section 4.3.2). A child
-  that fails before the next child's delay has expired releases that child
-  immediately, so a dead address costs a round trip rather than a full stagger.
-  Exactly one waiting candidate is released per failure, which keeps the race
-  staggered instead of collapsing it into simultaneous racing.
+- **Incremental DNS** (RFC 8305 Section 3). On a dual-stack path, `Initiate`
+  and `InitiateWithSend` request AAAA and A independently. IPv6 can go first
+  immediately. IPv4 waits up to 50 ms for an outstanding AAAA answer, not the
+  full DNS timeout. System Policy can reverse the preferred family.
+- **Late arrivals** (RFC 8305 Sections 4 and 6). When both families have
+  untried addresses, alternate between them. A late reply can take the next
+  slot without restarting an active handshake or bypassing SRV, SVCB or
+  HTTPS priority. `Resolve` still collects results from both families.
+- **IPv6-only paths** (RFC 8305 Section 7). With scoped DNS, PyTAPS
+  discovers Pref64 for IPv4 literals and can synthesize IPv6 destinations
+  when AAAA answers are missing or unusable. TCP, TLS/TCP and QUIC try
+  native IPv6 or DNS64 answers first. See [NAT64 and DNS64](docs/source/api.rst#nat64-and-dns64).
+- **Stagger and failover** (RFC 8305 Section 5, RFC 9623 Section 4.3.2).
+  The normal delay between address attempts defaults to 250 ms and varies
+  with path history between 100 ms and 2 s. A failure can advance one waiting
+  attempt, subject to a 10 ms minimum within an address race.
+- **Bounded work** (RFC 9623 Section 12.2). Each race admits up to 256
+  candidates with at most eight active lookups and four connection attempts.
+  Stalled work times out and releases its slot. See the [limits and monitoring
+  fields](docs/source/api.rst#candidate-limits) for what happens to large answers.
 
 ## QUIC Client Socket Binding
 

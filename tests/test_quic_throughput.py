@@ -111,9 +111,9 @@ def test_datagram_accounting_follows_packet_outcomes_not_queue_admission():
         encoded.append(bytes(data))
         return True
 
-    provider = SimpleNamespace(_write_datagram_frame=write)
+    provider = SimpleNamespace(_write_datagram_frame=write, _loss=SimpleNamespace(on_ack_received=lambda **kw: None))
     delivery = DatagramDelivery(provider)
-    packet = SimpleNamespace(packet_type=QuicPacketType.ZERO_RTT, delivery_handlers=[])
+    packet = SimpleNamespace(packet_type=QuicPacketType.ZERO_RTT, packet_number=1, delivery_handlers=[])
     builder = SimpleNamespace(room=True, _packet=packet)
     assert provider._write_datagram_frame(builder, b"early", 0x31)
     assert not packet.delivery_handlers
@@ -140,6 +140,50 @@ def test_datagram_accounting_follows_packet_outcomes_not_queue_admission():
         "packetizedFrames": 4, "packetizedBytes": 18, "ackedFrames": 3,
         "ackedBytes": 14, "declaredLostFrames": 1, "declaredLostBytes": 4,
     }
+
+
+def test_late_datagram_acks_are_bounded_idempotent_and_epoch_scoped():
+    pytest.importorskip("aioquic")
+    from aioquic.quic.packet import QuicPacketType
+    from aioquic.quic.packet_builder import QuicDeliveryState
+    from aioquic.quic.rangeset import RangeSet
+    from aioquic.tls import Epoch
+    from pytaps.quic_datagram_metrics import DatagramDelivery
+
+    space = object()
+    recovery_calls = []
+    provider = SimpleNamespace(
+        _spaces={Epoch.ONE_RTT: space},
+        _loss=SimpleNamespace(on_ack_received=lambda **kw: recovery_calls.append(kw)),
+        _write_datagram_frame=lambda *args: True,
+    )
+    delivery = DatagramDelivery(provider)
+    delivery.MAX_RECENT_LOSSES = 4
+
+    def lose(number, *payloads):
+        packet = SimpleNamespace(packet_number=number, packet_type=QuicPacketType.ONE_RTT, delivery_handlers=[])
+        for data in payloads:
+            provider._write_datagram_frame(SimpleNamespace(_packet=packet), data, 0x31)
+        for handler, args in packet.delivery_handlers:
+            handler(QuicDeliveryState.LOST, *args)
+
+    lose(1, b"x")
+    lose(10, delivery.eligible_payload(b"old"))
+    delivery.new_epoch()
+    lose(15, delivery.eligible_payload(b"fresh"), b"capped")
+    lose(12, delivery.eligible_payload(b"lost"))
+    assert len(delivery._recent_losses) == 4
+    ranges = RangeSet([range(1, 11), range(15, 2**40)])
+    provider._loss.on_ack_received(space=object(), ack_rangeset=ranges)
+    assert delivery.lost_frames == 5  # same packet numbers, different packet number space
+    for _ in range(2):
+        provider._loss.on_ack_received(space=space, ack_rangeset=ranges)
+        assert delivery.eligible_acked_bytes == 5
+        assert delivery.snapshot() == {
+            "packetizedFrames": 5, "packetizedBytes": 19, "ackedFrames": 3,
+            "ackedBytes": 14, "declaredLostFrames": 2, "declaredLostBytes": 5,
+        }
+    assert len(recovery_calls) == 3
 
 
 @pytest.mark.asyncio

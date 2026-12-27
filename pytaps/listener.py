@@ -8,9 +8,10 @@ try:
 except ImportError:
     netifaces = None
 
-from . import transports as transport_impl
+from . import network_views, transports as transport_impl
 from .connection import Connection
 from .endpoint import RemoteEndpoint
+from .listener_views import ListenerViews, multicast_membership
 from .rendezvous_checks import peer_checks
 from .resolver import endpoint_addresses as resolve_addresses
 from .multicast import (
@@ -45,6 +46,64 @@ def _require_netifaces():
         raise ImportError(
             "Interface-constrained listeners require the 'netifaces' package."
         )
+
+
+class _MulticastSource:
+    """Fan one publisher's live datagrams out to independent receive queues."""
+
+    def __init__(self, listener, key, mode, membership):
+        self.listener = listener
+        self.key = key
+        self.membership = membership
+        self.checksum_mode = mode
+        self.members = {}
+
+    def attach(self, connection):
+        transport = UdpTransport(connection, connection.local_endpoint, connection.remote_endpoint)
+        transport.checksum_mode = self.checksum_mode
+        self.members[connection] = transport
+        connection._multicast_source = self
+        return transport
+
+    def detach(self, connection):
+        primary = next(iter(self.members)) is connection
+        transport = self.members.pop(connection)
+        connection._multicast_source = None
+        if connection in self.listener._accepted_connections:
+            self.listener._accepted_connections.remove(connection)
+        if not self.members:
+            self.listener._forget_multicast_source(self)
+        elif primary:
+            # Keep the in-progress measurement across a change of receiver.
+            next(iter(self.members.values()))._take_over_ingress(transport)
+
+    def migrate(self, membership, local):
+        if self.membership != membership:
+            del self.listener._multicast_sources[self.key]
+            self.membership = membership
+            self.key = (membership, *self.key[1:])
+            self.listener._multicast_sources[self.key] = self
+        for connection, transport in self.members.items():
+            previous = connection.local_endpoint
+            if previous._attachment == local._attachment and previous.address == local.address:
+                continue
+            connection.local_endpoint = local.clone()
+            connection.local_endpoints = [connection.local_endpoint]
+            network_views.pin(connection.remote_endpoint, local)
+            connection.remote_endpoints = [connection.remote_endpoint]
+            transport.local_endpoint = connection.local_endpoint
+            transport.remote_endpoint = connection.remote_endpoint
+            transport._reset_ingress()
+            connection.note_path_change(local_address=local.address, local_port=local.port)
+            connection._record_event("multicast_subscription_migrated", interface=local.interface,
+                                     networkView=local.network_view, networkId=local._attachment.network)
+
+    def datagram_received(self, data, addr, *, ecn, arrival, ingress_path):
+        # Observe ingress exactly once, before queue limits or Framer work.
+        primary, *clones = self.members.values()
+        primary.datagram_received(data, addr, ecn=ecn, arrival=arrival, ingress_path=ingress_path)
+        for clone in clones:
+            clone._deliver_datagram(data, addr, ecn)
 
 
 class Listener:
@@ -82,7 +141,10 @@ class Listener:
         self.connection_context = self.preconnection.connection_context
         self.loop = self.preconnection.loop
         self.framers = tuple(self.preconnection.framers)
-        self.active_ports = {}
+        self._multicast_sources = {}
+        self._draining_multicast = []
+        self._multicast_stopping = False
+        self._multicast_groups = {}
         self._multicast_source_opens = set()
         self.protocol = None
         self.quic_association = None
@@ -102,6 +164,7 @@ class Listener:
         self._join_ctx = None
         self._draining_quic_bindings = {}
         self._binding_ports = {}
+        self._views = ListenerViews(self)
         self._protocol_candidates = []
         self._system_policy_paths = []
         self._policy_reconcile_requested = False
@@ -233,7 +296,7 @@ class Listener:
                 waiter.set_exception(ConnectionAbortedError("Listener stopped"))
         self._connection_waiters.clear()
         if self.connection_received is None:
-            for unclaimed in self._accepted_connections:
+            for unclaimed in list(self._accepted_connections):
                 unclaimed.abort("Listener stopped before accept")
         self._accepted_connections.clear()
 
@@ -279,14 +342,24 @@ class Listener:
             return str(first).casefold() == str(second).casefold()
 
     def _connection_matches_remote_constraints(self, connection):
+        local = connection.local_endpoint
+        if self._views.enabled and local:
+            for record in self._binding_records:
+                if ("peers" in record and self._endpoint_key(record["endpoint"]) == self._endpoint_key(local)
+                        and (not local.is_multicast or
+                             record.get("membership") == connection._multicast_source.membership)):
+                    return self._views.admits(record, connection)
+            return False
         return self._matches_remote(connection.remote_endpoint, connection.protocol)
 
-    def _matches_remote(self, remote, protocol, *, strict_port=False):
-        if not self._resolved_remote_constraints:
+    def _matches_remote(self, remote, protocol, *, strict_port=False, constraints=None):
+        if constraints is None:
+            constraints = self._resolved_remote_constraints
+        if not constraints:
             return True
         if remote is None:
             return False
-        for constraint in self._resolved_remote_constraints:
+        for constraint in constraints:
             if (
                 constraint.protocol is not None
                 and constraint.protocol != protocol
@@ -313,8 +386,12 @@ class Listener:
         if connection._ready_waiter.done():
             connection._ready_waiter.exception()
 
-    def _new_connection(self, *, connection_context=None):
+    def _new_connection(self, *, connection_context=None, multicast_source=None, multicast_local=None):
         template = self.preconnection.clone()
+        if multicast_source is not None:
+            template.local_endpoint = multicast_local or self.local_endpoint
+            template.remote_endpoint = multicast_source
+            template._rendezvous_mode = False
         if connection_context is not None:
             template.connection_context = connection_context
         elif self.transport_properties.get("isolateSession"):
@@ -323,7 +400,9 @@ class Listener:
         return Connection(template)
 
     def _deliver_connection(self, connection):
-        if self.state is not ConnectionState.ESTABLISHED:
+        if self.state is not ConnectionState.ESTABLISHED or (
+            self._multicast_stopping and connection._multicast_source is not None
+        ):
             self._reject_connection(connection, "Listener is not accepting connections")
             return False
         if not path_satisfies_constraints(
@@ -344,14 +423,20 @@ class Listener:
             )
             return False
 
+        if connection.protocol == "udp" and connection.local_endpoint and connection.local_endpoint.is_multicast:
+            # Only admitted, fully initialized sources take a peer slot.
+            membership = connection._multicast_source.membership
+            group = self._multicast_groups.get(membership, connection.connection_group)
+            try:
+                group.add_connection(connection, from_peer=True)
+            except (RuntimeError, ValueError) as error:
+                self._reject_connection(connection, str(error))
+                return False
+            self._multicast_groups[membership] = group
+        network_views.pin(connection.remote_endpoint, connection.local_endpoint)
         connection._mark_passive_ready()
         if self._new_connection_limit != float("inf"):
             self._new_connection_limit -= 1
-        if not self.preconnection._rendezvous_mode:
-            self._record_event(
-                "connection_received",
-                remote_endpoint=connection.remote_endpoint,
-            )
         while self._connection_waiters:
             waiter = self._connection_waiters.pop(0)
             if not waiter.done():
@@ -360,8 +445,19 @@ class Listener:
         else:
             self._accepted_connections.append(connection)
         if not self.preconnection._rendezvous_mode:
-            schedule_callback(self.loop, self.connection_received, (connection,))
+            self._notify_connection_received(connection)
         return True
+
+    def _notify_connection_received(self, connection):
+        self._record_event("connection_received", remote_endpoint=connection.remote_endpoint)
+        schedule_callback(self.loop, self.connection_received, (connection,))
+
+    def _finish_multicast_rendezvous(self):
+        self.preconnection._rendezvous_mode = False
+        self.connection_received = self.preconnection.connection_received
+        self.stopped = self.preconnection.stopped
+        for connection in list(self._accepted_connections):
+            self._notify_connection_received(connection)
 
     def get_properties(self):
         return {
@@ -399,6 +495,9 @@ class Listener:
                 "drainingLocalEndpoints": [
                     endpoint.clone()
                     for endpoint in self._draining_quic_bindings.values()
+                ] + [
+                    record["endpoint"].clone() for record in self._views.draining.values()
+                    if record["kind"] == "datagram"
                 ],
                 "multicastSubscriptions": [
                     {
@@ -406,6 +505,10 @@ class Listener:
                         "source": record["endpoint"].multicast_source,
                         "port": record["endpoint"].port,
                         "interface": record.get("multicastInterface"),
+                        **({"networkView": record["endpoint"].network_view,
+                            "device": record["endpoint"].interface,
+                            "pvdId": record["endpoint"]._attachment.pvd}
+                           if record["endpoint"].network_view else {}),
                     }
                     for record in self._binding_records
                     if record["kind"] == "multicast"
@@ -514,6 +617,67 @@ class Listener:
             await asyncio.wait_for(waiter, timeout)
         return self
 
+    @property
+    def active_ports(self):
+        """One representative Connection per multicast publisher, not per clone."""
+        return {key: next(iter(source.members)) for key, source in self._multicast_sources.items()}
+
+    def _forget_multicast_source(self, source):
+        del self._multicast_sources[source.key]
+        if not any(other.membership == source.membership for other in self._multicast_sources.values()):
+            self._multicast_groups.pop(source.membership, None)
+            for record in self._draining_multicast.copy():
+                if record.get("membership") != source.membership:
+                    continue
+                self._draining_multicast.remove(record)
+                try:
+                    leave_subscription(record["resource"])
+                except Exception:
+                    # A binding error must not strand the last Connection in
+                    # Closing or prevent cleanup of other memberships.
+                    logger.exception("Could not release draining multicast subscription")
+
+    def _multicast_source(self, remote_key, subscription=None):
+        address, port = remote_key
+        membership = None
+        key = remote_key
+        if self._views.enabled:
+            # The exact endpoint is a one-join token. A delayed callback from
+            # an old socket must not be attributed to its replacement.
+            record = next((r for r in (*self._binding_records, *self._draining_multicast)
+                           if r["endpoint"] is subscription and "membership" in r), None)
+            if (not record or record["resource"].get("closed") or not self._views.eligible(subscription)
+                    or subscription.multicast_source not in (None, address)
+                    or not self._views.admits_peer(record, RemoteEndpoint().with_address(address).with_port(port))):
+                return None
+            membership = record["membership"]
+            key = membership, address, port
+        if key in self._multicast_sources:
+            return self._multicast_sources[key]
+        if self._multicast_stopping or self.state is not ConnectionState.ESTABLISHED:
+            return None
+
+        mode = checksum_mode(address, self.transport_properties, native_multicast=True, listener=True)
+        remote = RemoteEndpoint().with_address(address).with_port(port)
+        group = self._multicast_groups.get(membership)
+        connection = self._new_connection(
+            connection_context=group.connection_context if group else None,
+            multicast_source=remote,
+            multicast_local=subscription,
+        )
+        source = _MulticastSource(self, key, mode, membership)
+        try:
+            transport = source.attach(connection)
+            self._multicast_sources[key] = source
+            if transport.framer_stack is not None:
+                self._start_multicast_source(transport)
+            elif not transport.finish_passive_open(self):
+                return None
+            return source if source.members else None
+        except Exception as error:
+            connection._report_connection_error(error)
+            raise
+
     def _start_multicast_source(self, transport):
         async def open_source():
             try:
@@ -540,6 +704,7 @@ class Listener:
         ):
             return self
 
+        self._multicast_stopping = True
         current_task = current_task_or_none()
         if (
             self.listen_task is not None
@@ -572,6 +737,10 @@ class Listener:
             for task in opening:
                 task.cancel()
             await asyncio.gather(*opening, return_exceptions=True)
+            # A task cancelled before its first turn cannot run open_source's cleanup.
+            for connection in list(self.active_ports.values()):
+                if not connection.active and connection.state is ConnectionState.ESTABLISHING:
+                    connection.abort("Listener stopped before multicast source opened")
         was_closed = self.state is ConnectionState.CLOSED
         if not was_closed:
             self._mark_stopped()
@@ -582,6 +751,7 @@ class Listener:
     def _endpoint_key(endpoint):
         return (
             endpoint.interface,
+            endpoint._attachment,
             endpoint.effective_address(),
             endpoint.port,
             endpoint.protocol,
@@ -591,12 +761,20 @@ class Listener:
     def _endpoint_summary(endpoint):
         return {
             "interface": endpoint.interface,
+            "networkView": endpoint.network_view,
             "address": endpoint.effective_address(),
             "port": endpoint.port,
             "protocol": endpoint.protocol,
         }
 
     def _matching_system_paths(self):
+        if self._views.enabled:
+            paths = []
+            for index, local in self._views.candidates():
+                key = (index, local.protocol, local.interface, local.network_view)
+                local.port = self._views.ports.get(key, local.effective_port(local.protocol))
+                paths.append(local)
+            return paths
         system_endpoints = self.connection_context.get_system_local_endpoints()
         paths = []
         protocols = self._protocol_candidates or (
@@ -677,6 +855,7 @@ class Listener:
     def _handle_system_policy_update(self, changes):
         if self.state is ConnectionState.CLOSED:
             return
+        self._views.update()
         for interface, change in changes.get("interfaces", {}).items():
             previous = change.get("previous")
             current = change.get("current") or {}
@@ -712,6 +891,8 @@ class Listener:
                 interfaces=sorted(affected_interfaces),
             )
         if self.state is not ConnectionState.ESTABLISHED:
+            if self._views.enabled:
+                self._policy_reconcile_requested = True
             return
         if not changes.get("interfaces") and not changes.get("pvds"):
             return
@@ -995,6 +1176,10 @@ class Listener:
         )
 
     async def _reconcile_interface_bindings(self):
+        if self._views.enabled:
+            await self._views.reconcile()
+            self._refresh_system_policy_paths(record=False)
+            return
         for template_index, template in enumerate(self.local_endpoints):
             if template.host_name is not None or template.is_multicast:
                 continue
@@ -1066,6 +1251,8 @@ class Listener:
         self._refresh_system_policy_paths(record=False)
 
     async def _reconcile_multicast_bindings(self):
+        if self._views.enabled:
+            return
         if "udp" not in self._protocol_candidates:
             return
         processed_refreshes = set()
@@ -1160,9 +1347,17 @@ class Listener:
             else:
                 self._draining_quic_bindings.pop(resource, None)
         elif kind == "multicast":
-            leave_subscription(resource)
+            if self._multicast_stopping and any(
+                source.membership == record.get("membership") for source in self._multicast_sources.values()
+            ):
+                # Stop admission, not traffic for already accepted publishers.
+                self._draining_multicast.append(record)
+            else:
+                leave_subscription(resource)
         if record in self._binding_records:
             self._binding_records.remove(record)
+        if "peers" in record:
+            self._views.retire(record)
         if kind == "multicast" and self._join_ctx is resource:
             self._join_ctx = next(
                 (
@@ -1184,6 +1379,7 @@ class Listener:
 
     def _quic_listener_drain_completed(self, association):
         self._draining_quic_bindings.pop(association, None)
+        self._views.released(association)
 
     @staticmethod
     async def _wait_for_server_close(server):
@@ -1252,7 +1448,7 @@ class Listener:
     ):
         record = {
             "protocol": protocol,
-            "endpoint": local_endpoint.clone(),
+            "endpoint": local_endpoint if "peers" in metadata else local_endpoint.clone(),
             "resource": resource,
             "kind": kind,
             "templateIndex": template_index,
@@ -1266,6 +1462,7 @@ class Listener:
         local_endpoint,
         *,
         template_index,
+        peers=None,
     ):
         if not path_satisfies_constraints(
             local_endpoint, self.transport_properties, self.connection_context
@@ -1273,14 +1470,14 @@ class Listener:
             return False
         local_endpoint.protocol = protocol
         port_key = (template_index, protocol)
-        selected_port = self._binding_ports.get(port_key)
+        selected_port = local_endpoint.port if peers is not None else self._binding_ports.get(port_key)
         if selected_port is None:
             selected_port = local_endpoint.effective_port(protocol)
         local_endpoint.port = 0 if selected_port is None else selected_port
         ephemeral_port = local_endpoint.port == 0
         resource = None
         kind = None
-        binding_metadata = {}
+        binding_metadata = {} if peers is None else {"peers": peers}
 
         if protocol == "udp":
             self.protocol = "udp"
@@ -1318,6 +1515,8 @@ class Listener:
                     interface=local_endpoint.address,
                 )
                 kind = "multicast"
+                if peers is not None:
+                    binding_metadata["membership"] = multicast_membership(template_index, local_endpoint)
                 binding_metadata["multicastInterface"] = resource[
                     "interface"
                 ]
@@ -1327,6 +1526,8 @@ class Listener:
                 binding = self._rendezvous_udp_bindings.get(template_index)
                 mode = checksum_mode(local_endpoint.address, self.transport_properties, listener=True)
                 handler = DatagramHandler(self, local_endpoint, binding=binding)
+                if peers is not None:
+                    handler.local_endpoint = local_endpoint
                 if binding is not None:
                     if mode == "kernel-filter" and binding.checksum_mode != mode:
                         raise ValueError("STUN socket may already contain unchecked IPv4 UDP datagrams")
@@ -1345,6 +1546,7 @@ class Listener:
                     resource, _ = await open_udp_endpoint(
                         self.loop, lambda: handler, mode,
                         local_addr=(local_endpoint.socket_address(), local_endpoint.port),
+                        attachment=local_endpoint._attachment,
                     )
                 self._datagram_transports.append(resource)
                 binding_metadata["handler"] = handler
@@ -1370,24 +1572,22 @@ class Listener:
             )
             fast_open = (protocol == "tcp" and not self.framers
                          and get_protocol_capabilities("tcp", self.transport_properties)["zeroRttMsg"])
-            resource = await self.loop.create_server(
-                lambda protocol_name=protocol, endpoint=local_endpoint: (
-                    StreamHandler(
-                        self,
-                        protocol_name,
-                        endpoint,
-                        fast_open=fast_open,
-                    )
-                ),
-                local_endpoint.socket_address(),
-                local_endpoint.port,
-                start_serving=not fast_open,
-                ssl=(
-                    self.security_context
-                    if protocol == "tls-tcp"
-                    else None
-                ),
-            )
+            ssl_context = self.security_context if protocol == "tls-tcp" else None
+            sock = None
+            if local_endpoint._attachment:
+                if ssl_context is not None:
+                    ssl_context = self.preconnection._build_security_context(is_listener=True)
+                sock = network_views.listener_socket(local_endpoint, socket.SOCK_STREAM)
+            try:
+                addr = () if sock else (local_endpoint.socket_address(), local_endpoint.port)
+                resource = await self.loop.create_server(
+                    lambda: StreamHandler(self, protocol, local_endpoint, fast_open=fast_open),
+                    *addr, sock=sock, start_serving=not fast_open, ssl=ssl_context,
+                )
+            except BaseException:
+                if sock:
+                    sock.close()
+                raise
             if fast_open:
                 try:
                     for sock in resource.sockets:
@@ -1466,6 +1666,25 @@ class Listener:
             available_protocols=self.preconnection._available_protocols(listener=True),
         )
         self._protocol_candidates = list(protocol_candidates)
+
+        if self._views.enabled:
+            try:
+                while True:
+                    self._policy_reconcile_requested = False
+                    await self._views.reconcile()
+                    if not self._policy_reconcile_requested:
+                        break
+            except Exception as err:
+                self.last_error = err
+            if not self._binding_records:
+                self._fail_listen(self.last_error or OSError("No eligible network view for Listener"))
+                return
+            self._refresh_system_policy_paths(record=False)
+            self._mark_listening()
+            if self.last_error is not None:
+                self._policy_reconcile_last_error = self.last_error
+                self._schedule_policy_reconcile_retry(POLICY_RECONCILE_RETRY_BASE_DELAY)
+            return
 
         try:
             await self._resolve_remote_constraints()
@@ -1726,6 +1945,8 @@ class DatagramHandler(asyncio.DatagramProtocol):
         if self._stop_metadata_reader is not None:
             self._stop_metadata_reader()
             self._stop_metadata_reader = None
+        if self.local_endpoint._attachment:
+            self.preconnection._views.released(self.transport)
         self.transport = None
         self.accepting = False
         for connection in list(self.remotes.values()):
@@ -1798,16 +2019,19 @@ class DatagramHandler(asyncio.DatagramProtocol):
 class StreamHandler(asyncio.Protocol):
 
     def __init__(self, listener, protocol_name="tcp", local_endpoint=None, *, fast_open=False):
-        new_connection = listener._new_connection()
         self.listener = listener
-        if local_endpoint is not None:
-            new_connection.local_endpoint = local_endpoint.clone()
-            new_connection.local_endpoints = [new_connection.local_endpoint]
-        self.connection = new_connection
+        self.local_endpoint = local_endpoint
+        self.connection = None
         self.protocol_name = protocol_name
         self.fast_open = fast_open
 
     def connection_made(self, transport):
+        # asyncio creates the protocol before the TLS handshake. If it
+        # fails, there may be no connection_lost to detach a TAPS group.
+        self.connection = self.listener._new_connection()
+        if self.local_endpoint is not None:
+            self.connection.local_endpoint = self.local_endpoint.clone()
+            self.connection.local_endpoints = [self.connection.local_endpoint]
         new_remote_endpoint = RemoteEndpoint()
         logger.info("Received new connection.")
         # Get information about the newly connected endpoint
@@ -1862,4 +2086,5 @@ class StreamHandler(asyncio.Protocol):
         self.connection.transports[0].error_received(err)
 
     def connection_lost(self, exc):
-        self.connection.transports[0].connection_lost(exc)
+        if self.connection is not None:
+            self.connection.transports[0].connection_lost(exc)

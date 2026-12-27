@@ -5,10 +5,12 @@ import ipaddress
 import logging
 import socket
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from heapq import nsmallest
 from math import inf
 
+from . import ipv6_sources, network_views, path_types
 from .endpoint import LocalEndpoint
 from .system_policy import PortableInterfacePolicyProvider
 from .udp import checksum_mode
@@ -133,6 +135,7 @@ class Candidate:
     resolution_source: str = "configured"
     resolution_duration: float | None = None
     dns_view: object | None = None
+    service_target: object | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +145,7 @@ class CandidateBranch:
     local_endpoint: object | None
     remote_endpoint: object
     branch_id: str
+    address_limit: int | None = None
 
     @property
     def local_address(self):
@@ -368,37 +372,109 @@ def has_path_constraints(properties):
     )
 
 
-def _path_inventory(context):
+def _selection_scores(properties, interface, policy, context):
+    """Match identifiers and categories without collapsing conflicting rules."""
+    pvd = policy.get("pvdId")
+    domain = context.pvd_policy.get(pvd, {}) if context else {}
+    if domain.get("available") is False:
+        return None
+    scores = []
+    for key, actual in (("interface", interface), ("pvd", pvd)):
+        required = set()
+        satisfied = set()
+        score = 0
+        for level, value in properties.get(key):
+            if level is PreferenceLevel.IGNORE:
+                continue
+            if isinstance(value, path_types.InterfaceType):
+                group = "type"
+                choices = path_types.interface_types(policy)
+            elif isinstance(value, path_types.PvDType):
+                if value.name in ("metered", "unmetered"):
+                    group = "metering"
+                    metered = policy.get("metered", domain.get("metered"))
+                    choices = ({path_types.PvDType("metered" if metered else "unmetered")}
+                               if isinstance(metered, bool) else None)
+                else:
+                    group = "type"
+                    choices = path_types.pvd_types(policy, domain)
+            else:
+                group = "id"
+                if key == "pvd":
+                    value = network_views.pvd_key(policy, value)
+                choices = {actual} if actual is not None else None
+            # Unknown is not proof of either inclusion or exclusion.
+            if choices is None:
+                if level in _HARD:
+                    return None
+                continue
+            if level is PreferenceLevel.REQUIRE:
+                required.add(group)
+                if value in choices:
+                    satisfied.add(group)
+            elif value in choices:
+                if level is PreferenceLevel.PROHIBIT:
+                    return None
+                score += level.value
+        # Alternatives within one dimension; an ID never overrides a type.
+        if required != satisfied:
+            return None
+        scores.append(score)
+    return scores
+
+
+def _path_inventory(context, *, classify=False):
     if context and (context.interface_policy or context.system_policy_source != "manual"):
         return context.interface_policy
     try:
-        return PortableInterfacePolicyProvider().snapshot().interfaces
+        interfaces = PortableInterfacePolicyProvider().snapshot().interfaces
+        if classify:
+            ipv6_sources.enrich(interfaces)
+        return interfaces
     except (OSError, ImportError):
         return {}
 
 
 def constrained_bindings(endpoint, properties, context):
     """Expand wildcard binds to concrete source addresses, preserving port and family."""
-    inventory = _path_inventory(context)
+    classify = "useTemporaryLocalAddress" in properties.get_explicit_selection_properties()
+    inventory = _path_inventory(context, classify=classify)
     endpoint = endpoint if endpoint is not None else LocalEndpoint()
     address = ipaddress.ip_address(endpoint.address) if endpoint.address else None
+    scoped = []
+    scope_required = endpoint.network_view is not None or (context is not None and network_views.native(context))
+    for interface, parent in inventory.items():
+        if "views" in parent and endpoint.interface in (None, interface):
+            # Include withdrawn views and expired addresses when deciding ownership.
+            # Otherwise an empty set of eligible binds turns into a default route.
+            if endpoint.interface or any(
+                address == ip for policy in (parent, *parent["views"].values())
+                for ip, _ in network_views.addresses(policy, include_unusable=True)
+            ):
+                scope_required = True
+            scoped.extend(network_views.bindings(context, endpoint, interface, parent))
     if (address and not address.is_unspecified) or endpoint.host_name or endpoint.is_multicast:
-        candidates = [endpoint]
+        candidates = [] if scope_required else [endpoint]
     else:
         candidates = []
         for interface, policy in inventory.items():
+            if "views" in policy or endpoint.network_view:
+                continue
             if policy.get("available") is False or endpoint.interface not in (None, interface):
                 continue
-            for entry in policy.get("addresses", ()):
-                value = entry.get("address") if isinstance(entry, dict) else entry
-                try:
-                    ip = ipaddress.ip_address(value)
-                except ValueError:
-                    continue
+            for ip, entry in network_views.addresses(policy):
                 if address and address.version != ip.version:
                     continue
-                candidates.append(endpoint.clone().with_address(str(ip)).with_interface(interface))
-    return [candidate for candidate in candidates if path_satisfies_constraints(
+                if ip.is_link_local and not endpoint.interface:
+                    continue
+                local = endpoint.clone().with_address(str(ip)).with_interface(interface)
+                if (classify and ip.version == 6 and isinstance(entry, dict)
+                        and context and not context.interface_policy and context.system_policy_source == "manual"):
+                    # Preserve the one-shot native inventory across branch clones
+                    # without installing a policy on the shared ConnectionContext.
+                    local._source_hint = (interface, str(ip), entry)
+                candidates.append(local)
+    return [candidate for candidate in scoped + candidates if path_satisfies_constraints(
         candidate, properties, context, inventory=inventory
     )]
 
@@ -425,6 +501,22 @@ def _temporary_status(address, entry):
     return entry.get("temporary") if isinstance(entry, dict) else None
 
 
+def source_entry(endpoint, context):
+    if not endpoint or not endpoint.address or context is None:
+        return None
+    try:
+        address = ipaddress.ip_address(endpoint.address)
+        if (not context.interface_policy and context.system_policy_source == "manual"
+                and endpoint._source_hint and endpoint._source_hint[:2] == (endpoint.interface, endpoint.address)):
+            return endpoint._source_hint[2]
+        if endpoint.interface:
+            policy = network_views.current(context, endpoint)
+            return next((entry for ip, entry in network_views.addresses(policy) if ip == address), None)
+        return _source_owner(address, context.interface_policy)[2]
+    except (ValueError, OSError):
+        return None
+
+
 def uses_temporary_address(endpoint, context):
     if not endpoint or not endpoint.address:
         return False
@@ -432,13 +524,33 @@ def uses_temporary_address(endpoint, context):
         address = ipaddress.ip_address(endpoint.address)
     except ValueError:
         return False
-    _, _, entry = _source_owner(address, context.interface_policy)
+    if _temporary_status(address, None) is False:
+        return False
+    entry = source_entry(endpoint, context)
+    if not entry and not context.interface_policy and context.system_policy_source == "manual":
+        entry = _source_owner(address, _path_inventory(context, classify=True))[2]
     return _temporary_status(address, entry) is True
+
+
+def _source_cost(endpoint, properties, context):
+    """Order usable sources within a path, before cached performance."""
+    entry = source_entry(endpoint, context)
+    temporary = isinstance(entry, dict) and _temporary_status(ipaddress.ip_address(endpoint.address), entry) is True
+    preference = properties.get("useTemporaryLocalAddress")
+    bias = 0
+    if temporary:
+        if preference is PreferenceLevel.PREFER:
+            bias = -1
+        elif preference is PreferenceLevel.AVOID:
+            bias = 1
+    return ipv6_sources.deprecated(entry), bias
 
 
 def path_satisfies_constraints(endpoint, properties, context, *, inventory=None):
     """Only admit hard path preferences that the concrete bind can satisfy."""
-    if not has_path_constraints(properties):
+    scoped = endpoint is not None and endpoint.network_view is not None
+    hard = has_path_constraints(properties)
+    if not scoped and not hard and not (endpoint and endpoint.address and context and ":" in endpoint.address):
         return True
     if endpoint is None or not endpoint.address:
         return False
@@ -446,22 +558,37 @@ def path_satisfies_constraints(endpoint, properties, context, *, inventory=None)
         address = ipaddress.ip_address(endpoint.address)
     except ValueError:
         return False
+    if not scoped and context and address.version == 6 and not address.is_unspecified:
+        policy = context.interface_policy.get(endpoint.interface, {})
+        entry = source_entry(endpoint, context)
+        if "addresses" in policy and (not policy.get("available", True) or entry is None):
+            return False
+        if not ipv6_sources.usable(entry):
+            return False
+    if not scoped and not hard:
+        return True
     if address.is_unspecified or address.is_multicast:
         return False
     if inventory is None:
-        inventory = _path_inventory(context)
-    interface, policy, entry = _source_owner(address, inventory)
+        inventory = _path_inventory(context, classify=properties.get("useTemporaryLocalAddress") in _HARD)
+    if scoped:
+        interface = endpoint.interface
+        try:
+            policy = network_views.current(context, endpoint)
+        except OSError:
+            return False
+        entry = next((e for ip, e in network_views.addresses(policy) if ip == address), None)
+        if entry is None:
+            return False
+    else:
+        interface, policy, entry = _source_owner(address, inventory)
+        if not ipv6_sources.usable(entry):
+            return False
     if policy.get("available") is False or (
         endpoint.interface and interface and endpoint.interface != interface
     ):
         return False
-    for key, actual in (("interface", interface), ("pvd", policy.get("pvdId"))):
-        rules = [(level, value) for level, value in properties.get(key) if level in _HARD]
-        required = {value for level, value in rules if level is PreferenceLevel.REQUIRE}
-        prohibited = {value for level, value in rules if level is PreferenceLevel.PROHIBIT}
-        if rules and (actual is None or actual in prohibited or (required and actual not in required)):
-            return False
-    if context and context.pvd_policy.get(policy.get("pvdId"), {}).get("available") is False:
+    if _selection_scores(properties, interface, policy, context) is None:
         return False
     temporary = properties.get("useTemporaryLocalAddress")
     if temporary in _HARD:
@@ -509,8 +636,8 @@ def _profile_cost(properties, context, local, remote, protocol, network):
     if profile == "Capacity-Seeking":
         metric = ("maxRecvThroughputBps" if properties.get("direction") == "Unidirectional Receive"
                   else "maxSendThroughputBps")
-        metrics = context.get_performance_metrics(local, remote, protocol, network_id=network)
-        return rate, -((metrics or {}).get(metric) or 0), 0
+        paths = context._throughput_by_path(local, remote, protocol, network)
+        return rate, -max((path[metric] or 0 for path in paths), default=0), 0
     if profile not in _LATENCY_PROFILES:
         return rate, 0, 0
 
@@ -566,7 +693,7 @@ def _rank_path_candidate(
             return 0, neutral_cost
         address = local_endpoint.effective_address() if local_endpoint is not None else None
         interface = local_endpoint.interface if local_endpoint is not None else None
-        network = connection_context.get_network_id(interface, local_address=address)
+        network = connection_context.get_network_id(interface, local_address=address, endpoint=local_endpoint)
         if performance_targets is None:  # standalone path ranking, no race
             return -connection_context.get_network_performance_score(network), neutral_cost
         return min((
@@ -578,64 +705,30 @@ def _rank_path_candidate(
 
     def ranked(interface, prefer=0, avoid=0, system=0):
         performance, cost = performance_order()
-        priority = (-(prefer - avoid + system), -prefer, avoid, performance)
-        return priority, cost, (interface or "default", interface, local_endpoint)
+        source = _source_cost(local_endpoint, transport_properties, connection_context)
+        priority = (-(prefer - avoid + system), -prefer, avoid, source, performance)
+        label = f"{interface}@{local_endpoint.network_view}" if local_endpoint and local_endpoint.network_view else interface
+        return priority, cost, (label or "default", interface, local_endpoint)
 
     if local_endpoint is None or not local_endpoint.interface:
         return ranked(None)
-    interface_preferences = {
-        interface_id: preference
-        for preference, interface_id in transport_properties.selection_properties.get("interface", set())
-    }
-
-    required_interfaces = {
-        interface_id
-        for interface_id, preference in interface_preferences.items()
-        if preference is PreferenceLevel.REQUIRE
-    }
-    prohibited_interfaces = {
-        interface_id
-        for interface_id, preference in interface_preferences.items()
-        if preference is PreferenceLevel.PROHIBIT
-    }
-
     interface_id = local_endpoint.interface
-    if interface_id in prohibited_interfaces:
-        return None
-    if required_interfaces and interface_id not in required_interfaces:
-        return None
 
     policy = (
-        connection_context.interface_policy.get(interface_id, {})
+        network_views.current(connection_context, local_endpoint)
         if connection_context is not None else {}
     )
     if policy.get("available") is False:
         return None
 
-    pvd_preferences = {
-        pvd_id: preference
-        for preference, pvd_id in transport_properties.selection_properties.get("pvd", set())
-    }
-    required_pvds = {
-        pvd_id
-        for pvd_id, preference in pvd_preferences.items()
-        if preference is PreferenceLevel.REQUIRE
-    }
-    prohibited_pvds = {
-        pvd_id
-        for pvd_id, preference in pvd_preferences.items()
-        if preference is PreferenceLevel.PROHIBIT
-    }
+    scores = _selection_scores(transport_properties, interface_id, policy, connection_context)
+    if scores is None:
+        return None
+    interface_score, pvd_score = scores
     interface_pvd = policy.get("pvdId")
-    if interface_pvd in prohibited_pvds:
-        return None
-    if required_pvds and interface_pvd not in required_pvds:
-        return None
-
-    preference = interface_preferences.get(interface_id, PreferenceLevel.IGNORE)
-    prefer_score = 1 if preference is PreferenceLevel.PREFER else 0
-    avoid_score = 1 if preference is PreferenceLevel.AVOID else 0
-    system_score = policy.get("preferenceAdjustment", 0)
+    prefer_score = max(0, interface_score)
+    avoid_score = max(0, -interface_score)
+    system_score = policy.get("preferenceAdjustment", 0) + 2 * pvd_score
 
     if policy.get("relativeCost") == "low":
         system_score += 1
@@ -650,17 +743,8 @@ def _rank_path_candidate(
     ):
         system_score -= 1
 
-    if interface_pvd in pvd_preferences:
-        pvd_preference = pvd_preferences[interface_pvd]
-        if pvd_preference is PreferenceLevel.PREFER:
-            system_score += 2
-        elif pvd_preference is PreferenceLevel.AVOID:
-            system_score -= 2
-
     if connection_context is not None and interface_pvd in connection_context.pvd_policy:
         pvd_policy = connection_context.pvd_policy[interface_pvd]
-        if not pvd_policy.get("available", True):
-            return None
         system_score += pvd_policy.get("preferenceAdjustment", 0)
 
     return ranked(interface_id, prefer_score, avoid_score, system_score)
@@ -790,6 +874,7 @@ def build_candidate_branches(
     *,
     local_endpoints=None,
     available_protocols=None,
+    limit=None,
 ):
     """Build unresolved path -> protocol -> endpoint branches."""
     if local_endpoints is None:
@@ -805,6 +890,7 @@ def build_candidate_branches(
     )
 
     branches = []
+    count = 0
     for path_index, (path_label, _path_interface, local_endpoint) in enumerate(
         ordered_paths
     ):
@@ -822,6 +908,23 @@ def build_candidate_branches(
                     continue
                 if remote_endpoint.is_multicast and protocol_name != "udp":
                     continue
+                if remote_endpoint.network_view and (
+                    not local_endpoint or remote_endpoint.network_view != local_endpoint.network_view
+                    or remote_endpoint.interface not in (None, local_endpoint.interface)
+                    or remote_endpoint._attachment not in (None, local_endpoint._attachment)
+                ):
+                    continue
+                if (local_endpoint and local_endpoint.network_view
+                        and remote_endpoint.interface not in (None, local_endpoint.interface)):
+                    continue
+                if remote_endpoint.dns_sd and (
+                    not remote_endpoint.dns_sd.supports(protocol_name)
+                    or not local_endpoint or not local_endpoint.interface
+                    or remote_endpoint.interface not in (None, local_endpoint.interface)
+                    or (protocol_name in ("tls-tcp", "quic") and not remote_endpoint.host_name
+                        and not getattr(connection.security_parameters, "server_name", None))
+                ):
+                    continue
                 branch_id = (
                     f"path-{path_index}:protocol-{protocol_index}:"
                     f"endpoint-{endpoint_index}"
@@ -830,12 +933,8 @@ def build_candidate_branches(
                     CandidateBranch(
                         protocol=protocol_name,
                         path=path_label,
-                        local_endpoint=(
-                            local_endpoint.clone()
-                            if local_endpoint is not None
-                            else None
-                        ),
-                        remote_endpoint=remote_endpoint.clone(),
+                        local_endpoint=local_endpoint,
+                        remote_endpoint=remote_endpoint,
                         branch_id=branch_id,
                     )
                 )
@@ -844,8 +943,22 @@ def build_candidate_branches(
             if (len(siblings) > 1 and _minimum_rate_targets(connection.transport_properties)
                     and all(b.remote_address is not None and b.remote_endpoint.port is not None for b in siblings)):
                 siblings = order_candidates_for_racing(connection, siblings)
-            branches.extend(siblings)
-    return branches
+            # One sibling per path and protocol before admitting seconds.
+            # Keep only references until admission, not a Cartesian product
+            # of cloned Local and Remote Endpoints.
+            count += len(siblings)
+            branches.extend((rank, protocol_index, path_index, branch)
+                            for rank, branch in enumerate(siblings))
+            if limit is not None and len(branches) > limit:
+                branches = nsmallest(limit, branches)
+    if limit is not None:
+        connection._race_stats["branchesDiscarded"] = count - len(branches)
+    if count == len(branches):
+        branches.sort(key=lambda row: (row[2], row[1], row[0]))
+    return [replace(branch,
+                    local_endpoint=branch.local_endpoint.clone() if branch.local_endpoint else None,
+                    remote_endpoint=branch.remote_endpoint.clone())
+            for _, _, _, branch in branches]
 
 
 def create_candidates(
@@ -1035,6 +1148,7 @@ def order_candidates_for_racing(connection, candidates):
                 )
             ),
             local_address=candidate.local_address,
+            endpoint=candidate.local_endpoint,
         )
         cache_score = connection.connection_context.get_path_score(
             local_path,
@@ -1042,7 +1156,10 @@ def order_candidates_for_racing(connection, candidates):
             protocol=candidate.protocol,
             network_id=network_id,
         )
-        priority = (path_order[candidate.path], protocol_order[candidate.protocol], -cache_score)
+        target = getattr(candidate, "service_target", None)
+        service_order = (target.record.priority, target.rank) if target else (0, 0)
+        source = _source_cost(candidate.local_endpoint, connection.transport_properties, connection.connection_context)
+        priority = (path_order[candidate.path], protocol_order[candidate.protocol], service_order, source, -cache_score)
         cost = _profile_cost(connection.transport_properties, connection.connection_context,
                              local_path, remote_path, candidate.protocol, network_id)
         return priority, cost, candidate

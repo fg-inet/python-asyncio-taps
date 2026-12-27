@@ -305,9 +305,7 @@ async def test_missing_df_control_fails_only_the_requested_send(monkeypatch):
         assert events.empty()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("prop", ["no_fragmentation", "no_segmentation"])
-async def test_udp_message_one_byte_over_loopback_mtu(prop):
+def loopback_mtu():
     if sys.platform == "darwin":
         mtu = int(re.search(r"\bmtu (\d+)", subprocess.check_output(
             ["/sbin/ifconfig", "lo0"], text=True
@@ -322,6 +320,13 @@ async def test_udp_message_one_byte_over_loopback_mtu(prop):
         mtu, = struct.unpack_from("i", ifreq, 16)
     else:
         pytest.skip("no loopback MTU fixture for this OS")
+    return mtu
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prop", ["no_fragmentation", "no_segmentation"])
+async def test_udp_message_one_byte_over_loopback_mtu(prop):
+    mtu = loopback_mtu()
     if mtu >= 65535:
         if os.environ.get("PYTAPS_REQUIRE_UDP_CAPTURE") == "1":
             pytest.fail("wire-test namespace needs a loopback MTU below 65535")

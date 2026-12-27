@@ -63,6 +63,108 @@ An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
 establishment. Restarting the server checks full-handshake fallback without
 changing the address, port or certificate. These controls do not test 0-RTT.
 
+Multiple views on one interface
+-------------------------------
+
+Run ``python -m pytest -q -W error tests/test_network_views.py`` on
+macOS or Linux for the two-resolver and TCP, TLS/TCP and QUIC tests.
+With Linux 5.17+, iproute2 and util-linux, include kernel routing marks::
+
+    sh tests/interop/linux_network_views.sh "$(command -v python)"
+
+The script uses sudo when needed to create a disposable network namespace.
+It drops packets carrying one mark on loopback and checks that DNS queries
+and direct connections fail on that view while another mark succeeds.
+It requires a nonzero drop count and runs pytest without CAP_NET_ADMIN.
+It does not change host routes or require a live VPN.
+
+Native provisioning domains
+---------------------------
+
+Run ``python -m pytest -q -W error tests/test_pvd.py``. The portable
+cases replay native service records against separate DNS peers, including
+overlapping addresses and late replies. The macOS live snapshot needs
+the ``system-policy`` extra and does not modify the host. The disposable
+hosted macOS runner additionally exercises service changes through
+``tests/interop/darwin_dns.sh``.
+
+For Linux, install the test-only ``dbus-next`` package, dbus-run-session,
+busctl, iproute2 and util-linux. Run::
+
+    sh tests/interop/linux_pvd.sh "$(command -v python)"
+
+The private bus emulates NetworkManager's DNS records. An unprivileged
+client reads them via busctl and queries three real DNS peers in a
+network namespace. The two-interface ``wildcard_udp.sh`` fixture with
+``--resolved`` additionally exercises a real isolated systemd-resolved
+daemon, including resolver replacement and withdrawal.
+
+Router Advertisement validation
+-------------------------------
+
+Run ``python -m pytest -q -W error tests/test_router_advertisement.py``
+for packet validation, lifetime handling and an IPv6 loopback DNS test.
+On Linux with iproute2 and util-linux run::
+
+    sh tests/interop/linux_ra.sh "$(command -v python)"
+
+The client and router use a private veth pair without external routing.
+One router sends separate RAs for two PvDs, and DNS peers check their
+query sources. The client runs without network administration privileges.
+The script exercises both opening a raw socket and accepting a pre-opened
+one. ``tests/interop/darwin_ra.sh`` is restricted to disposable GitHub-hosted
+macOS runners. It injects packets through a temporary utun interface and
+passes a pre-opened receiver to unprivileged pytest.
+
+DHCP association validation
+---------------------------
+
+Run ``python -m pytest -q -W error tests/test_dhcp.py`` on Linux and
+macOS. These tests replay accepted NetworkManager and SystemConfiguration
+records, including independent DHCPv6 address and DNS lifetimes, and use
+loopback DNS peers. With the system-policy extra installed, the macOS
+check also reads the current Dynamic Store without requiring a live lease.
+
+The Linux ``linux_pvd.sh`` fixture additionally checks DHCP objects on a
+private D-Bus service. ``linux_ra.sh`` exercises DNS over IPv4 and IPv6
+across the isolated link, including a delayed reply during a conflicting
+L-flag update. Neither test runs a DHCP server or renews the host's leases.
+
+PvD HTTPS validation
+--------------------
+
+With OpenSSL available, run ``python -m pytest -q -W error tests/test_pvd_https.py``
+on Linux or macOS. Isolated DNS and TLS peers exercise the well-known URI,
+certificate trust, exact DNS identities, redirects, validation, caching,
+withdrawal and cancellation. The tests generate a temporary certificate
+and never install it in the system trust store. Controlled clocks cover
+sequence wrap, refresh jitter, expiry and failure limits.
+
+The Linux ``linux_ra.sh`` runner also checks the actual source addresses
+seen at DNS port 53 and HTTPS port 443 on its private link for two IPv6
+PvDs and a DHCPv4 assignment. The normal macOS tests map the peer sockets
+to loopback and do not change the host's DNS or routing configuration.
+
+IPv6-only paths and NAT64
+-------------------------
+
+Run ``python -m pytest -q -W error tests/test_nat64.py`` for scoped DNS,
+prefix layouts, expiry, cancellation and native IPv6 preference. For real
+translation on Linux, use a TAYGA binary, iproute2, util-linux and access
+to ``/dev/net/tun``. No running translator service is needed::
+
+    sh tests/interop/linux_nat64.sh "$(command -v python)" /usr/sbin/tayga
+
+The runner creates private network and PID namespaces and drops privileges
+before pytest. A TUN device translates between an IPv6 client and IPv4-only
+listeners. Controlled DNS replies supply a network-specific /96 prefix.
+The tests verify selected addresses, DNS query order, traffic counters in
+both directions and server payloads. Cases include a literal, a DNS64
+answer, missing AAAA, an unreachable address and a stalled path. They also
+rotate a VPN prefix on expiry and network change and cancel a held discovery
+while a native attempt is still active. The tests do not require a public
+NAT64 provider or change the host's network configuration.
+
 TCP Fast Open
 -------------
 
@@ -92,7 +194,139 @@ socket and two concurrent peers sharing a Listener. They check all six
 profiles, live changes, one-Message overrides, resets, the four ECN values
 and recovery after a kernel size error. A separate receiver check changes
 the Connection profile while a Send is waiting for its rate budget.
-These checks do not cover the optional multicast bindings.
+
+Multicast UDP capacity profiles
+-------------------------------
+
+With the optional ``mctx-core-py`` binding installed, run::
+
+   PYTAPS_REQUIRE_UDP_CAPTURE=1 python -m pytest -q -rsP --show-capture=stdout tests/test_multicast_dscp.py
+
+The capture cases use a native publication with hop limit zero, an independent
+UDP receiver and tcpdump on loopback. For each IP family, 72 packets cover
+six live profiles and four ECN values, each with a baseline, a one-Message
+override and a return to the baseline. Both the receiver and the packet
+headers must match the full traffic class. The receiver-only cases also
+run without tcpdump. Check for skips if IPv6 multicast has no loopback route.
+Separate cases simulate a busy publication and a rejected Send, then verify
+the next real packet. This does not test forwarding or router QoS.
+
+Multicast publisher lifecycle
+-----------------------------
+
+Run ``python -m pytest -q -rs tests/test_multicast_sender_clone.py``.
+With ``mctx-core-py`` and multicast loopback available, an independent
+receiver checks IPv4 and IPv6 payloads and source ports. The tests cover
+implicit, zero and fixed source ports, sibling survival, paced Sends and
+group shutdown. Check for skipped families. No packet capture is needed.
+
+The remaining cases use a controlled publication provider with real UDP
+sockets to exercise setup cancellation, failed property changes and Framer
+errors. Rebinding the source ports checks that cleanup released them.
+
+Multicast network views
+-----------------------
+
+Install both optional multicast bindings. Run the first command on macOS
+or Linux and the second on Linux with iproute2 and network namespaces::
+
+   python -m pytest -q -rs tests/test_multicast_views.py tests/test_dns_sd.py
+   sh tests/interop/wildcard_udp.sh "$(command -v python)" --multicast-views
+
+The first run uses local sockets for IPv4 and IPv6 ASM and SSM, including
+a network change on the same device, and may skip IPv6 without a multicast
+route. The second runs pytest without privileges on two isolated links.
+Check that the four ``test_same_publisher_on_two_links_then_migrate`` cases
+and both families of ``test_two_link_wire_isolation`` run. A single
+publisher sends the same tuple on both links. After handover only the
+new link can deliver to the migrated receiver and its clone.
+
+Multicast receive ECN
+---------------------
+
+With ``mcrx-core-py`` installed, run::
+
+   PYTAPS_REQUIRE_UDP_CAPTURE=1 python -m pytest -q -rsP --show-capture=stdout tests/test_multicast_ecn.py
+
+The Linux checks use an isolated loopback namespace with multicast enabled
+on ``lo``, a route for ``224.0.0.0/4`` and local routes for ``ff02::114/128``
+and ``ff32::8000:1234/128`` on that interface. Check for skipped families.
+The macOS checks use ``lo0``. No routed multicast network is required.
+
+Two raw UDP publishers send from distinct source ports. For both ASM and
+SSM, the checks match captured headers and payloads against the received
+Messages, including the first datagram for each source and all four ECN
+values with nonzero DSCP. Disabling traffic-class reporting on the same
+subscription must return ``None``; restoring it and receiving Not-ECT must
+return ``0``. The fallback check simulates an unsupported socket option.
+
+Multicast UDP fragmentation
+----------------------------
+
+With ``mctx-core-py`` and tcpdump available, run::
+
+   PYTAPS_REQUIRE_UDP_CAPTURE=1 python -m pytest -q -rsP --show-capture=stdout tests/test_multicast_fragmentation.py
+
+Use an isolated network namespace on Linux. Inside the namespace, bring
+up ``lo`` with multicast enabled, install a local route for ``ff02::114/128``
+on ``lo`` and route ``224.0.0.0/4`` to ``lo``. Run once at MTU 1280 and again
+at 1500. Do not change the host's loopback MTU. Check that neither IP
+family skipped. The macOS run used the existing loopback MTU.
+
+The largest protected UDP payloads observed, including any Framer bytes:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Loopback MTU
+     - IPv4
+     - IPv6
+   * - 1280 (Linux)
+     - 1252
+     - 1232
+   * - 1500 (Linux)
+     - 1472
+     - 1452
+   * - 16384 (macOS)
+     - 16356
+     - 16336
+
+Captures verify the IPv4 DF bit and zero fragment offset, IPv6 without a
+Fragment header, DSCP overrides and all four ECN values. An independent
+receiver checks the complete payload. Each one-byte oversize request must
+fail locally; the next packet must carry the ordinary socket settings.
+These are local egress measurements, not end-to-end multicast PMTU discovery.
+
+QUIC lifecycle checks
+---------------------
+
+With the QUIC extra installed, run the IPv4 loopback checks::
+
+   python -m pytest -q -W error tests/test_quic_lifecycle.py \
+       tests/test_quic_integration.py::test_server_quic_group_survives_an_idle_association
+
+The tests close streams and the DATAGRAM channel in both orders, exchange
+data on the survivor and check that final shutdown releases the sockets,
+timers, stream IDs and group slots. They also exercise idle Listener reuse,
+cancel pending opens and inject provider and Framer failures. A peer round
+trip checks that a rejected clone does not appear as an empty inbound
+stream. Run with both the minimum supported and installed aioquic versions:
+the stream writer cleanup paths differ.
+
+TCP and TLS/TCP cloning
+-----------------------
+
+Run on IPv4 and IPv6 loopback without packet capture privileges::
+
+   python -m pytest -q tests/test_tcp_clone.py
+
+The independent peer checks the source port and exchanges distinct payloads
+on each stream. For a clone of an accepted Connection, the peer also listens
+on its outgoing source port. Tests cover a refused reverse open, a fixed
+local port conflict, interrupted TLS handshakes, rollback on a live socket,
+and individual or group shutdown during Framer startup. A separate Listener
+check rejects two handshakes at the client, verifies no extra groups were
+allocated, then exchanges data over a successful clone.
 
 TCP and TLS/TCP capacity profiles
 ---------------------------------
@@ -273,6 +507,16 @@ a peak. Bytes received by the socket still count if PyTAPS subsequently
 drops them from a full application queue. Without a usable timestamp or a
 specific local path the estimate remains unknown.
 
+Check unicast UDP cloning on IPv4 and IPv6 loopback without shaping or
+packet capture privileges::
+
+   python -m pytest -q tests/test_udp_clone.py
+
+An independent UDP peer checks the source ports of initiated and accepted
+Connections and sends distinct replies to the original and clone. The tests
+also check fixed-port conflicts, live rate changes, failed or cancelled
+Framer setup, and port release after individual and group shutdown.
+
 On wildcard IPv4 and IPv6 Listeners, packet info supplies the IP destination
 and incoming interface for *that datagram*. The receiver keeps independent
 measurement windows per peer and path, even if a single source socket sends
@@ -291,13 +535,46 @@ measured payload rate for every cache entry, for both address families::
 
    sh tests/interop/wildcard_udp.sh "$(command -v python)"
 
-With the QUIC extra installed, the same runner directs UDP to those same
+For multicast, install the multicast extra and run the portable checks,
+then the isolated Linux matrix from the repository root::
+
+   python -m pytest -q -rs tests/test_multicast_clone.py tests/test_multicast_throughput.py
+   sh tests/interop/multicast_throughput.sh "$(command -v python)"
+
+The second command requires sudo, iproute2 and network namespaces. Two
+publishers in a separate namespace send to one Listener over a virtual
+Ethernet pair with multicast loopback disabled. Source ports 19771 and
+19772 on the same address select concurrent 4 and 12 Mbit/s token buckets.
+IPv4 and IPv6 each run ASM and SSM, first without loss and then with every
+97th packet dropped independently per flow at ingress. Check for nonzero
+shaper overlimits, no shaper or PyTAPS queue drops, and four active loss
+filters in the loss run.
+
+Sparse traffic, a finite group receive cap and draining a buffered burst
+must leave the cache empty of receive peaks. The numbered 1024-byte payload
+transfers must then produce exactly two entries for the group on the
+receiving network. Each meter's input byte count must equal the unique
+payload received from that publisher. Its estimate must be within 10% of
+the independently timed application rate, not the nominal line rate.
+Each publisher also has an unread receiver clone. Its bounded queue must
+drop datagrams while the active receiver's queue drops none. Neither the
+second delivery nor these local drops may change the metered byte count.
+
+The loopback clone tests check IPv4 and IPv6 ASM and SSM. They exercise
+independent delivery and framing, cancellation, group properties, closing
+and aborting individual receivers and groups, and stopping admission while
+existing receivers drain. A controlled clock test closes the original
+mid-window and checks the exact sample count and rate across the handoff.
+
+With the QUIC extra installed, the TCP throughput runner directs UDP to the same
 queues and checks that both shapers record additional overlimits. Two cloned
 QUIC streams send distinguishable payloads to one aioquic peer. Compare
 the sum of the receiver's stream bytes with the single shared cache entry
 (``maxSendThroughputBps``), not with the rate of either stream alone.
 Sparse and rate-capped traffic before the bulk transfer must yield no sample;
-sparse traffic afterwards must not refresh it.
+sparse traffic afterwards must not refresh it. Send and receive samples expire
+independently using a monotonic clock. The association counters are cumulative,
+whereas the cache counts only retained, unexpired observations.
 
 For mixed scheduling the same runner uses both rates before and after
 enabling a drop every 97th forward packet. Run the portable equivalent
@@ -333,8 +610,14 @@ STREAM bytes in the shared throughput estimate. QUIC framing, retransmissions
 and handshake overhead are not payload. An ACK means the peer transport
 received the packet, not that the application read the message
 (`RFC 9221, Section 5.2 <https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2>`_).
-The deterministic control checks exact agreement with this receiver; on a
-reordering path, a packet declared lost may in fact arrive late.
+The declared-lost counts can decrease. A late ACK moves all tracked DATAGRAMs
+in that packet from lost to ACKed exactly once. PyTAPS retains only the packet
+number, size and sampling epoch for up to 1,024 recently lost frames. Older
+losses remain unconfirmed. An ACK from a previous sampling epoch corrects the
+totals without contributing to the current rate. To hold a real packet until
+the sender declares loss, then release it and verify the correction, run::
+
+   python -m pytest -q tests/test_group_bandwidth.py::test_quic_datagram_acked_after_loss_on_wire
 
 The receive control reverses endpoint roles: a stock aioquic sender feeds two
 streams and a DATAGRAM channel to a PyTAPS listener. It runs on both queues,

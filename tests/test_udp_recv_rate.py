@@ -1,5 +1,6 @@
 """RFC 9622 sections 8.1.8 and 9.3: shape UDP delivery, not peer traffic."""
 import asyncio
+import errno
 import socket
 from contextlib import AsyncExitStack, asynccontextmanager
 from math import inf
@@ -223,14 +224,31 @@ async def test_shared_listener_slow_peer_does_not_spend_another_peers_budget(mon
 
 
 @asynccontextmanager
-async def multicast_receiver(rate, framer=None):
+async def multicast_receiver(rate, framer=None, *, family=socket.AF_INET, ssm=False):
     pytest.importorskip("mcrx_core")
-    group, host = "239.255.42.17", "127.0.0.1"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    ipv6 = family == socket.AF_INET6
+    group, host = ("ff02::114", "::1") if ipv6 else ("239.255.42.17", "127.0.0.1")
+    if ssm:
+        group = "ff32::8000:1234" if ipv6 else "232.1.2.3"
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
         probe.bind(("", 0))
         addr = group, probe.getsockname()[1]
+        if ipv6:
+            index = next(i for i, name in socket.if_nameindex() if name in {"lo0", "lo"})
+            addr = (*addr, 0, index)
+            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 0)
+            try:
+                probe.sendto(b"probe", addr)
+            except OSError as error:
+                if error.errno == errno.ENETUNREACH:
+                    pytest.skip("No IPv6 multicast route on loopback")
+                raise
     async with AsyncExitStack() as stack:
-        ep = taps.LocalEndpoint().with_any_source_multicast_group_ip(group).with_port(addr[1]).with_protocol("udp")
+        ep = taps.LocalEndpoint().with_port(addr[1]).with_protocol("udp")
+        if ssm:
+            ep.with_single_source_multicast_group_ip(group, host)
+        else:
+            ep.with_any_source_multicast_group_ip(group)
         props = properties(rate, host).set_property("direction", "Unidirectional Receive")
         pre = taps.Preconnection(local_endpoint=ep, transport_properties=props,
                                  security_parameters=taps.SecurityParameters.disabled())
@@ -239,12 +257,17 @@ async def multicast_receiver(rate, framer=None):
             pre.add_framer(framer)
         listener = await pre.listen(timeout=2)
         stack.push_async_callback(listener.stop)
-        slow, fast = [stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(2)]
+        slow, fast = [stack.enter_context(socket.socket(family, socket.SOCK_DGRAM)) for _ in range(2)]
         for peer in (slow, fast):
             peer.bind((host, 0))
-            peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(host))
-            peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-            peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
+            if ipv6:
+                peer.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
+                peer.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 1)
+                peer.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 0)
+            else:
+                peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(host))
+                peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                peer.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
         yield listener, slow, fast, addr, stack
 
 
@@ -279,7 +302,8 @@ async def test_native_multicast_delivery_cap_is_per_source_and_preserves_a_burst
         await until(lambda: c1.transports[0].waiters and c1.transports[0]._queued_receive_bytes == 1)
         c1.default_property("maxRecvRate")
         assert (await asyncio.wait_for(pending, 0.4)).data == b"d"
-        assert c2.get_property("maxRecvRate") == 8
+        assert c1.connection_group is c2.connection_group
+        assert c2.get_property("maxRecvRate") == "Unlimited"
 
 
 @pytest.mark.asyncio
@@ -327,7 +351,8 @@ async def test_framed_multicast_source_order_pacing_cancellation_and_isolation(m
         with pytest.raises(asyncio.CancelledError):
             await pending
         assert (await c1.receive(timeout=0.5)).data == b"d"
-        assert c2.get_property("maxRecvRate") == 16
+        assert c1.connection_group is c2.connection_group
+        assert c2.get_property("maxRecvRate") == 24
         slow.sendto(b":e", addr)
         with pytest.raises(asyncio.TimeoutError):
             await c1.receive(timeout=0.05)

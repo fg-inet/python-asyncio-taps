@@ -331,9 +331,31 @@ async def test_low_latency_path_branches_respect_scope_expiry_and_policy(monkeyp
     conn._fail_initiate(RuntimeError("test cleanup"))
 
 
-def test_send_capacity_peaks_age_independently_and_stay_scoped(monkeypatch):
+def test_wall_clock_jump_does_not_expire_throughput(monkeypatch):
+    wall = [1000.0]
+    monkeypatch.setattr(connection_context_module.time, "time", lambda: wall[0])
+    ctx = taps.ConnectionContext()
+    key = ("192.0.2.1", ("198.51.100.1", 443), "quic")
+    ctx.record_performance_observation(*key, recv_throughput_bps=12000, send_throughput_bps=8000)
+    wall[0] += 3600
+    ctx.record_performance_observation(*key, send_throughput_bps=4000)
+    [metrics] = ctx.get_performance_cache_snapshot()
+    assert metrics["sendThroughputSamples"] == 2
+    assert metrics["maxSendThroughputBps"] == 8000
+    assert metrics["maxRecvThroughputBps"] == 12000
+
+
+@pytest.fixture
+def throughput_clock(monkeypatch):
+    # Advance only the cache clock, not the asyncio loop's deadlines.
     now = [100.0]
-    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+    clock = SimpleNamespace(time=connection_context_module.time.time, monotonic=lambda: now[0])
+    monkeypatch.setattr(connection_context_module, "time", clock)
+    return now
+
+
+def test_send_capacity_peaks_age_independently_and_stay_scoped(throughput_clock):
+    now = throughput_clock
     ctx = taps.ConnectionContext()
     key = ("192.0.2.1", ("198.51.100.1", 443), "tcp")
     def observe(rate, lifetime):
@@ -363,9 +385,8 @@ def test_send_capacity_peaks_age_independently_and_stay_scoped(monkeypatch):
     assert ctx.get_performance_metrics(*key)["maxSendThroughputBps"] < 1000
 
 
-def test_receive_peak_expires_independently_of_send_observations(monkeypatch):
-    now = [100]
-    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+def test_receive_peak_expires_independently_of_send_observations(throughput_clock):
+    now = throughput_clock
     ctx = taps.ConnectionContext()
     key = ("192.0.2.1", ("198.51.100.1", 443), "quic")
     assert ctx.record_performance_observation(*key, recv_throughput_bps=12000, throughput_lifetime=10)
@@ -439,9 +460,8 @@ async def test_capacity_seeking_races_the_path_for_the_requested_direction(monke
 
 
 @pytest.mark.asyncio
-async def test_receive_capacity_preserves_leaf_order_without_comparable_fresh_history(monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+async def test_receive_capacity_preserves_leaf_order_without_comparable_fresh_history(throughput_clock):
+    now = throughput_clock
     a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
     ctx = taps.ConnectionContext()
     conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))
@@ -535,9 +555,8 @@ async def test_minimum_rates_break_ties_before_profile_metrics_and_follow_group_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["Default", "Constant-Rate Streaming"])
-async def test_minimum_rates_compare_complete_unexpired_samples_from_one_path(monkeypatch, profile):
-    now = [100.0]
-    monkeypatch.setattr(connection_context_module.time, "time", lambda: now[0])
+async def test_minimum_rates_compare_complete_unexpired_samples_from_one_path(throughput_clock, profile):
+    now = throughput_clock
     a, b = [_candidate("quic", ip) for ip in ("192.0.2.1", "192.0.2.2")]
     ctx = taps.ConnectionContext()
     conn = taps.Connection(taps.Preconnection(remote_endpoint=a.remote_endpoint, connection_context=ctx))

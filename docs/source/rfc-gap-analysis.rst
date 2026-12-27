@@ -159,7 +159,7 @@ Cross-RFC status
    * - RFC 9622
      - ``partial``
      - The core object model and lifecycle now closely follow the final API:
-       configuration snapshots, Initiate, Listen, one-Connection Rendezvous,
+       configuration snapshots, Initiate, Listen, unicast and ASM Rendezvous,
        Send and Receive completion, graceful Close, Abort, and group
        entanglement are section-tested. Framer stacks and lifecycle behavior
        are also implemented. Replay-safe QUIC early data is covered for
@@ -179,8 +179,9 @@ Cross-RFC status
        future path gathering, live Listener bindings, active-Connection
        advisories, and automatic validated QUIC handover. Native Linux netlink
        and BSD routing-socket events drive policy refreshes. Policy-supplied
-       DNS views are interface-bound on Linux and macOS. Linux also discovers
-       plain DNS views from systemd-resolved and Darwin reads configd's
+       DNS views support interface-bound plain DNS, strict DNS over TLS
+       and strict DNS over HTTPS on Linux and macOS. Linux also discovers plain and named strict TLS
+       resolvers from systemd-resolved and Darwin reads configd's
        interface-scoped unicast resolver table. Pooling, concurrent multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
@@ -216,7 +217,7 @@ Latest correctness fixes
    Unframed multicast receivers also enforce the receive cap. A native
    any-source IPv4 loopback test uses two independent socket publishers to verify
    pacing, burst ordering, queue overflow, cancellation by timeout, and live
-   changes without affecting the other source. A native multicast publisher
+   changes to a shared cap with independent per-source budgets. A native multicast publisher
    enforces the send cap on whole payloads. An independent IPv4 loopback
    socket observes paced datagrams, recovery after an oversized Send, and
    no payload from expired or aborted Sends. Framed TCP and TLS/TCP enforce
@@ -258,6 +259,8 @@ Latest correctness fixes
    Listener peers report a per-packet policy, not an unsupported socket
    setting. Rate-limited Sends retain their original explicit or inherited
    profile when the initiating socket's baseline changes during the wait.
+   Native multicast publications also preserve the Send's profile across
+   a blocked retry, restoring the live default before yielding.
 6. **Unsupported security parameters.** A generic algorithm list, external
    PSK or external signer handle rules out all current backends. Initiate
    and Listen fail rather than ignoring the request. Configuration and
@@ -368,9 +371,9 @@ RFC 9621 audit
        and equivalent future candidates use the result. TCP and TLS/TCP
        contribute kernel RTT and variation on Linux and macOS, and measured
        send and receive throughput on both where the kernel counters are available.
-       Unicast UDP contributes observed
-       receive throughput separately for each peer with kernel timestamps.
-       On wildcard listeners each datagram also needs kernel evidence of
+       Unicast and multicast UDP contribute observed receive throughput
+       separately for each peer with kernel timestamps. On wildcard and
+       multicast listeners each datagram also needs kernel evidence of
        its destination and incoming interface. QUIC associations contribute observed
        aggregate STREAM and DATAGRAM throughput independently by direction.
        Scoped DNS answers honor record and alias TTLs. Linux manages TCP Fast
@@ -429,8 +432,9 @@ Endpoint and pre-establishment objects
        establishment errors exist, and explicit Local IP/interface
        constraints reach socket bindings. Path/protocol/remote branches resolve
        and race independently, with winner-only state commitment and complete
-       sibling cancellation. Richer derived Endpoint types are not
-       generally expanded into candidates.
+       sibling cancellation. Explicit SRV, SVCB and HTTPS services derive
+       targets, ports and addresses. RFC 9460 mappings select compatible
+       TLS/TCP and QUIC candidates without changing the peer identity.
    * - ``InitiateWithSend``
      - ``verified``
      - The API rejects partial messages, snapshots the Message Context, and
@@ -450,7 +454,7 @@ Endpoint and pre-establishment objects
        Real optional-backend coverage is assessed separately below.
    * - ``Rendezvous``
      - ``partial``
-     - Rendezvous returns and emits exactly one winning Connection, suppresses
+     - Unicast Rendezvous returns and emits exactly one winning Connection, suppresses
        Ready and ConnectionReceived for that result, waits for the first
        Message on connectionless transports, and is tested between two live
        loopback peers. The implementation uses dual Listen/Initiate with
@@ -466,6 +470,18 @@ Endpoint and pre-establishment objects
        IPv4 run also verified both directions on a directly routed path
        with shared and distinct remote UDP ports.
        There is no ICE negotiation, TURN relay, or same-port TCP simultaneous open.
+   * - Multicast Rendezvous and receive groups (Sections 6.1.1 and 6.1.5)
+     - ``verified``
+     - One remote ASM group, optionally paired with a matching local group,
+       returns a send-only Connection and a live Listener without waiting for
+       the first packet. An SSM Local Endpoint reports EstablishmentError.
+       Each publisher address and port gets its own receive-only Connection
+       in the Listener's shared group. Native IPv4 and IPv6 macOS loopback
+       tests in ``tests/test_multicast_rendezvous.py`` exercise concurrent
+       publishers, live property propagation, close and rejoin, group shutdown,
+       and socket cleanup and retry after interrupted publication setup.
+       Controlled bindings cover early arrivals, peer limits, timeout and
+       cancellation. This is not a cross-host multicast interoperability test.
 
 Properties and groups
 ~~~~~~~~~~~~~~~~~~~~~
@@ -487,6 +503,25 @@ Properties and groups
      - Section 6.2 defaults are tested property by property, including the
        action-specific ``useTemporaryLocalAddress`` and ``multipath`` defaults
        for Initiate, Listen, and Rendezvous.
+   * - Interface and PvD instances or types
+     - ``verified`` for outbound unicast selection
+     - Sections 6.2.11 and 6.2.12: named and type selectors share the same
+       eligibility and ranking rules. ``tests/test_path_types.py`` covers
+       conflicts, absent metadata, metering, IPv4/IPv6 DNS isolation, live
+       policy changes and competing TCP, TLS/TCP and QUIC paths. Linux
+       routing marks verify the selected view. Classification depends on
+       OS or administrator metadata; it does not install forwarding rules.
+   * - Temporary IPv6 sources
+     - ``verified`` for outbound TCP, TLS/TCP and QUIC
+     - `RFC 9622 Section 6.2.13 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.2.13>`__:
+       ``tests/test_temporary_ipv6.py`` checks all four levels, unknown
+       metadata, rotation, expiry, scoped DNS and racing. Loopback peers
+       observe actual native stable and temporary sources on Linux and
+       macOS. ``tests/interop/linux_temporary_ipv6.sh`` also exercises
+       kernel deprecation and removal on a disposable link. macOS rotation
+       and expiry use controlled policy updates and deadlines. Hosts without
+       an address pair skip the live pair tests. PyTAPS does not generate
+       privacy addresses or guarantee a different source per Connection.
    * - Transport Property profiles
      - ``verified``
      - All Appendix B.2 profiles use the exact RFC values. The unreliable
@@ -501,8 +536,8 @@ Properties and groups
      - The complete Sections 8.1 and 8.2 tables, defaults, types, and enum
        values are represented and tested. TCP keepalive and reliable-delivery
        timeout requests are applied to OS socket options where available, and
-       capacity profiles map to DSCP on TCP, TLS/TCP, ordinary UDP and
-       QUIC associations. For Section 8.1.6, ``tests/test_tcp_dscp.py``
+       capacity profiles map to DSCP on TCP, TLS/TCP, unicast and multicast
+       UDP senders and QUIC associations. For Section 8.1.6, ``tests/test_tcp_dscp.py``
        checks all six profile codepoints on IPv4 and IPv6 TCP and TLS/TCP
        payload packets. Live changes and resets propagate between initiating
        clones, while accepted sockets retain independent settings. Socket
@@ -603,15 +638,33 @@ Properties and groups
        shared 8 Mbit/s bottleneck. These are not end-to-end share guarantees.
    * - ``Clone``
      - ``verified``
-     - Clones preserve group entanglement and isolated context. An active TCP
-       clone uses a new OS-chosen port rather than rebinding the parent's
-       ephemeral port; the live send-rate test exercises both sockets. Live QUIC
-       tests mix bidirectional streams, unidirectional streams, and one raw
+     - Clones preserve group entanglement and isolated context.
+       TCP and TLS/TCP clones actively open a new socket to the selected
+       peer, including from accepted Connections. IPv4 and IPv6 loopback
+       tests check source-port selection, reverse opens, refusal, failed
+       TLS handshakes, rollback of live group settings, Framer cancellation
+       and shutdown of pending and established members. Failed handshakes
+       do not create Listener groups. See ``tests/test_tcp_clone.py``.
+       Initiated and accepted unicast UDP clones use separate sockets to
+       the selected peer. IPv4 and IPv6 tests cover ephemeral and fixed
+       ports, independent delivery, shared rate settings, group shutdown
+       and cleanup after bind, Framer or property failures. See
+       ``tests/test_udp_clone.py``.
+       Live QUIC tests mix bidirectional streams, unidirectional streams, and one raw
        datagram Connection on one association, clone a stream from the
        datagram member, and cover duplicate-datagram Clone failure. Concrete
        QUIC stream and DATAGRAM selection uses the RFC-compliant
        implementation namespace ``_pytaps`` because no IETF-stream RFC defines
        standard properties for those choices.
+       IPv4 and IPv6 multicast receiver clones share the subscription and
+       publisher's ingress measurement, not delivery queues or Framer state.
+       Local clones emit Ready without consuming a Listener or peer slot.
+       See ``tests/test_multicast_clone.py``.
+       Multicast sender clones open independent publications. IPv4 and
+       IPv6 tests check the source port of each received payload, fixed
+       port conflicts, shared property rollback, cancellation during
+       setup and paced Sends, and port release on individual and group
+       shutdown. See ``tests/test_multicast_sender_clone.py``.
 
 Data transfer and lifecycle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -632,7 +685,7 @@ Data transfer and lifecycle
        equal to the RFC default. Candidate filtering and Send enforce UDP
        replay safety, ordered-delivery contradictions, and QUIC 0-RTT replay
        safety. Checksum, capacity, fragmentation, and segmentation effects
-       depend on the backend. Ordinary unicast UDP exposes per-packet ECN
+       depend on the backend. Unicast and multicast UDP expose per-packet ECN
        for IPv4 and IPv6; Not-ECT (zero) is distinct from missing metadata.
        QUIC reports received ``isEarlyData`` metadata.
    * - ``Send``
@@ -733,7 +786,13 @@ Security and transport-specific behavior
      - A TAPS Connection maps to a QUIC stream, mixed bidirectional and
        unidirectional clones share their peer association, and inbound streams
        create grouped Connections with the correct local direction. The group
-       survives an idle association between streams. One raw RFC 9221
+       survives an idle association between streams without retaining
+       closed Connections or consuming peer admission slots. Live tests
+       in ``tests/test_quic_lifecycle.py`` cover failed allocation, Framer
+       rejection, cancellation at stream credit and startup, and group
+       shutdown. The initiating side releases its association after the
+       last member and pending open are gone, not simply the last stream.
+       One raw RFC 9221
        datagram Connection can coexist on that association with negotiated
        limits and unreliable, unordered Message metadata. Concurrent Clone
        allocation, peer stream limits, bounded flow-control buffering,
@@ -766,33 +825,159 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        atomically commits its transport and cancels/reaps sibling attempts,
        resolver tasks, QUIC associations, and Framer stacks. Known unsatisfiable
        protocol-property sets fail before allocation (Section 3.1);
-       not all path or security constraints are checked. Service discovery
-       and richer nested derivation layers remain absent.
+       not all path or security constraints are checked. For DNS SRV
+       (Section 4.1.1.1), branches in the same view race weighted peers
+       within one priority before considering backups. SVCB and HTTPS
+       share this priority boundary across address families and transports,
+       with a random order rather than SRV weights.
+   * - Bounded gathering and racing (Section 12.2)
+     - ``verified``
+     - Per-Connection limits admit 32 initial branches, 16 targets per
+       discovery, 16 addresses per family lookup and 256 total leaves.
+       Eight lookup jobs and four attempts can run at once. Queued work
+       holds its priority tier open. Per-job deadlines, fair scheduling
+       and counters are covered by ``tests/test_racing_limits.py``.
+       Tests use large DNS replies, simulated interface policies and
+       loopback TCP setup, TLS ClientHello and QUIC Initial stalls.
+       The two-interface wire check requires the Linux namespace fixture.
+       Resolve enumerates in batches, not under the race's leaf cap.
    * - Endpoint gathering
      - ``partial``
      - Hostname resolution, interface addresses, multicast, and alternate
        remote hints exist. Resolve returns UDP STUN-derived server-reflexive
        local Endpoints and carries their bound sockets into UDP Rendezvous
        (see ``tests/test_rfc9622_stun.py``). Discovery alone does not
-       establish reachability through endpoint-dependent filtering. Service
-       discovery beyond system name/service lookup, relays and proxies remain
-       absent.
+       establish reachability through endpoint-dependent filtering.
+       Resolve and Initiate support local DNS-SD, SRV, the HTTPS service and explicitly
+       mapped SVCB schemes using port-prefix naming. Other IANA service
+       names use the local service database. Relays and proxies remain absent.
+   * - Multiple views on one interface (Section 4.1.1.2)
+     - ``verified`` for explicitly configured unicast views
+     - ``tests/test_network_views.py`` covers split DNS, required PvDs,
+       overlapping IPv4 and IPv6 destinations, independent DNS and session
+       caches, selective withdrawal, cancellation and competing TCP, TLS/TCP
+       and QUIC candidates. An isolated Linux test filters marked packets
+       to check both DNS and data routing. Passive registration is covered
+       separately below.
+   * - Native provisioning domain discovery
+     - ``partial``
+     - An opt-in System Policy provider discovers OS-backed views from
+       NetworkManager and macOS network services. A merged systemd-resolved
+       link alone supplies only one view. ``tests/test_pvd.py`` checks
+       overlapping IPv4 and IPv6 addresses, split DNS, isolation during
+       withdrawal and network changes. Managed per-app VPNs and route
+       installation are not implemented. Multicast discovery on a named
+       view requires explicit policy permission.
+   * - RFC 8801 Router Advertisements
+     - ``partial``
+     - A passive System Policy provider handles explicit and implicit
+       PvDs, inner headers, PIO, RIO, RDNSS and DNSSL lifetimes, scoped
+       address selection and DNS. ``tests/test_router_advertisement.py``
+       covers multiple domains per link, malformed input, renewals,
+       expiry, withdrawal and late DNS replies. Linux wire tests check
+       query source addresses including a link-local resolver. OS next-hop
+       configuration is outside this provider.
+   * - RFC 8801 HTTPS Additional Information
+     - ``partial``
+     - Opt-in Section 4 discovery uses the advertising PvD's DNS and
+       source addresses, validates certificate identities, JSON and PIO
+       coverage, and handles sequence changes, expiry and backoff.
+       ``tests/test_pvd_https.py`` checks isolation, failure limits,
+       cancellation and refresh. Optional fields are advisory only.
+       Source-specific next-hop enforcement still depends on OS routing;
+       PyTAPS does not provision temporary addresses or verify the router.
+   * - RFC 8801 DHCP association
+     - ``partial``
+     - Sections 3.4.1 and 3.4.2: accepted DHCPv4 and DHCPv6 leases from
+       NetworkManager, SystemConfiguration or an explicit feed support
+       per-link L-flag conflict handling, managed prefix matching, scoped
+       resolvers and independent lifetimes. ``tests/test_dhcp.py`` covers
+       renewal, expiry, withdrawal and DNS isolation. Native records without
+       timestamps depend on OS refresh. PyTAPS does not negotiate leases,
+       install routes or handle delegated prefixes.
+   * - Local DNS-SD over multicast DNS
+     - ``partial``
+     - RFC 9623 Section 4.1.1.1: explicitly scoped local PTR, SRV, TXT,
+       A and AAAA discovery supplies independent service targets to the
+       bounded racer. Browse tracks changes, TTL expiry and goodbyes on
+       each network attachment. ``tests/test_dns_sd.py`` covers IPv4 and
+       IPv6 multicast with TCP, TLS/TCP and QUIC peers, policy and VPN
+       isolation, cancellation and candidate limits. The two-link wire
+       test requires the private Linux namespace fixture. Named views pin
+       queries, results and candidates to the same attachment. Discovery
+       skips ambiguous shared links rather than copying replies between
+       view caches. This is a local
+       client, not service publication, wide-area unicast DNS-SD, a proxy
+       or a general-purpose mDNS responder.
    * - Per-path DNS and Happy Eyeballs
      - ``partial``
-     - Resolution is independently scheduled and cached by path, protocol, and
-       address family; resolved leaves can race without waiting for slower
-       branches, address families interleave, and failure can advance the
-       next attempt before its stagger timer expires. Linux and macOS use
+     - Initiate and InitiateWithSend race incremental A and AAAA results
+       per path, protocol and target. The preferred family gets a 50 ms
+       resolution window, separate from the adaptive connection stagger.
+       Late answers interleave with queued addresses without interrupting
+       active attempts. A refusal advances one slot, with a 10 ms floor
+       between addresses of a target. Resolve still enumerates all results.
+       ``tests/test_happy_eyeballs.py`` covers withheld, negative and late
+       DNS answers, live TCP, TLS/TCP and QUIC failover, SRV/SVCB/HTTPS
+       priority, VPN changes, cancellation and losing Framer cleanup.
+       DNS push updates are not implemented.
+       Linux and macOS use
        interface-bound DNS when policy supplies nameservers. Positive DNS
        TTLs apply per record family and attachment; an attachment change
        discards stale results. A hard DNS path constraint has no system
-       fallback. Unconstrained system lookups expose no TTL to PyTAPS.
+       fallback. System address lookups expose no TTL to PyTAPS.
+       SRV and target address lifetimes are independent.
+       ``tests/test_dns_srv.py`` covers dual-stack priority boundaries,
+       weighted draws on cached answers, refusal and missing addresses,
+       network changes, VPN isolation, TLS/TCP and QUIC peer identity,
+       and cancellation of losing DNS queries and sockets.
+       ``tests/test_dns_bindings.py`` exercises HTTPS and SVCB AliasMode
+       and ServiceMode, independent TTLs, mandatory parameters, scoped
+       address hints, ALPN and port selection, live protocol failover,
+       authenticated fallback and cancellation. The mapping is limited to
+       authenticated TLS/TCP and QUIC. ECH and speculative connections
+       before a binding response are not implemented.
        For a required Linux path without an explicit view, systemd-resolved's
        per-link servers, domains and effective security policy are checked
        before use. Darwin checks the interface-scoped resolver table on
        discovery and revalidation, without borrowing the system default.
-       Managed DNS, per-app VPN views and scoped DNS with DoT or DNSSEC
-       remain open.
+       Managed and per-app VPN resolver discovery, automatic DoH discovery and
+       DNSSEC validation remain open.
+   * - NAT64 and DNS64 (RFC 8305 Section 7)
+     - ``verified`` for scoped IPv6-only paths
+     - IPv4 literals and local fallback use attachment-scoped RFC 7050
+       prefix discovery and RFC 6052 synthesis. Native or DNS64 AAAA
+       answers precede last-resort A queries. ``tests/test_nat64.py``
+       covers all six prefix layouts, positive and zero TTL, VPN isolation,
+       changed networks, bounded racing and cancellation. The Linux TAYGA
+       fixture verifies TCP, TLS/TCP and QUIC delivery to IPv4-only peers
+       through a /96 translator. The DNS64 replies are controlled test
+       answers. Cross-view synthesis and router-advertised prefixes are
+       outside this scope.
+   * - Strict DNS over TLS
+     - ``verified``
+     - Explicit resolver policy uses a numeric address, a separate DNS
+       authentication name and system or private CA trust. Mixed plaintext
+       and TLS server lists are rejected. ``tests/test_dns_tls.py`` covers
+       IPv4 and IPv6 loopback TLS, interface binding, refusal, wrong names,
+       untrusted certificates, no plaintext fallback, cache and network
+       changes, cancellation, service discovery and incremental TCP,
+       TLS/TCP and QUIC racing. Each query owns its TLS connection.
+       Linux link-policy parsing is covered by ``tests/test_resolved.py``;
+       native two-interface validation requires the private systemd-resolved
+       CI fixture. Darwin DoT requires explicit policy.
+   * - Strict DNS over HTTPS
+     - ``verified``
+     - Explicit interface and PvD policy supports RFC 8484 POST over
+       HTTP/2 and HTTP/1.1 using an authenticated, bound TLS connection
+       per lookup. There is no bootstrap lookup, proxy, redirect or
+       fallback to a different DNS transport. ``tests/test_dns_tls.py``
+       shares IPv4/IPv6 identity, isolation, TTL, network change, cancellation,
+       service and Happy Eyeballs checks between DoT and both DoH versions.
+       ``tests/test_dns_https.py`` covers HTTP age and cache controls,
+       invalid replies, full DNS queues and late IPv4 failover under a
+       one-attempt limit on TCP, TLS/TCP and QUIC. Two-interface validation
+       needs the Linux namespace fixture. HTTP/3 and pooling are out of scope.
    * - Protocol gathering and filtering
      - ``partial``
      - Selection Properties filter mode-specific capability descriptions and
@@ -815,6 +1000,25 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        membership before replacement succeeds. Retired QUIC sockets drain
        accepted associations before closing. Explicit addresses correctly
        remain constraints.
+   * - Named PvD listeners (Section 4.7; RFC 9622 Section 7.2)
+     - ``verified`` for TCP, TLS/TCP, unicast UDP and QUIC
+     - ``tests/test_listener_views.py`` checks IPv4 and IPv6, per-view local
+       and peer resolution, cancellation, same-address network changes,
+       live rebinding and continued transfer by accepted peers on Linux and
+       macOS. ``tests/interop/linux_listener_views.sh`` checks identical
+       addresses and the same listener port on two isolated links. On one
+       device, overlapping views use distinct ephemeral ports or reject
+       ambiguous fixed ports. Routing marks alone cannot identify ingress.
+   * - Named PvD multicast (Section 10.5)
+     - ``verified`` for distinguishable memberships on Linux and macOS
+     - ``tests/test_multicast_views.py`` checks IPv4 and IPv6 ASM and
+       SSM, independent receiver groups, clone migration, publication
+       binding, failed replacement, withdrawal and scoped publisher DNS.
+       ``tests/interop/wildcard_udp.sh`` with ``--multicast-views``
+       repeats the same publisher tuple on two isolated Linux links and
+       moves the subscription. macOS tests replace the attachment on
+       loopback. This does not verify physical VPN handover, automatic
+       sender migration, or isolation of identical packets on one device.
    * - Message Framers
      - ``verified``
      - Framer events and actions are serialized per candidate. The
@@ -863,8 +1067,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        asymmetric 4/12 and 12/4 Mbit/s TCP paths and checks the receiving
        listener for each race, including missing and expired evidence and
        fallback when neither path meets both minimums.
-       Rates expire independently (five minutes by default, at most 64 per
-       cache entry). Subnet aggregation and persistent state are not integrated.
+       Rates expire independently on a monotonic clock (five minutes by
+       default, at most 64 per direction per cache entry). Subnet aggregation
+       and persistent state are not integrated.
        Isolated Connections do not opt into the kernel's TFO cookie cache.
    * - Connection pooling
      - ``missing``
@@ -927,26 +1132,43 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        of RFC 9622, ``tests/test_udp_dscp.py`` checks all six profiles on
        IPv4 and IPv6 loopback packets, including live changes, concurrent
        Listener peers, ECN preservation and recovery after a failed send.
+       On macOS, ``tests/test_multicast_dscp.py`` checks the same six profiles
+       and all four ECN values on native IPv4 and IPv6 multicast publications.
+       Receiver metadata and packet captures verify live changes, per-Message
+       overrides and restoration. Marking is advisory and needs access to
+       the publication socket; a binding without it still sends.
        Ordinary UDP enforces both
        no-fragmentation and no-segmentation per Message where the OS supports
        them. IPv4 loopback captures verify DF on initiating and shared Listener
        sockets, restoration for ordinary sends, and separate tests verify
-       message-local size errors followed by successful delivery. This does not
-       establish DF behavior for the optional multicast binding. Ordinary UDP
-       reports per-datagram ECN when available (RFC 9622 Section 9.3.3.1).
+       message-local size errors followed by successful delivery.
+       Native multicast publishers also enforce both flags when the
+       publication socket exposes the required control.
+       ``tests/test_multicast_fragmentation.py`` verifies IPv4 DF and IPv6
+       without Fragment headers, with and without Framer overhead, at Linux
+       loopback MTUs 1280 and 1500 and macOS MTU 16384. One byte over the
+       local interface limit produces a SendError without affecting the next
+       datagram. This does not establish a path MTU for every receiver.
+       Unicast and multicast UDP
+       report per-datagram ECN when available (RFC 9622 Section 9.3.3.1).
        IPv4 and IPv6 loopback tests cover all four codepoints on initiators
        and Listener peers, absent metadata on the same socket, and delivery
-       when ECN reporting is unsupported. The native multicast receiver does
-       not expose ECN. On ordinary Linux IPv4 sockets a pre-bind filter
+       when ECN reporting is unsupported. ``tests/test_multicast_ecn.py``
+       compares received Message metadata to captured IPv4 and IPv6 headers
+       for both ASM and SSM on Linux and macOS. The native subscription owns
+       membership; PyTAPS needs a readable UDP socket and packet information
+       to expose ECN. On ordinary Linux IPv4 sockets a pre-bind filter
        rejects missing checksums; unsupported strict IPv4 candidates are
        excluded on macOS and for the native multicast receiver. Native IPv6
        sockets disallow mapped IPv4. See the checksum evidence below.
        On Linux and Darwin, sustained kernel-timestamped arrivals can publish
        a per-peer receive peak. Wildcard IPv4 and IPv6 sockets attribute
        arrivals to the packet's destination and incoming network attachment,
-       not to the bind address or the last identifiable path. Sparse or capped traffic and buffered drains
-       do not qualify. This measures received UDP payload, not offered link
-       capacity. Multicast and unidentified wildcard paths remain unknown.
+       not to the bind address or the last identifiable path. ASM and SSM
+       use the validated group address, receiving network and publisher
+       address and port. Sparse or capped traffic, buffered drains and
+       unidentified paths do not qualify. This measures received UDP
+       payload, not offered link capacity.
    * - TLS over TCP
      - ``partial``
      - Real TLS handshakes, hostname identity, and exact certificate pinning
@@ -996,7 +1218,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        send demand contribute one association-wide rate from unique STREAM
        bytes and ACKed 1-RTT DATAGRAM payload. Overlapping writer waits and
        retransmitted bytes do not count twice; queued, declared-lost and
-       unacknowledged datagrams are not delivery evidence. Short
+       unacknowledged datagrams are not delivery evidence. A delayed ACK can
+       correct a recent loss once, without crediting a previous path's bytes
+       to the current rate. A loopback relay tests this reordering. Short
        transfers that never exhaust the write budget may yield no estimate.
        Independent quic-go loopback tests cover both endpoint roles, mixed
        bidi/uni streams and datagrams on one handshake, stream-local resets,
@@ -1020,9 +1244,17 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - Optional native bindings provide useful runtime support through final
        Endpoint modeling. Named-interface Listener memberships track dynamic
        System Policy make-before-break, and received flows are separated by
-       source address and port. A native any-source receiver is tested with
-       two IPv4 loopback publishers and independent application delivery
-       budgets. This does not establish cross-host multicast portability.
+       source address and port. Linux and macOS loopback checks cover a
+       shared receive cap and independent publisher estimates. On Linux,
+       ``tests/interop/multicast_throughput.sh`` verifies concurrent 4 and
+       12 Mbit/s publishers across IPv4 and IPv6, ASM and SSM, with and
+       without loss. Each publisher also has a deliberately backlogged
+       clone. Only one copy of each arriving payload counts. Section 10.5
+       receiver clones remain usable after the original closes; stopping
+       admission retains the membership for accepted receivers until the
+       last closes. Lost payload is excluded. Without timestamped packet
+       information the estimate stays unknown. This does not establish
+       cross-host multicast portability or sender-side delivery rates.
    * - MPTCP
      - ``missing``
      - No MPTCP transport mapping is implemented.
@@ -1078,7 +1310,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    check fragmentation protection for both flags. The 1,200-byte UDP
    payload budget is the starting size and the fallback for providers
    without discovery; probing does not guarantee an exact MTU.
-   Per-Message DSCP is verified for ordinary UDP only. TCP and TLS/TCP
+   Per-Message DSCP is verified for unicast and multicast UDP. TCP and TLS/TCP
    keep a socket-wide marking rather than switching DSCP between Messages
    (RFC 9623 Section 5.1.1). QUIC uses
    one outgoing profile per association, not per multiplexed Message

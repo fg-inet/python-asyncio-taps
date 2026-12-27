@@ -60,7 +60,7 @@ def parse_scoped(snapshot, interface, index):
                     raise ValueError("unusable server")
                 servers.append((value if zone else str(ip), port))
             domain = fields.get("domain", "").rstrip(".").lower()
-            if not servers or not 1 <= port <= 65535 or domain in routes:
+            if not servers or not 1 <= port <= 65535 or port == 853 or domain in routes:
                 raise ValueError("missing or ambiguous resolver")
             routes[domain] = tuple(servers)
         except ValueError as error:

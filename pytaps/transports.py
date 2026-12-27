@@ -8,10 +8,11 @@ import struct
 import sys
 import time
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from copy import deepcopy
 from weakref import WeakValueDictionary
 
+from . import network_views
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import FramerFailed, FramerStack
 from .message import MessageContext
@@ -21,12 +22,15 @@ from .tcp_metrics import (
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
-from .udp import prevent_fragmentation, send_with_controls, start_udp_metadata_reader, udp_message_limits, udp_payload_limit
+from .udp import (
+    multicast_interface, multicast_payload_limit, prevent_fragmentation, send_with_controls,
+    set_datagram_df, start_udp_metadata_reader, udp_message_limits, udp_payload_limit,
+)
 from .transportProperties import (
     PreferenceLevel,
     get_protocol_capabilities,
 )
-from .utility import ConnectionState, current_task_or_none, setup_logger
+from .utility import ConnectionState, current_task_or_none, path_satisfies_constraints, setup_logger
 
 try:
     import mctx_core
@@ -165,6 +169,14 @@ def _traffic_class_option(family):
     if family == socket.AF_INET6:
         return socket.IPPROTO_IPV6, "IPV6_TCLASS"
     return socket.IPPROTO_IP, "IP_TOS"
+
+
+def _set_dscp(sock, level, option, dscp):
+    """Replace only the DSCP bits and return the original traffic class."""
+    previous = sock.getsockopt(level, option)
+    ecn = previous & 3 if previous >= 0 else 0
+    sock.setsockopt(level, option, (dscp << 2) | ecn)
+    return previous
 
 
 class _QuicListenerTransport:
@@ -374,6 +386,13 @@ class PytapsQuicProtocol(
         self.association = association
         self._initial_transport = None
         self._initial_transport_token = object()
+        self._initial_transport_closed = asyncio.Event()
+
+    async def wait_connected(self):
+        # Both HandshakeCompleted and ConnectionTerminated wake this event.
+        # Unlike aioquic's shielded waiter, it leaves no pending exception
+        # when a losing or timed-out candidate closes during the handshake.
+        await self.association.wait_handshake_complete()
 
     def _create_stream(self, stream_id):
         reader, writer = super()._create_stream(stream_id)
@@ -463,6 +482,7 @@ class PytapsQuicProtocol(
             self.association._wake_transport_waiters()
 
     def connection_lost(self, exc):
+        self._initial_transport_closed.set()
         super().connection_lost(exc)
         if exc is not None:
             self.association.transport_lost(exc)
@@ -532,6 +552,7 @@ class QuicAssociationManager:
         self.server = None
         self._listener_accepting = False
         self._listener_draining = False
+        self._listener_endpoint = None
         self._listener_datagram_received = None
         self._listener_sender = None
         self.child_associations = set()
@@ -549,10 +570,13 @@ class QuicAssociationManager:
         self.datagram_transport = None
         self.pending_datagrams = []
         self.anchor_connection = None
+        self._group = None
+        self._group_context = None
         self._connect_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._migration_lock = asyncio.Lock()
         self._stream_open_lock = asyncio.Lock()
+        self._opening_clones = set()
         self._write_budget_lock = asyncio.Lock()
         self._passive_datagram_task = None
         self._background_tasks = set()
@@ -667,6 +691,10 @@ class QuicAssociationManager:
                 for task in self._background_tasks
                 if task is not current and not task.done()
             ]
+            tasks.extend(
+                member.race_task for member in self._opening_clones
+                if member.race_task is not None and member.race_task is not current and not member.race_task.done()
+            )
             if not tasks:
                 return
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -814,6 +842,7 @@ class QuicAssociationManager:
         return connection_context.get_network_id(
             interface_id,
             local_address=local_address,
+            endpoint=local_endpoint,
         )
 
     def _record_quic_performance(self, *, force=False):
@@ -955,9 +984,10 @@ class QuicAssociationManager:
             "remote_port": remote[1] if remote else None,
         }
 
-    @staticmethod
-    def _sync_transport_path(connection):
+    def _sync_transport_path(self, connection):
         for transport in connection.transports:
+            if getattr(transport, "association", None) is not self:
+                continue
             transport.local_endpoint = (
                 connection.local_endpoint.clone()
                 if connection.local_endpoint is not None
@@ -1213,6 +1243,7 @@ class QuicAssociationManager:
         sock = socket.socket(family, socket.SOCK_DGRAM)
         completed = False
         try:
+            network_views.bind_socket(sock, local_endpoint._attachment if local_endpoint else None)
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((bind_address, requested_port))
@@ -1257,6 +1288,7 @@ class QuicAssociationManager:
         sock = socket.socket(family, socket.SOCK_DGRAM)
         completed = False
         try:
+            network_views.bind_socket(sock, local_endpoint._attachment)
             if family == socket.AF_INET6:
                 sock.setsockopt(
                     socket.IPPROTO_IPV6,
@@ -1558,6 +1590,7 @@ class QuicAssociationManager:
             security_algorithms,
             allowed_security_protocols,
             cipher_suites,
+            remote_endpoint._attachment,
         )
 
     def _cache_client_session_ticket(self, ticket):
@@ -1785,22 +1818,52 @@ class QuicAssociationManager:
                     reader, writer = await self.protocol.create_stream(
                         is_unidirectional=is_unidirectional
                     )
-                    actual_stream_id = self._stream_id(writer)
-                    if actual_stream_id != stream_id:
-                        raise RuntimeError(
-                            "aioquic returned an unexpected stream ID"
-                        )
-                    # aioquic reserves an ID only when the stream is first
-                    # used. Materialize it now so concurrent Clone calls
-                    # cannot receive the same ID.
-                    quic.send_stream_data(stream_id, b"")
-                    self.protocol.transmit()
+                    try:
+                        if self._stream_id(writer) != stream_id:
+                            raise RuntimeError("aioquic returned an unexpected stream ID")
+                        # aioquic reserves an ID only on first use. Materialize
+                        # it before another Clone can get the same ID.
+                        quic.send_stream_data(stream_id, b"")
+                        self.protocol.transmit()
+                    except BaseException:
+                        # No QuicTransport owns this writer yet.
+                        self._discard_stream_writer(writer)
+                        raise
                     return reader, writer, stream_id
 
                 if not wait_for_credit:
                     return None
                 waiter = self._new_transport_state_waiter()
                 await self._wait_for_transport_state_change(waiter)
+
+    def _discard_stream_writer(self, writer):
+        adapter = getattr(writer, "transport", None)
+        abort = getattr(adapter, "abort", None)
+        try:
+            if callable(abort):
+                abort()
+                return
+        except NotImplementedError:
+            pass
+        if not hasattr(adapter, "_closing"):
+            writer.close()
+            return
+
+        # aioquic 1.3 inherits a stub abort(). A later StreamWriter.__del__
+        # must not send FIN on an ID reused after a failed allocation.
+        adapter._closing = True
+        stream_id = self._stream_id(writer)
+        quic = self.protocol._quic
+        if stream_id not in quic._streams:
+            self.protocol._stream_readers.pop(stream_id, None)
+            return
+        for operation in (quic.reset_stream, quic.stop_stream):
+            try:
+                operation(stream_id, QUIC_TAPS_ABORT_ERROR_CODE)
+            except (AssertionError, ValueError):
+                # Only one direction exists for a unidirectional stream.
+                pass
+        self.protocol.transmit()
 
     def _stream_buffered_bytes(self, stream_id):
         quic = getattr(self.protocol, "_quic", None)
@@ -2019,21 +2082,23 @@ class QuicAssociationManager:
                     self._delivery.leave(self.loop.time())
 
     def _attach_connection(self, connection, *, from_peer=False):
-        if self.anchor_connection is None:
+        if self._group is None:
             if from_peer:
                 connection.connection_group.add_connection(
                     connection,
                     from_peer=True,
                 )
-            self.anchor_connection = connection
-        elif (
-            connection.connection_group
-            is not self.anchor_connection.connection_group
-        ):
-            self.anchor_connection.connection_group.add_connection(
+            self._group = connection.connection_group
+            self._group_context = connection.connection_context
+        elif connection.connection_group is not self._group:
+            self._group.add_connection(
                 connection,
                 from_peer=from_peer,
             )
+        if self.anchor_connection is None:
+            self.anchor_connection = connection
+            if self.listener is None:
+                self._handshake_owner = connection
         self._update_endpoints_from_protocol(connection)
         self._initialize_connection_path(connection)
 
@@ -2064,11 +2129,9 @@ class QuicAssociationManager:
             if network_paths:
                 peername = getattr(network_paths[0], "addr", None)
         if peername:
-            resolved_remote = (
-                RemoteEndpoint()
-                .with_address(_normalize_quic_host(peername[0]))
-                .with_port(peername[1])
-            )
+            if resolved_remote is None:
+                resolved_remote = RemoteEndpoint()
+            resolved_remote.with_address(_normalize_quic_host(peername[0])).with_port(peername[1])
         if sockname:
             if resolved_local is None:
                 resolved_local = LocalEndpoint()
@@ -2078,7 +2141,7 @@ class QuicAssociationManager:
 
     def _update_endpoints_from_protocol(self, connection):
         local_endpoint, remote_endpoint = self._resolved_endpoints_from_protocol(
-            connection.local_endpoint,
+            self._listener_endpoint or connection.local_endpoint,
             connection.remote_endpoint,
         )
         connection.local_endpoint = local_endpoint
@@ -2110,10 +2173,13 @@ class QuicAssociationManager:
         :meth:`_client_socket` instead of the dual-stack wildcard.
         """
         loop = asyncio.get_running_loop()
-        infos = await loop.getaddrinfo(
+        # Discovery already selected a numeric address in its own DNS view.
+        # Only convert it to a sockaddr (including any IPv6 scope ID).
+        infos = socket.getaddrinfo(
             remote_host,
             remote_port,
             type=socket.SOCK_DGRAM,
+            flags=socket.AI_NUMERICHOST,
         )
         sock, family = self._client_socket(local_endpoint, remote_host)
         completed = False
@@ -2145,6 +2211,9 @@ class QuicAssociationManager:
             protocol.close()
             await protocol.wait_closed()
             transport.close()
+            # QUIC termination precedes asyncio releasing the UDP port.
+            # A rejected 0-RTT attempt may immediately rebind that port.
+            await protocol._initial_transport_closed.wait()
 
     async def connect_client(
         self,
@@ -2167,12 +2236,20 @@ class QuicAssociationManager:
             )
             remote_endpoint = remote_endpoint or connection.remote_endpoint
             local_endpoint = local_endpoint or connection.local_endpoint
+            if remote_endpoint.binding:
+                configuration.alpn_protocols = remote_endpoint.binding.offers(
+                    connection.security_parameters, remote_endpoint,
+                )["quic"]
             remote_host = (
                 remote_endpoint.socket_address()
                 or remote_endpoint.host_name
             )
-            if getattr(configuration, "server_name", None) is None:
-                configuration.server_name = remote_host
+            # A resolving branch can win for a different hostname than the
+            # first configured Endpoint. DNS targets are not peer identities.
+            configuration.server_name = (
+                getattr(connection.security_parameters, "server_name", None)
+                or remote_endpoint.host_name or remote_host
+            )
             self._handshake_owner = connection
             self._session_ticket_key = self._client_session_ticket_key(
                 connection,
@@ -2212,24 +2289,19 @@ class QuicAssociationManager:
                 configuration=configuration,
                 local_endpoint=local_endpoint,
             )
-            self.context_manager = context_manager
             try:
                 self.protocol = await context_manager.__aenter__()
+                self.context_manager = context_manager
                 self._terminated = False
                 self._termination_error = None
                 self.transport_state_changed()
                 if not early_data_available:
                     await self.complete_handshake(connection)
-            except BaseException as error:
+            except BaseException:
                 self._pending_client_session_tickets.clear()
-                if self.protocol is not None:
-                    await context_manager.__aexit__(
-                        type(error),
-                        error,
-                        error.__traceback__,
-                    )
-                self.protocol = None
-                self.context_manager = None
+                # The peer's ConnectionTerminated callback may already be
+                # closing this context. Serialize both exits under _close_lock.
+                await self.close_association()
                 raise
             return early_data_available
 
@@ -2256,6 +2328,8 @@ class QuicAssociationManager:
                 association=association,
             )
             association.protocol = protocol
+            # A new binding generation must not relabel an accepted association.
+            association._listener_endpoint = local_endpoint.clone()
             association._handshake_owner = listener
             self.child_associations.add(association)
             return protocol
@@ -2267,20 +2341,32 @@ class QuicAssociationManager:
                 ticket,
                 capacity=capacity,
                 lifetime=lifetime,
+                attachment=local_endpoint._attachment,
             )
 
-        self.server = await aioquic_serve(
-            local_endpoint.address,
-            local_endpoint.port,
+        def fetch_session_ticket(ticket_id):
+            return listener.connection_context.take_quic_server_session_ticket(
+                ticket_id, attachment=local_endpoint._attachment,
+            )
+
+        options = dict(
             configuration=configuration,
             create_protocol=create_protocol,
-            session_ticket_fetcher=(
-                listener.connection_context
-                .take_quic_server_session_ticket
-            ),
+            session_ticket_fetcher=fetch_session_ticket,
             session_ticket_handler=store_session_ticket,
             stream_handler=None,
         )
+        if local_endpoint._attachment:
+            from aioquic.asyncio.server import QuicServer
+
+            sock = network_views.listener_socket(local_endpoint, socket.SOCK_DGRAM)
+            try:
+                _, self.server = await self.loop.create_datagram_endpoint(lambda: QuicServer(**options), sock=sock)
+            except BaseException:
+                sock.close()
+                raise
+        else:
+            self.server = await aioquic_serve(local_endpoint.address, local_endpoint.port, **options)
         transport = getattr(self.server, "_transport", None)
         if transport is not None:
             self.fragmentation_effect = prevent_fragmentation(transport.get_extra_info("socket"))
@@ -2322,7 +2408,7 @@ class QuicAssociationManager:
         return sockname[1] if sockname else None
 
     def _should_close_if_unused(self):
-        if self.stream_transports or self.datagram_transport is not None:
+        if self.stream_transports or self.datagram_transport is not None or self._opening_clones:
             return False
         return (
             self.context_manager is not None
@@ -2333,7 +2419,7 @@ class QuicAssociationManager:
         )
 
     async def _close_if_unused(self):
-        if self.protocol is not None and self._should_close_if_unused():
+        if not self._terminated and self.protocol is not None and self._should_close_if_unused():
             await self.close_association()
 
     async def _send_replayable_early_message(
@@ -2426,6 +2512,8 @@ class QuicAssociationManager:
         self.datagram_transport = None
         self.pending_datagrams.clear()
         self.anchor_connection = None
+        self._group = None
+        self._group_context = None
         self._terminated = False
         self._closing = False
         self._termination_error = None
@@ -2474,6 +2562,36 @@ class QuicAssociationManager:
             use_session_ticket=False,
         )
         return True
+
+    async def open_clone(self, connection):
+        self._ensure_operational()
+        # Reserve before yielding: the peer can close the last existing
+        # stream before the task gets its first turn. Group shutdown owns
+        # the pending open, never the application's calling task.
+        self._opening_clones.add(connection)
+        try:
+            connection.race_task = self.loop.create_task(self._open_clone_member(connection))
+            await connection.race_task
+        finally:
+            if connection in self._opening_clones:
+                # Cancelled before the coroutine started.
+                self._opening_clones.remove(connection)
+                await self._close_if_unused()
+
+    async def _open_clone_member(self, connection):
+        try:
+            if connection.transport_properties.get("_pytaps.quicTransportMode") == "Datagram":
+                await self.open_datagram_connection(connection)
+            else:
+                await self.open_stream_connection(connection)
+            if connection.state is not ConnectionState.ESTABLISHED:
+                raise ConnectionAbortedError("QUIC clone stopped during establishment")
+        except BaseException as error:
+            await connection._discard_failed_clone(error)
+            raise
+        finally:
+            self._opening_clones.discard(connection)
+            await self._close_if_unused()
 
     async def open_stream_connection(
         self,
@@ -2531,7 +2649,6 @@ class QuicAssociationManager:
                     is_unidirectional=is_unidirectional,
                 )
             reader, writer, stream_id = stream
-            self._attach_connection(connection)
             transport = QuicTransport(
                 connection=connection,
                 local_endpoint=(
@@ -2581,7 +2698,6 @@ class QuicAssociationManager:
                 reader, writer, stream_id = await self.create_stream(
                     is_unidirectional=is_unidirectional,
                 )
-                self._attach_connection(connection)
                 transport = QuicTransport(
                     connection=connection,
                     local_endpoint=(
@@ -2661,13 +2777,8 @@ class QuicAssociationManager:
             protocol.transmit()
             return
         await self.wait_handshake_complete()
-        group_context = (
-            self.anchor_connection.connection_context
-            if self.anchor_connection is not None
-            else None
-        )
         connection = self.listener._new_connection(
-            connection_context=group_context,
+            connection_context=self._group_context,
         )
         connection.protocol = "quic"
         connection.quic_association = self
@@ -2693,7 +2804,7 @@ class QuicAssociationManager:
             self._attach_connection(connection, from_peer=True)
         except RuntimeError as exc:
             connection._report_connection_error(exc)
-            writer.close()
+            self._discard_stream_writer(writer)
             return
         transport = QuicTransport(
             connection=connection,
@@ -2709,15 +2820,7 @@ class QuicAssociationManager:
             initial_data_is_early=is_early_data,
         )
         self.register_stream(transport)
-        try:
-            await transport.passive_open_stream()
-        except BaseException:
-            await transport._close_raw(
-                abort=True,
-                error_code=QUIC_TAPS_ABORT_ERROR_CODE,
-                reason="Inbound QUIC stream setup failed",
-            )
-            raise
+        await self._open_passive_member(transport, transport.passive_open_stream)
 
     async def open_datagram_connection(
         self,
@@ -2753,7 +2856,6 @@ class QuicAssociationManager:
         except BaseException:
             await self._close_if_unused()
             raise
-        self._attach_connection(connection)
         self._configure_datagram_connection(connection)
         transport = QuicDatagramTransport(
             connection=connection,
@@ -2797,7 +2899,6 @@ class QuicAssociationManager:
                 raise RuntimeError(
                     "The QUIC peer did not negotiate RFC 9221 DATAGRAM support"
                 )
-            self._attach_connection(connection)
             self._configure_datagram_connection(connection)
             transport = QuicDatagramTransport(
                 connection=connection,
@@ -2984,13 +3085,8 @@ class QuicAssociationManager:
         if self._terminated or self._closing:
             self.pending_datagrams.clear()
             return
-        group_context = (
-            self.anchor_connection.connection_context
-            if self.anchor_connection is not None
-            else None
-        )
         connection = self.listener._new_connection(
-            connection_context=group_context,
+            connection_context=self._group_context,
         )
         connection.protocol = "quic"
         connection.quic_association = self
@@ -3010,7 +3106,24 @@ class QuicAssociationManager:
             listener=self.listener,
         )
         self.register_datagram(transport)
-        await transport.passive_open_datagram()
+        await self._open_passive_member(transport, transport.passive_open_datagram)
+
+    async def _open_passive_member(self, transport, activate):
+        connection = transport.connection
+        task = current_task_or_none()
+        if task in self._background_tasks:
+            connection.race_task = task
+        try:
+            await activate()
+        except BaseException as error:
+            try:
+                await transport._stop_framers()
+            finally:
+                connection._report_connection_error(error, suggest_reestablishment=False)
+                await transport.abort("Inbound QUIC member setup failed")
+            raise
+        finally:
+            connection.race_task = None
 
     def apply_keep_alive(self, transport):
         default = QUIC_DEFAULT_KEEP_ALIVE
@@ -3116,8 +3229,9 @@ class QuicAssociationManager:
         ]
         if self.datagram_transport is not None:
             candidates.append(self.datagram_transport.connection)
-        if candidates:
-            self.anchor_connection = candidates[0]
+        self.anchor_connection = candidates[0] if candidates else None
+        if self._handshake_owner is removed_connection:
+            self._handshake_owner = self.anchor_connection
 
     def stream_event_received(self, stream_id, error_code, operation):
         transport = self.streams_by_id.get(stream_id)
@@ -3135,7 +3249,24 @@ class QuicAssociationManager:
                 event.frame_type,
             )
         self._terminate_members(error)
+        # aioquic has finished the wire close. The application can leave the
+        # loop as soon as the last member wakes, before a cleanup task runs.
+        self._release_udp_transports()
         self.create_background_task(self.close_association())
+
+    def _release_udp_transports(self):
+        for transport in tuple(self._client_transports):
+            try:
+                transport.close()
+            except RuntimeError:
+                # The loop may already be closed during interpreter shutdown.
+                if not self.loop.is_closed():
+                    raise
+        self._client_transports.clear()
+        self._active_client_transport = None
+        self._active_client_transport_token = None
+        if self.parent is not None:
+            self.parent._close_listener_server_if_idle()
 
     def _terminate_members(self, error):
         if self._terminated:
@@ -3157,6 +3288,10 @@ class QuicAssociationManager:
         for task in list(self._background_tasks):
             if task is not current and not task.done():
                 task.cancel()
+        for connection in tuple(self._opening_clones):
+            task = connection.race_task
+            if task is not None and task is not current and not task.done():
+                task.cancel()
 
         transports = list(self.stream_transports)
         if self.datagram_transport is not None:
@@ -3168,6 +3303,11 @@ class QuicAssociationManager:
         self._passive_datagram_task = None
         for transport in transports:
             transport.association_terminated(error)
+        self._recv_capped_members.clear()
+        self.anchor_connection = None
+        self._handshake_owner = None
+        self._group = None
+        self._group_context = None
         if self.parent is not None:
             self.parent.child_associations.discard(self)
 
@@ -3210,21 +3350,9 @@ class QuicAssociationManager:
                     if callable(wait_closed):
                         await wait_closed()
             finally:
-                for client_transport in list(self._client_transports):
-                    try:
-                        client_transport.close()
-                    except RuntimeError:
-                        # The loop can already be closed when an association is
-                        # torn down during shutdown. Keep releasing the rest.
-                        pass
-                self._client_transports.clear()
-                self._active_client_transport = None
-                self._active_client_transport_token = None
                 self.protocol = None
                 self.context_manager = None
-                if self.parent is not None:
-                    self.parent.child_associations.discard(self)
-                    self.parent._close_listener_server_if_idle()
+                self._release_udp_transports()
                 await self._cancel_background_tasks()
 
     async def abort_association(self, reason="QUIC association aborted"):
@@ -3259,6 +3387,11 @@ class QuicAssociationManager:
         if callable(drain_completed):
             drain_completed(self)
         return True
+
+    def resume_listener(self):
+        self.server.datagram_received = self._listener_datagram_received
+        self._listener_accepting = True
+        self._listener_draining = False
 
     async def stop_listener(self, *, close_associations=False):
         self._listener_accepting = False
@@ -3432,6 +3565,9 @@ class TransportLayer(asyncio.Protocol):
     async def _activate_candidate(self):
         try:
             await self._start_framers()
+            if not path_satisfies_constraints(self.local_endpoint, self.connection.transport_properties,
+                                              self.connection.connection_context):
+                raise OSError("Candidate path no longer satisfies System Policy")
         except BaseException:
             await self._close_raw()
             raise
@@ -3450,6 +3586,28 @@ class TransportLayer(asyncio.Protocol):
         self._select_transport()
         self._commit_candidate()
         return True
+
+    def _commit_clone_properties(self):
+        # Do not change surviving members until establishment and
+        # Framer Start have succeeded on the new member.
+        overrides = self.connection._pending_clone_properties
+        if overrides is not None:
+            self.connection.connection_group._set_properties(overrides)
+            self.connection._pending_clone_properties = None
+        return overrides is not None
+
+    def _mark_socket_ready(self, *, stream_prefix=None):
+        is_clone = self._commit_clone_properties()
+        sockname = self.transport.get_extra_info("sockname") if self.transport else None
+        if sockname:
+            self.connection.note_path_change(
+                local_address=sockname[0],
+                local_port=sockname[1],
+                remote_address=self.remote_endpoint.address,
+                remote_port=self.remote_endpoint.port,
+                _update_group=not is_clone,
+            )
+        self.connection._mark_ready(stream_prefix=stream_prefix)
 
     async def wait_open(self):
         while self._open_task is None:
@@ -3543,25 +3701,23 @@ class TransportLayer(asyncio.Protocol):
         self._record_property_effect(property_name, effect)
         return True
 
-    def _apply_capacity_profile(self):
+    def _apply_capacity_profile(self, sock=None):
         profile = self.connection.transport_properties.get("connCapacityProfile")
         dscp = CAPACITY_PROFILE_DSCP[profile]
         peer_effect = getattr(self.transport, "capacity_profile_effect", None)
         if peer_effect is not None:
             self._record_property_effect("connCapacityProfile", peer_effect(dscp))
             return
-        sock = self._transport_socket()
+        if sock is None:
+            sock = self._transport_socket()
         effect = "unsupported"
         try:
             family = _tcp_ip_family(sock) if self.protocol_name in {"tcp", "tls-tcp"} else sock.family
             if family in (socket.AF_INET, socket.AF_INET6):
                 level, name = _traffic_class_option(family)
                 option = getattr(socket, name)
-                # Only replace the six DSCP bits. TCP may manage ECN itself,
-                # so compare the codepoint, not the entire traffic class.
-                current = sock.getsockopt(level, option)
-                ecn = current & 3 if current >= 0 else 0
-                sock.setsockopt(level, option, (dscp << 2) | ecn)
+                _set_dscp(sock, level, option, dscp)
+                # TCP may manage ECN itself, so compare only the codepoint.
                 if sock.getsockopt(level, option) >> 2 == dscp:
                     effect = f"applied:{name}:DSCP={dscp}"
         except (AttributeError, NotImplementedError, OSError):
@@ -4265,16 +4421,7 @@ class UdpTransport(FramedDatagramTransport):
                     ".")
         if not await self._activate_candidate():
             return
-        sockname = transport.get_extra_info("sockname") if transport else None
-        if sockname:
-            self.connection.note_path_change(
-                local_address=sockname[0],
-                local_port=sockname[1],
-                remote_address=self.remote_endpoint.address,
-                remote_port=self.remote_endpoint.port,
-            )
-        self.connection._mark_ready()
-        return
+        self._mark_socket_ready()
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
         """Send one whole UDP datagram."""
@@ -4396,6 +4543,10 @@ class UdpTransport(FramedDatagramTransport):
         self._ingress.reset_window()
         self._wildcard_ingress.clear()
 
+    def _take_over_ingress(self, previous):
+        self._wildcard_ingress, previous._wildcard_ingress = previous._wildcard_ingress, OrderedDict()
+        self._uncapped_since = previous._uncapped_since
+
     def _sample_ingress(self, size, addr, arrival, ingress_path):
         conn = self.connection
         if (arrival is None or self._recv_window.byte_limit is not None
@@ -4403,18 +4554,24 @@ class UdpTransport(FramedDatagramTransport):
                 or arrival < self._uncapped_since or not 0 <= time.time() - arrival <= 0.1):
             self._reset_ingress()
             return
-        local = self.transport.get_extra_info("sockname")
-        if not local:
+        # A multicast subscription owns the socket, not its per-publisher
+        # transports. Like wildcard listeners it needs a path on every packet.
+        multicast = self.local_endpoint is not None and self.local_endpoint.is_multicast
+        local = None if multicast else self.transport.get_extra_info("sockname")
+        if not multicast and not local:
             self._reset_ingress()
             return
-        if local[0] in ("0.0.0.0", "::"):
+        if multicast or local[0] in ("0.0.0.0", "::"):
             if ingress_path is None:
                 # Never borrow the previous datagram's path to fill a gap.
                 self._wildcard_ingress.clear()
                 return
             destination, interface = ingress_path
-            local = (destination, local[1])
-            network = conn.connection_context.get_network_id(interface, local_address=destination)
+            local = (destination, self.local_endpoint.port if multicast else local[1])
+            if multicast and self.local_endpoint.network_view:
+                network = conn._performance_network_id()
+            else:
+                network = conn.connection_context.get_network_id(interface, local_address=destination)
             meter = self._wildcard_ingress.get(ingress_path)
             if meter is None:
                 if len(self._wildcard_ingress) >= self.MAX_INGRESS_PATHS:
@@ -4438,7 +4595,10 @@ class UdpTransport(FramedDatagramTransport):
         if self._input_closed or self.checksum_mode == "send-only" or self.connection._is_terminal():
             return
         self._sample_ingress(len(data), addr, arrival, ingress_path)
-        if self._receive_queue_full(len(data)):
+        self._deliver_datagram(data, addr, ecn)
+
+    def _deliver_datagram(self, data, addr, ecn):
+        if self._input_closed or self.connection._close_requested or self._receive_queue_full(len(data)):
             return
         self.connection._mark_first_message()
         context = self._new_message_context(end_of_message=True)
@@ -4466,9 +4626,95 @@ class MulticastSendTransport(DatagramSendTransport):
         self.mctx_context = None
         self.publication = None
         self.async_publication = None
+        self._multicast_interface = None
+
+    def _publication_socket(self):
+        # mctx owns the descriptor. A short-lived duplicate shares its socket
+        # options but never takes ownership or keeps a closed publication alive.
+        try:
+            fd = self.publication.fileno()
+            if isinstance(fd, int) and fd >= 0:
+                family = socket.AF_INET6 if ":" in self.remote_endpoint.multicast_group else socket.AF_INET
+                return socket.fromfd(fd, family, socket.SOCK_DGRAM)
+        except (AttributeError, NotImplementedError, OSError, ValueError):
+            pass
+        return nullcontext(None)
 
     def apply_connection_properties(self, *, strict_property=None):
         self._apply_datagram_send_rate()
+        if strict_property in {None, "connCapacityProfile"}:
+            with self._publication_socket() as sock:
+                if strict_property is None:
+                    self._multicast_interface = multicast_interface(sock)
+                    if sock is None:
+                        self._record_property_effect("noFragmentation", "unsupported")
+                self._apply_capacity_profile(sock)
+
+    def message_size_limits(self):
+        limits = super().message_size_limits()
+        if self.publication is not None and self._multicast_interface:
+            limits["singularTransmissionMsgMaxLen"] = multicast_payload_limit(
+                self.publication, self._multicast_interface, self.remote_endpoint.multicast_group,
+            )
+        return limits
+
+    @contextmanager
+    def _unfragmented_publication(self, sock, size):
+        # Local multicast can be looped back *before* the kernel checks MTU.
+        # Recheck the encoded bytes after pacing, including on each retry.
+        limit = self.message_size_limits()["singularTransmissionMsgMaxLen"]
+        if limit and size > limit:
+            raise ValueError("Multicast UDP Message exceeds singularTransmissionMsgMaxLen")
+        try:
+            restore = set_datagram_df(sock, sock.family)
+        except (AttributeError, NotImplementedError, OSError) as exc:
+            self._record_property_effect("noFragmentation", "unsupported")
+            raise NotImplementedError("The multicast publisher cannot disable source fragmentation") from exc
+        try:
+            name = "IPV6_DONTFRAG" if sock.family == socket.AF_INET6 else "IPv4-DF"
+            self._record_property_effect("noFragmentation", f"per-packet:{name}")
+            yield
+        finally:
+            # A restore error must never cause a successful Send to be retried.
+            try:
+                sock.setsockopt(*restore)
+            except OSError:
+                logger.warning("Cannot restore multicast fragmentation policy", exc_info=True)
+
+    def _publish(self, data, profile, *, unfragmented=False):
+        if self.local_endpoint and self.local_endpoint._attachment:
+            network_views.current(self.connection.connection_context, self.local_endpoint)
+        # Compare the Send snapshot with the live default on *each* attempt:
+        # either pacing or a would-block retry can span a profile change.
+        override = profile is not None and profile != self.connection.transport_properties.get("connCapacityProfile")
+        if not override and not unfragmented:
+            return self.publication.send(data)
+
+        with self._publication_socket() as sock, (
+            self._unfragmented_publication(sock, len(data)) if unfragmented else nullcontext()
+        ):
+            if not override:
+                return self.publication.send(data)
+            try:
+                level, name = _traffic_class_option(sock.family)
+                option = getattr(socket, name)
+                dscp = CAPACITY_PROFILE_DSCP[profile]
+                previous = _set_dscp(sock, level, option, dscp)
+            except (AttributeError, NotImplementedError, OSError):
+                # Advisory marking must not prevent an otherwise valid Send.
+                self._record_property_effect("msgCapacityProfile", "unsupported")
+                return self.publication.send(data)
+            try:
+                self._record_property_effect("msgCapacityProfile", f"per-packet:{name}:DSCP={dscp}")
+                return self.publication.send(data)
+            finally:
+                # Never yield with a temporary mark installed, even on failure.
+                try:
+                    sock.setsockopt(level, option, previous)
+                except OSError:
+                    # A restore error is not a failed publication. In particular,
+                    # never retry an already transmitted datagram.
+                    self._apply_capacity_profile(sock)
 
     async def active_open(self, transport):
         _require_mctx_core()
@@ -4480,12 +4726,16 @@ class MulticastSendTransport(DatagramSendTransport):
         if self.local_endpoint and self.local_endpoint.port:
             source_port = self.local_endpoint.port
 
-        interface = self.local_endpoint.interface if self.local_endpoint else None
+        # Candidate expansion has already resolved a named interface to
+        # a source address. mctx's interface argument accepts IPs, not names.
         interface = getattr(
             self.connection._originating_preconnection,
             "multicast_interface_address",
-            interface,
-        )
+            None,
+        ) or source
+        scope = self.local_endpoint._attachment if self.local_endpoint else None
+        if scope and interface != source:
+            raise OSError("Multicast interface conflicts with the selected network view")
         ttl = self.remote_endpoint.hop_limit
         if ttl is None:
             ttl = getattr(
@@ -4509,6 +4759,11 @@ class MulticastSendTransport(DatagramSendTransport):
             ttl=ttl,
             loopback=loopback,
         )
+        if scope:
+            with self._publication_socket() as sock:
+                if sock is None:
+                    raise OSError("Cannot bind this multicast publication to its network view")
+                network_views.bind_socket(sock, scope)
         self.async_publication = mctx_core.AsyncPublication(
             self.publication,
             loop=self.loop,
@@ -4525,6 +4780,7 @@ class MulticastSendTransport(DatagramSendTransport):
         )
         if not await self._activate_candidate():
             return
+        is_clone = self._commit_clone_properties()
         self.connection.multicast_open = True
         if local_addr:
             self.connection.note_path_change(
@@ -4532,12 +4788,12 @@ class MulticastSendTransport(DatagramSendTransport):
                 local_port=local_addr[1],
                 remote_address=self.remote_endpoint.multicast_group,
                 remote_port=self.remote_endpoint.port,
+                _update_group=not is_clone,
             )
         self.connection._mark_ready()
 
     async def write(self, data, message_context, end_of_message, send_call_id=None):
-        if message_context.no_fragmentation or message_context.no_segmentation:
-            raise NotImplementedError("The multicast publisher cannot disable source fragmentation")
+        unfragmented = message_context.no_fragmentation or message_context.no_segmentation
         try:
             prepared = await self._prepare_udp_send(data, message_context, end_of_message)
             if prepared is None:
@@ -4548,7 +4804,7 @@ class MulticastSendTransport(DatagramSendTransport):
             while await self._wait_for_send_budget(payload_size, message_context):
                 try:
                     # Check the live cap, publish and charge with no intervening await.
-                    report = self.publication.send(data)
+                    report = self._publish(data, message_context.capacity_profile, unfragmented=unfragmented)
                 except BlockingIOError:
                     await self._wait_for_send_change(retry_delay, message_context)
                     retry_delay = min(0.05, 2 * retry_delay)
@@ -4583,22 +4839,47 @@ class MulticastSendTransport(DatagramSendTransport):
     async def _write_raw(self, data):
         if isinstance(data, str):
             data = data.encode()
+        if self.local_endpoint and self.local_endpoint._attachment:
+            while True:
+                try:
+                    return self._publish(data, None)
+                except BlockingIOError:
+                    await asyncio.sleep(0.01)
         return await self.async_publication.send(data)
 
     async def _close_raw(self):
-        if not self._raw_close_waiter.done():
-            self._raw_close_waiter.set_result(None)
+        if self._raw_close_waiter.done():
+            return
+        self._raw_close_waiter.set_result(None)
         self._wake_datagram_writers()
-        if self.publication is not None:
-            self.publication.remove()
+        if self.connection.transports[:1] == [self]:
+            self.connection.multicast_open = False
+        publication = self.publication
         self.publication = None
         self.async_publication = None
-        self.mctx_context = None
+        try:
+            if publication is not None:
+                publication.remove()
+        finally:
+            self.mctx_context = None
+
+    async def abort(self, reason):
+        if self.framer_stack is not None:
+            # A Framer can be blocked on application work, not the rate window.
+            await self._cancel_send_tasks()
+        elif self._send_tasks:
+            # Connection.abort has already failed the Sends. Let paced writers
+            # observe the terminal state instead of propagating CancelledError.
+            self._wake_datagram_writers()
+            await asyncio.gather(*self._send_tasks, return_exceptions=True)
+        await self.close()
 
     async def close(self):
         logger.info("Closing multicast sender.")
-        await self._stop_framers()
-        await self._close_raw()
+        try:
+            await self._stop_framers()
+        finally:
+            await self._close_raw()
         self.connection._report_closed()
 
     async def read(self, min_incomplete_length, max_length):
@@ -4850,6 +5131,10 @@ class QuicTransport(FramedStreamTransport):
             self._reader_task = self.loop.create_task(self._pump_reader())
         if not await self._activate_candidate():
             return False
+        # Only the winner may publish its validated path to the Connection
+        # and its group. Other candidates may still be starting Framers.
+        self.association._attach_connection(self.connection)
+        self._commit_clone_properties()
         self.connection.quic_association = self.association
         if self.can_receive and self._reader_task is None:
             self._reader_task = self.loop.create_task(self._pump_reader())
@@ -5039,6 +5324,12 @@ class QuicTransport(FramedStreamTransport):
                 return
             self._raw_closed = True
             self._cancel_delivery_timeout()
+            # A FIN on an unused stream would make a failed Clone appear
+            # as a successful empty stream to the peer (especially for uni,
+            # where no STOP_SENDING can follow).
+            if self.connection._pending_clone_properties is not None:
+                abort = True
+                error_code = QUIC_TAPS_ABORT_ERROR_CODE
             self._signal_stream_shutdown(
                 abort=abort,
                 error_code=error_code,
@@ -5324,6 +5615,8 @@ class QuicDatagramTransport(FramedDatagramTransport):
     async def active_open_datagram(self):
         if not await self._activate_candidate():
             return False
+        self.association._attach_connection(self.connection)
+        self._commit_clone_properties()
         self.connection.quic_association = self.association
         self.connection._mark_ready()
         return True
@@ -5632,6 +5925,15 @@ class TcpTransport(FramedStreamTransport):
     async def active_open(self, transport):
         self.transport = transport
         logger.info("Connected successfully on TCP.")
+        if self.protocol_name == "tls-tcp" and self.remote_endpoint.binding:
+            binding = self.remote_endpoint.binding
+            offers = binding.offers(self.connection.security_parameters, self.remote_endpoint)["tls-tcp"]
+            negotiated = transport.get_extra_info("ssl_object").selected_alpn_protocol()
+            # Only HTTPS has an implicit HTTP/1.1 mode on a non-ALPN peer.
+            if negotiated is None and binding.rdtype == "HTTPS":
+                negotiated = "http/1.1"
+            if negotiated not in offers:
+                raise ssl.SSLError("TLS peer did not negotiate a supported application protocol")
         if not await self._activate_candidate():
             return
         if self._tls_session_key is not None:
@@ -5640,15 +5942,7 @@ class TcpTransport(FramedStreamTransport):
                 self._tls_session_key, transport.get_extra_info("ssl_object"),
                 policy.session_cache_capacity, policy.session_cache_lifetime, self._tls_offered_id,
             )
-        sockname = transport.get_extra_info("sockname")
-        if sockname:
-            self.connection.note_path_change(
-                local_address=sockname[0],
-                local_port=sockname[1],
-                remote_address=self.remote_endpoint.address,
-                remote_port=self.remote_endpoint.port,
-            )
-        self.connection._mark_ready(stream_prefix=self.fast_open_prefix)
+        self._mark_socket_ready(stream_prefix=self.fast_open_prefix)
         self._sample_tcp_rtt()
 
     def _capture_tls_ticket(self):

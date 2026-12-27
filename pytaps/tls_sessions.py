@@ -79,7 +79,7 @@ def client_key(params, context, remote, name):
             context.verify_flags, context.hostname_checks_common_name,
             context.minimum_version, context.maximum_version, context.options,
             tuple(c["id"] for c in context.get_ciphers()), tuple(params.alpn_protocols),
-            params.session_cache_capacity, params.session_cache_lifetime)
+            params.session_cache_capacity, params.session_cache_lifetime, remote._attachment)
 
 
 def _wrap_bio(context, incoming, outgoing, server_side=False, server_hostname=None, session=None):

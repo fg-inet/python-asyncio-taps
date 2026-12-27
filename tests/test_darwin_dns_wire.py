@@ -144,6 +144,14 @@ async def test_native_vpn_dns_lifecycle():
         assert first.remote_address == vpn.ipv4
         assert (await leaves(pre))[0].resolution_source == "cache" and len(vpn.queries) == 1
 
+        automatic = template()
+        automatic.local_endpoint = taps.LocalEndpoint().with_address("0.0.0.0")
+        monitor = taps.SystemPolicyMonitor(automatic.connection_context, taps.ProvisioningDomainPolicyProvider())
+        await monitor.refresh()
+        detected, = await leaves(automatic)
+        assert detected.local_endpoint.network_view == "darwin:" + vpn_id
+        assert detected.remote_address == vpn.ipv4 and not public.queries
+
         vpn.hold = True
         vpn.arrived.clear()
         pending = asyncio.create_task(lookup(pre, path, "late.split.test", 80, "tcp", socket.AF_INET))
@@ -151,6 +159,8 @@ async def test_native_vpn_dns_lifecycle():
             await asyncio.wait_for(vpn.arrived.wait(), 5)
             await publish(vpn_key, new.server, vpn_id)
             await wait_scoped(((address, new.server["port"]),))
+            assert await monitor.refresh()
+            assert (await leaves(automatic))[0].remote_address == new.ipv4
             second, = await leaves(pre)
             assert second.remote_address == new.ipv4 and second.resolution_source == "dns"
             vpn.transport.sendto(*vpn.pending)
@@ -172,6 +182,8 @@ async def test_native_vpn_dns_lifecycle():
         assert any(name == "timeout.split.test." for _, name, _ in new.queries)
         await scutil(f"remove {vpn_key}\n")
         await wait_scoped(())
+        await monitor.refresh()
+        assert not await leaves(automatic)
         assert not await leaves(pre)
         with pytest.raises(OSError):
             await lookup(pre, path, "removed.split.test", 80, "tcp", socket.AF_INET)

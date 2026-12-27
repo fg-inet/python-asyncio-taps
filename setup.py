@@ -62,6 +62,7 @@ setup(
     python_requires=">=3.10",
     install_requires=[
         "dnspython>=2.7,<3",
+        "httpcore[asyncio,http2]>=1.0.9,<2",
         "netifaces>=0.11",
     ],
     extras_require={
@@ -83,6 +84,7 @@ setup(
         ],
         "system-policy": [
             "pyobjc-framework-Network>=12.2.1; sys_platform == 'darwin'",
+            "pyobjc-framework-SystemConfiguration>=12.2.1; sys_platform == 'darwin'",
         ],
         "dev": [
             "ruff>=0.11",

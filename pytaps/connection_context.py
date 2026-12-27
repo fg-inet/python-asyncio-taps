@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from copy import deepcopy
 
+from . import network_views
 from .endpoint import LocalEndpoint
 from .tls_sessions import TlsClientSessions
 from .utility import EVENT_HISTORY_LIMIT, schedule_callback
@@ -175,11 +176,11 @@ class ConnectionContext:
         }
 
     @staticmethod
-    def _clear_expired_performance_metrics(entry, now):
+    def _clear_expired_performance_metrics(entry, now, elapsed):
         for key in ("_sendRates", "_recvRates"):
             rates = entry[key]
-            if any(expiry <= now for expiry, _ in rates):
-                entry[key] = tuple(item for item in rates if item[0] > now)
+            if any(expiry <= elapsed for expiry, _ in rates):
+                entry[key] = tuple(item for item in rates if item[0] > elapsed)
         rtt_expires_at = entry.get("rttExpiresAt")
         if rtt_expires_at is not None and rtt_expires_at <= now:
             entry.update(
@@ -229,8 +230,9 @@ class ConnectionContext:
 
     def _prune_performance_cache(self):
         now = time.time()
+        elapsed = time.monotonic()
         for key, entry in list(self._performance_cache.items()):
-            self._clear_expired_performance_metrics(entry, now)
+            self._clear_expired_performance_metrics(entry, now, elapsed)
             if (
                 not entry["rttSamples"]
                 and not entry["_sendRates"]
@@ -332,10 +334,13 @@ class ConnectionContext:
         )
         now = time.time()
 
+        # Rate samples have private TTLs, not wall-clock timestamps. A clock
+        # adjustment must neither evict a fresh peak nor extend a stale one.
+        rate_deadline = time.monotonic() + throughput_lifetime
         for field, value in (("_sendRates", rate), ("_recvRates", recv_rate)):
             if value is not None and throughput_lifetime > 0:
                 # Neither a slower transfer nor reverse traffic extends a peak.
-                entry[field] = (entry[field] + ((now + throughput_lifetime, value),))[-PERFORMANCE_SAMPLE_LIMIT:]
+                entry[field] = (entry[field] + ((rate_deadline, value),))[-PERFORMANCE_SAMPLE_LIMIT:]
 
         if rtt is not None and rtt_lifetime > 0:
             previous_smoothed = entry["smoothedRtt"]
@@ -433,6 +438,13 @@ class ConnectionContext:
             self._performance_cache.popitem(last=False)
         return True
 
+    @staticmethod
+    def _is_group_address(address):
+        try:
+            return ipaddress.ip_address(address).is_multicast
+        except ValueError:
+            return False
+
     def _matching_performance_entries(
         self,
         local_path,
@@ -471,7 +483,7 @@ class ConnectionContext:
                 for candidate in candidates
                 if candidate[1]["localAddress"] == local_address
             ]
-            if exact:
+            if exact or self._is_group_address(local_address):
                 candidates = exact
             else:
                 # Unbound attempts can inform this route; measurements from
@@ -637,6 +649,10 @@ class ConnectionContext:
         # An unbound candidate may match multiple source addresses. Keep their
         # directional peaks paired rather than inventing a combined path.
         entries = self._matching_performance_entries(local, remote, protocol, network_id)
+        if self._performance_path_parts(local)[0] is None:
+            # A receive group is not a possible local source for a unicast
+            # race, even when the publisher also serves the same UDP port.
+            entries = [e for e in entries if not self._is_group_address(e["localAddress"])]
         return (self._throughput_summary((entry,)) for entry in entries)
 
     @staticmethod
@@ -744,10 +760,12 @@ class ConnectionContext:
         *,
         capacity=None,
         lifetime=None,
+        attachment=None,
     ):
+        key = bytes(ticket.ticket)
         return self._cache_quic_session_ticket(
             self._quic_server_session_tickets,
-            bytes(ticket.ticket),
+            key if attachment is None else (attachment, key),
             ticket,
             capacity=capacity,
             lifetime=lifetime,
@@ -764,14 +782,12 @@ class ConnectionContext:
         self._quic_server_session_tickets.move_to_end(key)
         return entry["ticket"]
 
-    def take_quic_server_session_ticket(self, ticket_id):
+    def take_quic_server_session_ticket(self, ticket_id, *, attachment=None):
         self._prune_quic_session_cache(
             self._quic_server_session_tickets
         )
-        entry = self._quic_server_session_tickets.pop(
-            bytes(ticket_id),
-            None,
-        )
+        key = bytes(ticket_id)
+        entry = self._quic_server_session_tickets.pop(key if attachment is None else (attachment, key), None)
         return entry["ticket"] if entry is not None else None
 
     def clear_quic_session_tickets(self, *, client=True, server=True):
@@ -911,13 +927,22 @@ class ConnectionContext:
         available=True,
         preference_adjustment=0,
         pvd_id=None,
+        interface_type=None,
+        pvd_type=None,
+        pvd_types=None,
+        metered=None,
         supports_temporary_address=True,
         relative_cost="normal",
     ):
+        previous = self.interface_policy.get(interface_id)
         self.interface_policy[interface_id] = {
             "available": available,
             "preferenceAdjustment": preference_adjustment,
             "pvdId": pvd_id,
+            **({"interfaceType": interface_type} if interface_type is not None else {}),
+            **({"pvdType": pvd_type} if pvd_type is not None else {}),
+            **({"pvdTypes": deepcopy(pvd_types)} if pvd_types is not None else {}),
+            **({"metered": metered} if metered is not None else {}),
             "supportsTemporaryAddress": supports_temporary_address,
             "relativeCost": relative_cost,
             "lastUpdated": time.time(),
@@ -925,9 +950,17 @@ class ConnectionContext:
         self._mark_manual_policy_update()
         self._invalidate_dns([interface_id], [])
         self._notify_subscribers("interface_policy_updated", interface=interface_id)
+        self._notify_policy_listeners({"interfaces": {
+            interface_id: {"previous": previous, "current": self.interface_policy[interface_id]},
+        }})
 
-    def set_pvd_policy(self, pvd_id, *, available=True, preference_adjustment=0):
+    def set_pvd_policy(self, pvd_id, *, available=True, preference_adjustment=0,
+                       pvd_type=None, pvd_types=None, metered=None):
+        previous = self.pvd_policy.get(pvd_id)
         self.pvd_policy[pvd_id] = {
+            **({"pvdType": pvd_type} if pvd_type is not None else {}),
+            **({"pvdTypes": deepcopy(pvd_types)} if pvd_types is not None else {}),
+            **({"metered": metered} if metered is not None else {}),
             "available": available,
             "preferenceAdjustment": preference_adjustment,
             "lastUpdated": time.time(),
@@ -935,6 +968,9 @@ class ConnectionContext:
         self._mark_manual_policy_update()
         self._invalidate_dns([], [pvd_id])
         self._notify_subscribers("pvd_policy_updated", pvd=pvd_id)
+        self._notify_policy_listeners({"pvds": {
+            pvd_id: {"previous": previous, "current": self.pvd_policy[pvd_id]},
+        }})
 
     def set_address_family_policy(self, family, preference_adjustment=0):
         normalized = family.lower()
@@ -1119,6 +1155,8 @@ class ConnectionContext:
             policy = dict(raw_policy)
             values = {
                 **({"dnsServers": deepcopy(policy["dnsServers"])} if "dnsServers" in policy else {}),
+                **({"mdns": policy["mdns"]} if "mdns" in policy else {}),
+                **{k: deepcopy(policy[k]) for k in ("pvdType", "pvdTypes", "metered") if k in policy},
                 "available": self._policy_value(
                     policy,
                     "available",
@@ -1189,6 +1227,8 @@ class ConnectionContext:
                 interface_id: deepcopy(dict(values))
                 for interface_id, values in interfaces.items()
             }
+            for interface in interfaces.values():
+                network_views.validate_policy(interface)
         protocols = policy.get("protocols")
         if protocols is not None:
             protocols = {
@@ -1273,6 +1313,10 @@ class ConnectionContext:
                 connection._handle_system_policy_update,
                 changes,
             )
+        self._notify_policy_listeners(changes)
+        return True
+
+    def _notify_policy_listeners(self, changes):
         for listener in list(self._listeners):
             if listener.loop.is_closed():
                 continue
@@ -1280,7 +1324,6 @@ class ConnectionContext:
                 listener._handle_system_policy_update,
                 changes,
             )
-        return True
 
     @staticmethod
     def _interface_preference(policy):
@@ -1306,23 +1349,11 @@ class ConnectionContext:
         for interface_id, policy in interfaces:
             if policy.get("available") is False:
                 continue
-            for address_entry in policy.get("addresses", ()):
-                address = (
-                    address_entry.get("address")
-                    if isinstance(address_entry, dict)
-                    else address_entry
-                )
-                if not address:
-                    continue
-                try:
-                    parsed = ipaddress.ip_address(address)
-                except ValueError:
-                    continue
-                if (
-                    parsed.is_unspecified
-                    or parsed.is_multicast
-                    or parsed.is_link_local
-                ):
+            if "views" in policy:
+                endpoints.extend(network_views.bindings(self, LocalEndpoint(), interface_id, policy))
+                continue
+            for parsed, _ in network_views.addresses(policy):
+                if parsed.is_link_local:
                     continue
                 endpoint = (
                     LocalEndpoint()
@@ -1367,8 +1398,10 @@ class ConnectionContext:
                     return interface_id
         return None
 
-    def get_network_id(self, interface_id=None, *, local_address=None):
+    def get_network_id(self, interface_id=None, *, local_address=None, endpoint=None):
         """Return the policy-provided network attachment identity."""
+        if endpoint is not None and endpoint._attachment:
+            return endpoint._attachment
         if interface_id is None:
             interface_id = self.get_interface_for_address(local_address)
         if interface_id is None:
@@ -1410,7 +1443,9 @@ class ConnectionContext:
         reason=None,
         penalty=2,
         lifetime=60,
+        network_id=None,
     ):
+        local_path = self._scoped_path(local_path, network_id)
         key = (local_path, remote_path)
         now = time.time()
         expires_at = now + lifetime if lifetime is not None else None
@@ -1443,7 +1478,8 @@ class ConnectionContext:
             remote_path=remote_path,
         )
 
-    def get_path_advisory(self, local_path, remote_path):
+    def get_path_advisory(self, local_path, remote_path, *, network_id=None):
+        local_path = self._scoped_path(local_path, network_id)
         candidates = []
         exact_key = (local_path, remote_path)
         exact_advisory = self.path_advisories.get(exact_key)
@@ -1547,6 +1583,12 @@ class ConnectionContext:
             success=success,
         )
 
+    @staticmethod
+    def _scoped_path(local_path, network_id):
+        if isinstance(network_id, network_views.Attachment):
+            return (*(local_path or (None, None)), network_id)
+        return local_path
+
     def record_candidate_outcome(
         self,
         local_path,
@@ -1554,8 +1596,12 @@ class ConnectionContext:
         protocol,
         success,
         error=None,
+        *,
+        network_id=None,
     ):
-        self.record_protocol_outcome(protocol, success, error)
+        if not isinstance(network_id, network_views.Attachment):
+            self.record_protocol_outcome(protocol, success, error)
+        local_path = self._scoped_path(local_path, network_id)
         key = (local_path, remote_path)
         entry = self.path_cache.setdefault(
             key,
@@ -1583,7 +1629,8 @@ class ConnectionContext:
         entry["lastProtocol"] = protocol
         entry["lastUpdated"] = time.time()
 
-    def record_path_use(self, local_path, remote_path, protocol=None):
+    def record_path_use(self, local_path, remote_path, protocol=None, *, network_id=None):
+        local_path = self._scoped_path(local_path, network_id)
         key = (local_path, remote_path)
         entry = self.path_cache.setdefault(
             key,
@@ -1633,6 +1680,7 @@ class ConnectionContext:
         *,
         network_id=None,
     ):
+        local_path = self._scoped_path(local_path, network_id)
         advisory_penalty = 0
         advisory_candidates = []
         exact_advisory = self.path_advisories.get((local_path, remote_path))
@@ -1696,23 +1744,36 @@ class ConnectionContext:
                         entry["address"],
                     )
                 )
-        self.alternate_remotes[base_remote] = retained
+        if retained:
+            self.alternate_remotes[base_remote] = retained
+        else:
+            self.alternate_remotes.pop(base_remote, None)
         return filtered
 
     def _invalidate_dns(self, interfaces, pvds):
         if not interfaces and not pvds:
             return
-        for kind, names in (("interface", interfaces), ("pvd", pvds)):
+        changed_views = set()
+        if isinstance(interfaces, dict):
+            for interface, change in interfaces.items():
+                before = network_views.policies(change["previous"] or {})
+                after = network_views.policies(change["current"])
+                for name in (before.keys() | after.keys()) - {None}:
+                    if not network_views.same_attachment(before.get(name), after.get(name)):
+                        changed_views.add((interface, name))
+        for kind, names in (("interface", interfaces), ("pvd", pvds), ("view", changed_views)):
             for name in names:
                 scope = kind, name
                 self._dns_epochs[scope] = self._dns_epochs.get(scope, 0) + 1
         for key in list(self.resolution_cache):
             view = key[0]
-            if view.interface in interfaces or view.pvd in pvds:
+            if (view.pvd in pvds or (view.interface, view.name) in changed_views
+                    or (view.interface in interfaces and (view.name is None or not isinstance(interfaces, dict)))):
                 del self.resolution_cache[key]
 
-    def dns_view_epoch(self, interface, pvd):
-        return (self._dns_epochs.get(("interface", interface), 0), self._dns_epochs.get(("pvd", pvd), 0))
+    def dns_view_epoch(self, interface, pvd, name=None):
+        key = ("interface", interface) if name is None else ("view", (interface, name))
+        return (self._dns_epochs.get(key, 0), self._dns_epochs.get(("pvd", pvd), 0))
 
     def observe_link_dns(self, interface, settings):
         if self._link_dns.get(interface) != settings:
@@ -1901,6 +1962,7 @@ class ConnectionContext:
             "resolutionCache": [
                 {
                     "path": view.interface,
+                    **({"view": view.name} if view.name is not None else {}),
                     "network": view.network,
                     "pvd": view.pvd,
                     "hostName": host_name,

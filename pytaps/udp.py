@@ -1,4 +1,4 @@
-"""Per-message controls and receive metadata for ordinary unicast UDP sockets."""
+"""Per-message controls and receive metadata for UDP sockets."""
 import ipaddress
 import errno
 import socket
@@ -6,6 +6,7 @@ import struct
 import sys
 from contextlib import ExitStack
 
+from . import network_views
 from .transportProperties import PreferenceLevel
 
 
@@ -51,13 +52,14 @@ def _require_udp_checksum(sock):
     sock.setsockopt(socket.SOL_SOCKET, option, program)
 
 
-async def open_udp_endpoint(loop, factory, mode, *, local_addr=None, remote_addr=None):
+async def open_udp_endpoint(loop, factory, mode, *, local_addr=None, remote_addr=None, attachment=None):
     """Install ingress policy before bind: even already-queued packets matter."""
     host = (remote_addr or local_addr)[0]
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_DGRAM)
     try:
         sock.setblocking(False)
+        network_views.bind_socket(sock, attachment)
         if mode == "kernel-filter":
             _require_udp_checksum(sock)
         elif mode == "native-ipv6":
@@ -184,29 +186,46 @@ def _enable_receive_path(sock):
         return None
 
 
-def _received_path(ancillary, flags, spec):
-    if spec is None:
-        return None
-    invalid = socket.MSG_CTRUNC | socket.MSG_TRUNC | getattr(socket, "MSG_BCAST", 0) | getattr(socket, "MSG_MCAST", 0)
-    if flags & invalid:
-        return None
+def _packet_info(ancillary, spec):
+    """Return the destination, incoming interface index and IPv4 routing address."""
     level, kind, layout = spec
     values = [value for lev, code, value in ancillary if (lev, code) == (level, kind)]
     if len(values) != 1 or len(values[0]) != layout.size:
         return None
     if level == socket.IPPROTO_IP:
         index, route_addr, destination = layout.unpack(values[0])
-        if route_addr != bytes(4) and route_addr != destination:
-            return None  # e.g. a subnet broadcast, not the unicast local address
-    else:
-        destination, index = layout.unpack(values[0])
-    address = ipaddress.ip_address(destination)
-    if (not index or address.is_unspecified or address.is_multicast or destination == b"\xff" * 4
-            or getattr(address, "ipv4_mapped", None) is not None):
+        return destination, index, route_addr
+    destination, index = layout.unpack(values[0])
+    return destination, index, None
+
+
+def _ingress_interface(index):
+    if not index:
         return None
     try:
-        interface = socket.if_indextoname(index)
+        return socket.if_indextoname(index)
     except (AttributeError, OSError, ValueError, OverflowError):
+        return None
+
+
+def _received_path(ancillary, flags, spec):
+    if spec is None:
+        return None
+    invalid = socket.MSG_CTRUNC | socket.MSG_TRUNC | getattr(socket, "MSG_BCAST", 0) | getattr(socket, "MSG_MCAST", 0)
+    if flags & invalid:
+        return None
+    info = _packet_info(ancillary, spec)
+    if info is None:
+        return None
+    destination, index, route_addr = info
+    if route_addr is not None and route_addr != bytes(4) and route_addr != destination:
+        return None  # e.g. a subnet broadcast, not the unicast local address
+    address = ipaddress.ip_address(destination)
+    if (address.is_unspecified or address.is_multicast or destination == b"\xff" * 4
+            or getattr(address, "ipv4_mapped", None) is not None):
+        return None
+    interface = _ingress_interface(index)
+    if not interface:
         return None
     if address.version == 6 and address.is_link_local:
         return f"{address}%{interface}", interface
@@ -275,6 +294,50 @@ def _df_option(family):
     raise NotImplementedError("No UDP source-fragmentation control on this platform")
 
 
+def multicast_interface(sock):
+    """Identify the publication's explicit egress, not the default route."""
+    try:
+        if sock.family == socket.AF_INET6:
+            index = sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF)
+            return socket.if_indextoname(index) if index else None
+        address = socket.inet_ntoa(sock.getsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, 4))
+        if address != "0.0.0.0":
+            import netifaces
+
+            for name in netifaces.interfaces():
+                addresses = netifaces.ifaddresses(name).get(socket.AF_INET, ())
+                if any(entry.get("addr") == address for entry in addresses):
+                    return name
+    except (AttributeError, ImportError, OSError, ValueError):
+        pass
+    return None
+
+
+def multicast_payload_limit(publication, interface, group):
+    """Local egress estimate only: multicast has no single receiver PMTU."""
+    if sys.platform not in {"darwin", "linux"}:
+        return 0
+    import fcntl
+
+    # SIOCGIFMTU on the publication descriptor, in its network namespace.
+    # Both ifreq layouts put the MTU after the 16-byte interface name.
+    request = 0xC0206933 if sys.platform == "darwin" else 0x8921
+    try:
+        result = fcntl.ioctl(publication, request, struct.pack("16s24x", interface.encode()))
+        mtu, = struct.unpack_from("i", result, 16)
+    except (OSError, ValueError, TypeError):
+        return 0
+    return max(0, min(udp_payload_limit(group), mtu - (48 if ":" in group else 28)))
+
+
+def set_datagram_df(sock, family):
+    """Set the family-specific DF control, returning its restore arguments."""
+    level, option, enabled = _df_option(family)
+    previous = sock.getsockopt(level, option)
+    sock.setsockopt(level, option, enabled)
+    return level, option, previous
+
+
 def prevent_fragmentation(sock):
     """Apply a persistent no-fragment policy to a QUIC UDP socket."""
     try:
@@ -333,17 +396,14 @@ def send_with_controls(transport, data, destination=None, *, unfragmented=False,
     with sock.dup() as sender, ExitStack() as restore:
         family = _packet_family(sender, destination)
 
-        def set_option(level, name, value):
-            previous = sender.getsockopt(level, name)
-            sender.setsockopt(level, name, value)
-            restore.callback(sender.setsockopt, level, name, previous)
-
         if unfragmented:
-            set_option(*_df_option(family))
+            restore.callback(sender.setsockopt, *set_datagram_df(sender, family))
         if dscp is not None:
             level, name = _dscp_option(family)
             option = getattr(socket, name)
-            set_option(level, option, (dscp << 2) | (sender.getsockopt(level, option) & 3))
+            previous = sender.getsockopt(level, option)
+            sender.setsockopt(level, option, (dscp << 2) | (previous & 3))
+            restore.callback(sender.setsockopt, level, option, previous)
         if destination is None:
             sender.send(data)
         else:

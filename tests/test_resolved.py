@@ -2,7 +2,9 @@ import socket
 
 import pytest
 
+from pytaps.dns_tls import TLSResolver
 from pytaps.resolved import discover, parse_link
+from pytaps.resolver import _servers
 
 
 def properties():
@@ -18,6 +20,47 @@ def test_resolved_servers_and_routing_domains():
     assert settings.servers == (("192.0.2.1", 53), ("2001:db8::1", 5353))
     assert settings.permits("HOST.Split.Test.")
     assert not settings.permits("notsplit.test") and not settings.permits("printer")
+
+
+def test_strict_resolved_link_keeps_names_and_ports():
+    props = properties()
+    props["DNSOverTLS"]["data"] = "yes"
+    for row in props["DNSEx"]["data"]:
+        row[-1] = "Resolver.Example."
+    link = parse_link(12, props)
+    assert link.servers_for("service.split.test") == (
+        TLSResolver("192.0.2.1", 853, "resolver.example"),
+        TLSResolver("2001:db8::1", 5353, "resolver.example"),
+    )
+    with pytest.raises(OSError):
+        link.servers_for("outside.test")
+    props["DNSSEC"]["data"] = "yes"
+    with pytest.raises(OSError):
+        parse_link(12, props)
+
+
+@pytest.mark.parametrize("name,port", [("", 853), ("192.0.2.1", 853), ("bad name", 853), ("dns.test", 53)])
+def test_reject_entire_link_if_one_tls_resolver_is_invalid(name, port):
+    props = properties()
+    props["DNSOverTLS"]["data"] = "yes"
+    first, second = props["DNSEx"]["data"]
+    first[-1] = "resolver.test"
+    second[-2:] = [port, name]
+    with pytest.raises(OSError):
+        parse_link(12, props)
+
+
+def test_explicit_dns_defaults_and_strict_policy_validation():
+    tls = {"address": "192.0.2.1", "transport": "tls", "serverName": "dns.example"}
+    assert _servers([tls]) == (TLSResolver("192.0.2.1", 853, "dns.example"),)
+    for servers in [
+        [tls, "192.0.2.2"], ["192.0.2.2", tls], [dict(tls, transport="plain")],
+        [dict(tls, transport="unknown")], [dict(tls, verify=False)], [dict(tls, caFile="")],
+        [dict(tls, address="resolver.example")], [dict(tls, port=53)], [dict(tls, serverName=None)],
+        [dict(tls, serverName="*.example")], [{"address": "192.0.2.1", "port": 853}],
+    ]:
+        with pytest.raises(ValueError):
+            _servers(servers)
 
 
 @pytest.mark.parametrize(("key", "value"), [

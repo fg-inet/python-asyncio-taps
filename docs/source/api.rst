@@ -100,6 +100,85 @@ An interface's ability to support temporary addresses is not proof that a
 particular address is temporary. Unknown IPv6 address status cannot satisfy
 a hard temporary/stable request.
 
+Interface and PvD types
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Choose a category without knowing an OS interface name or PvD identifier
+(`RFC 9622 Sections 6.2.11 and 6.2.12 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.2.11>`_)::
+
+    properties = taps.TransportProperties()
+    properties.add_interface_type_preference("wifi", taps.PreferenceLevel.PREFER)
+    properties.add_interface_type_preference("cellular", taps.PreferenceLevel.PROHIBIT)
+    properties.add_pvd_type_preference("vpn", taps.PreferenceLevel.REQUIRE)
+
+Pass these properties and a ConnectionContext with System Policy to a
+Preconnection. For example, a policy snapshot for a named interface and
+one of its network views could include::
+
+    context = taps.ConnectionContext()
+    context.apply_system_policy({"interfaces": {"en0": {
+        "interfaceType": "wifi", "metered": False, "addresses": ["192.0.2.10"],
+        "views": {"work": {"pvdId": "office", "pvdTypes": ["vpn", "corporate"],
+                           "dnsServers": ["192.0.2.53"], "dnsDomains": ["internal.example"]}},
+    }}})
+
+The existing ``add_interface_preference`` and ``add_pvd_preference``
+methods still treat strings as literal identifiers. With ``set_property``
+use a tagged value, e.g. ``("require", taps.InterfaceType("Wi-Fi"))``
+in the ``interface`` set or ``("require", taps.PvDType("vpn"))`` in
+the ``pvd`` set. Type names are case-insensitive.
+
+* Required identifiers, interface types, PvD types and metering constraints
+  must all be satisfied. Multiple required values within one category are
+  alternatives. A prohibition overrides a match. To require a particular
+  VPN, require its trusted PvD ID as well as the VPN type.
+* Missing or unknown classification cannot satisfy Require or Prohibit.
+  Prefer and Avoid only influence ranking, not eligibility. Both allow
+  fallback and parallel DNS; do not rely on a soft preference for isolation.
+* ``interfaceType`` comes from Network.framework on macOS and NetworkManager
+  on Linux when available. ``ethernet`` and ``wired`` match; ``gsm`` and
+  ``cdma`` match ``cellular``. Explicit ``metered`` and ``unmetered``
+  PvD selectors use the policy's Boolean ``metered`` flag, not the radio type.
+* Set ``pvdType`` or ``pvdTypes`` on an individual view, an interface
+  without views, or a ``pvds`` policy entry. A local classification takes
+  precedence over the shared PvD entry. Children inherit link attributes
+  but not a parent PvD's categories. Native discovery uses NetworkManager's
+  VPN field or the macOS service's Interface type when present. A type is
+  a routing constraint, not proof of the peer's identity.
+
+Policy changes invalidate affected lookups and pending attempts. New races
+use the updated ranking. RA-only DNS still requires a specific view, a
+required PvD ID or configured split-DNS routes; a type alone does not grant
+permission to query an advertised resolver.
+
+Temporary IPv6 sources
+~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``useTemporaryLocalAddress`` to select an existing source, not to
+create a new address. For example, to require a temporary IPv6 source::
+
+    properties = taps.TransportProperties()
+    properties.require("useTemporaryLocalAddress")
+
+``Require`` excludes IPv4, stable and unclassified addresses. ``Prohibit``
+excludes temporary and unclassified IPv6 addresses. ``Prefer`` (the default
+for Initiate) and ``Avoid`` (the default for Listen and Rendezvous) rank
+sources without removing fallbacks. An explicit local address is still a
+constraint. These preferences do not imply that different Connections
+receive distinct addresses.
+
+``NativeSystemPolicyProvider`` reads per-address IPv6 flags from Linux
+``ip`` (or ``/proc/net/if_inet6`` if absent) and macOS ``ifconfig``.
+An explicit preference can also use a one-time native inventory when no
+policy is installed. With a custom policy, mark each address in its own
+interface or PvD view. ``preferredUntil`` and ``validUntil`` are optional
+absolute ``time.monotonic()`` deadlines in seconds. Deprecated addresses
+rank behind preferred ones; tentative, failed and expired addresses are
+ineligible. A source withdrawn or expired during establishment cannot win
+the race. New attempts use the refreshed inventory. An established
+Connection reports the source chosen at establishment or the last path
+change, even after the address rotates out of the inventory.
+
 Initiating a Connection
 -----------------------
 
@@ -218,6 +297,63 @@ The peer still needs to send the first application Message: two applications
 that both wait for UDP Rendezvous to finish before sending data will not be
 unblocked by control traffic alone. There is no ICE nomination or TURN relay.
 
+TCP and TLS/TCP clones
+----------------------
+
+A clone opens a new connection to the selected peer, using the same
+protocol. TLS/TCP performs a separate TLS handshake using the inherited
+security policy. Check the outcome with ``wait_ready()``::
+
+    sibling = await connection.clone(connection_properties={"connPriority": 10})
+    try:
+        await sibling.wait_ready(timeout=3)
+        await sibling.send(b"hello from a new stream")
+    finally:
+        await sibling.close()
+
+Leave the local port unspecified or set it to zero for a fresh source
+port. An explicit nonzero port remains a bind constraint. If the port
+is busy, ``wait_ready()`` raises ``OSError`` rather than choosing another.
+
+Cloning an **accepted** Connection also makes an active open. The peer
+must listen on the source address and port it used to connect, which
+ordinary clients rarely do. For TLS/TCP the peer must also be able to
+act as a TLS server. A refused connection or failed handshake leaves
+the original stream usable.
+
+Connection Properties other than ``connPriority`` are shared. Overrides
+passed to ``clone()`` take effect for the group only after successful
+setup, including Framer startup. Cancelling a ``wait_ready()`` call stops
+only that wait. To abandon setup, call ``sibling.abort()`` and await
+``sibling.wait_closed()``. Both ``close_group()`` and ``abort_group()``
+include pending clones.
+
+Unicast UDP clones
+------------------
+
+Cloning an initiated or accepted unicast UDP Connection opens a separate
+socket to the same peer. Wait for the new socket to be ready before use::
+
+    sibling = await connection.clone()
+    try:
+        await sibling.wait_ready(timeout=3)
+        await sibling.send(b"hello from the clone")
+    finally:
+        await sibling.close()
+
+Leave the local port unspecified or set it to zero to let the OS choose
+a fresh source port for each clone. The peer must reply to the source
+port of the datagram it received. An explicitly configured nonzero port
+remains a constraint: if it is in use, ``wait_ready()`` raises ``OSError``
+instead of silently changing ports or sharing the original socket.
+
+Clones share the Connection Group and its rate settings, but each socket
+has its own rate allowance and receive queue. Changing ``connPriority``
+or Message defaults affects only that Connection. A local clone does not
+produce another Listener accept event. Closing one member leaves the others
+usable. Failed setup releases the clone's resources without applying its
+requested group settings to the surviving members.
+
 QUIC streams and datagrams
 --------------------------
 
@@ -238,7 +374,7 @@ unidirectional stream is send-only locally and receive-only at the peer::
 		remote_endpoint=remote,
 		transport_properties=properties,
 		security_parameters=security,
-	).initiate()
+	).initiate(timeout=5)
 
 	uni = await bidi.clone(
 		connection_properties={
@@ -298,6 +434,35 @@ association-wide DATAGRAM service.
 
 An explicit contradictory requirement, such as required reliability, leaves
 no compatible candidate.
+
+QUIC member lifetimes
+~~~~~~~~~~~~~~~~~~~~~
+
+Closing or aborting one Connection removes it from the group without
+closing its siblings. The last stream is not necessarily the last member:
+a DATAGRAM Connection can keep the association usable by itself::
+
+	await uni.close()
+	await bidi.close()
+	await datagrams.send(b"still here")
+	stream = await datagrams.clone(
+		connection_properties={"_pytaps.quicTransportMode": "Stream"}
+	)
+	await stream.close_group()
+
+An outgoing association closes when it has no streams, DATAGRAM channel
+or pending clones. Closing a DATAGRAM channel does not signal a stream
+FIN to its peer. On the Listener side, an idle association can accept
+another stream or DATAGRAM using the same group settings and Connection
+Context, without keeping the old members or their admission slots.
+Stopping the Listener releases idle associations.
+
+QUIC ``clone()`` waits for stream credit and Framer startup. Cancelling
+it releases the pending member. Group Close and Abort also cancel pending
+opens. A failed clone does not commit its requested shared settings.
+In contrast, once ``close()`` has been requested, cancelling the wait
+does not interrupt shutdown. Use ``await connection.wait_closed()`` to
+wait again.
 
 Validated QUIC handover
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -371,7 +536,8 @@ the committed path.
 
 The cache is bounded to 128 path/endpoint/protocol entries. RTT expires after
 five minutes by default, establishment latency after one hour, and success
-history after 24 hours. Samples are exponentially averaged. Eligible
+history after 24 hours. Unlike the exponentially averaged latency samples,
+throughput peaks use separate, five-minute sample lifetimes. Eligible
 candidates with otherwise equivalent application and system-policy ranking
 use this state to order network paths and resolved endpoints and to tune
 staggered-racing delays. Hard requirements and unavailable-path policy always
@@ -566,22 +732,23 @@ provisioning domain (PvD). For example, to keep a service name inside a VPN::
 
 Use the actual interface, attachment identity and addresses from your policy
 provider. A server may also be specified as ``{"address": "10.8.0.53", "port": 53}``.
-Interface settings override the PvD's list. An empty list disables lookup on
-that view. Only numeric servers are accepted; a resolver never needs public
+Interface settings override the PvD's list, but cannot change a PvD's
+required encrypted DNS transport. An empty list disables lookup on
+that view. Only numeric addresses are accepted; a resolver never needs public
 DNS to bootstrap itself. On Linux, if a path is required and neither level
 sets ``dnsServers``, PyTAPS reads that link's DNS servers and routing domains
 from systemd-resolved using ``busctl`` on the system bus. It never substitutes
-global or fallback servers. Discovery supports plain unicast DNS for qualified
-names; unavailable settings, DNS-over-TLS, or DNSSEC validation requirements
-are not silently downgraded. On macOS, PyTAPS reads the interface-scoped
+global or fallback servers. Discovery supports plain unicast DNS and strict
+DNS over TLS for qualified names. Opportunistic TLS, unavailable settings
+and DNSSEC validation requirements fail closed. On macOS, PyTAPS reads the interface-scoped
 section of ``scutil --dns``, requiring both interface name and index to match.
 Only ordinary numeric unicast DNS endpoints qualify. The longest matching
 routing domain wins; search domains do not grant routing scope. Default,
 service-specific, ambiguous and unsupported entries are not substitutes.
 This is not a provider for managed encrypted DNS or per-app VPN policy.
 
-On Linux and macOS, both UDP queries and TCP retries for truncated replies
-are bound to the selected interface. Without a usable scoped resolver, a
+On Linux and macOS, UDP queries, TCP retries for truncated replies and
+TLS connections are bound to the selected interface. Without a usable scoped resolver, a
 required or prohibited interface/PvD constraint (or explicitly named local
 interface) fails closed for hostnames. A numeric destination needs no DNS.
 Without such a constraint or configured view, the OS resolver is used as
@@ -593,6 +760,666 @@ protocol and family, using the shortest DNS TTL in the answer's alias
 chain. TTL zero applies only to the current lookup. Negative replies and
 timeouts are not cached by PyTAPS. Changing the attachment or resolver
 policy invalidates that view, including work still waiting to race.
+
+Network views
+~~~~~~~~~~~~~
+
+Use ``views`` when several logical networks share one interface. For
+example, a VPN and an Internet route can have the same source address
+but different DNS servers and Linux routing marks::
+
+    context = taps.ConnectionContext()
+    context.apply_system_policy({
+        "interfaces": {"eth0": {
+            "addresses": ["10.0.0.2"],
+            "views": {
+                "outside": {"networkId": "home", "pvdId": "isp",
+                            "dnsDomains": ["."], "dnsServers": ["10.0.0.1"],
+                            "routingMark": 42},
+                "work": {"networkId": "office-1", "pvdId": "vpn",
+                         "dnsDomains": ["internal.example"], "dnsServers": ["10.8.0.53"],
+                         "routingMark": 77},
+            },
+        }},
+    })
+    properties = taps.TransportProperties()
+    properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
+    remote = taps.RemoteEndpoint().with_hostname("chat.internal.example").with_port(443)
+    pre = taps.Preconnection(remote_endpoint=remote, connection_context=context,
+                             transport_properties=properties)
+    connection = await pre.initiate(timeout=10)
+
+Each view inherits the interface addresses unless it supplies its own.
+The view name defaults both ``networkId`` and ``pvdId``. Supply numeric
+``dnsServers`` on the view or its PvD. Neither the parent interface's
+resolver nor the system default is a fallback. The longest matching DNS
+suffix wins on label boundaries; ``.`` matches every name. Keep the
+private entry with ``available: False`` during an outage to reserve its
+suffix. Removing the entry also removes its suffix policy. Views without
+suffixes handle unmatched names and can race one another.
+
+Use ``taps.LocalEndpoint().with_interface("eth0").with_network_view("work")``
+to select a particular view rather than a PvD. Resolve returns separate
+remote Endpoints pinned to their originating views even for identical
+addresses. Inspect ``connection.local_endpoint.network_view`` for the
+winner. Changing a view's ``networkId`` invalidates its cached answers
+and pending candidates, not its siblings. Re-resolve after a change;
+QUIC migration cannot move an existing association between views.
+
+Use the actual interface, addresses and routing rules for the host.
+PyTAPS binds DNS, unicast and scoped multicast sockets to the interface
+on Linux and macOS. Optional ``routingMark`` applies Linux SO_MARK and
+requires appropriate privileges. If a requested mark cannot be set the
+attempt fails. PyTAPS does not create VPNs or configure forwarding.
+Without separate OS routing, views alone do not separate packets with
+identical addresses. This does not provide independent multicast DNS
+memberships on one link. Outbound TCP Fast Open is not used for named views.
+
+Listening on network views
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+TCP, TLS/TCP, UDP and QUIC Listeners can register on a particular view
+or on all eligible named views. For example, with the context above and a
+server identity, accept TLS/TCP connections from a named peer on ``work``::
+
+    local = taps.LocalEndpoint().with_network_view("work").with_port(8443)
+    local.with_protocol("tls-tcp")
+    peer = taps.RemoteEndpoint().with_hostname("peer.internal.example")
+    security = taps.SecurityParameters()
+    security.add_identity("server.pem")
+    pre = taps.Preconnection(local_endpoint=local, remote_endpoint=peer,
+                             connection_context=context, security_parameters=security)
+    listener = await pre.listen(timeout=5)
+    try:
+        for endpoint in listener.get_property("boundLocalEndpoints"):
+            print(endpoint.network_view, endpoint.address, endpoint.port)
+        connection = await listener.accept()
+    finally:
+        await listener.stop()
+
+Use the host's actual interface and addresses and omit Linux routing
+marks on macOS. Omit ``with_network_view`` to listen across eligible
+views. A local hostname must resolve to an address assigned in that view.
+Remote hostname constraints are resolved on each view independently, not
+combined into a single list. A failed lookup does not authorize an arbitrary
+peer or query the default resolver. DNS filtering is not authentication.
+
+The Listener tries to share a port across paths. If two views share the
+same interface and local IP, a reply mark cannot distinguish their incoming
+traffic. With port zero, PyTAPS assigns distinct ports in this case.
+For a fixed port, select one view or configure distinct ports; ambiguous
+bindings are rejected. Inspect ``boundLocalEndpoints`` for the assigned
+ports, rather than assuming that ``localEndpoint`` describes every binding.
+
+System Policy changes refresh admission even when the IP did not change.
+Accepted Connections retain their original attachment. Retired UDP and QUIC
+sockets can continue serving existing peers until their last Connection
+closes. The OS must still provide reachability. An existing UDP peer tuple
+on a shared socket still identifies the same Connection. A retained STUN
+socket is not reassigned to a named view. Multicast receivers instead
+follow their subscription as described in :ref:`Joining a multicast group`.
+
+Discovering network views
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the asynchronous ``ProvisioningDomainPolicyProvider`` with a dedicated
+ConnectionContext to populate views from the OS instead of supplying them
+manually. On macOS install the ``system-policy`` extra. On Linux the provider
+uses ``busctl`` on the system bus. For example, inside a coroutine::
+
+    context = taps.ConnectionContext()
+    provider = taps.ProvisioningDomainPolicyProvider()
+    monitor = taps.SystemPolicyMonitor(context, provider, interval=2)
+    await monitor.refresh()
+    if provider.last_discovery_error:
+        raise provider.last_discovery_error
+    for path in context.get_system_local_endpoints():
+        print(path.interface, path.network_view, path.address)
+    monitor.start()
+    try:
+        pre = taps.Preconnection(remote_endpoint=remote, connection_context=context)
+        connection = await pre.initiate(timeout=10)
+    finally:
+        await monitor.stop()
+
+Keep the monitor running for as long as updates are needed. It reacts to
+native path events and polls for DNS-only changes. For one snapshot use
+``await provider.snapshot()``. View names are also PvD identifiers:
+select a known, trusted ID with ``add_pvd_preference(id, taps.PreferenceLevel.REQUIRE)``.
+Do not treat a name containing ``vpn`` as proof of a trusted tunnel.
+
+* Linux uses NetworkManager DNS rows, role, priority and, where uniquely
+  associated, active profile UUID and activation path. With systemd-resolved
+  it checks link routing domains, ports and DNS transport. Without
+  NetworkManager a resolved link is one view, not one per nameserver.
+* macOS matches service IDs, IP addresses, network signatures and DNS
+  configuration in the SystemConfiguration store. Supplemental match
+  domains route names; search lists alone do not. This does not discover
+  managed encrypted DNS or service-specific application VPN entitlements.
+
+The longest matching route wins. Equal best priorities are ambiguous and
+do not authorize a lookup. Qualified names only are sent to discovered
+resolvers. The provider remembers non-root suffixes for its lifetime:
+when a service goes away, a more general resolver cannot inherit them.
+Keep the provider across refreshes. Use a required PvD for protection
+even before a VPN has first been observed. A failed discovery withdraws
+views rather than switching to system DNS. Inspect ``last_discovery_error``
+on the provider. The default System Policy provider is unchanged.
+
+These are OS-derived implicit domains. Discovery does not install routes,
+infer Linux routing marks or guarantee separation of identical IP flows
+without OS routing support.
+
+Router Advertisements
+~~~~~~~~~~~~~~~~~~~~~
+
+``RouterAdvertisementPolicyProvider`` is a separate, opt-in provider for
+RFC 8801. Use a dedicated ConnectionContext. It does
+not merge advertised DNS servers with OS resolvers or send solicitations.
+For example, to select an advertised domain by its DNS name::
+
+    context = taps.ConnectionContext()
+    provider = taps.RouterAdvertisementPolicyProvider(["eth0"])
+    monitor = taps.SystemPolicyMonitor(context, provider)
+    await monitor.refresh()  # Start with no eligible views.
+    monitor.start()
+    try:
+        async with asyncio.timeout(90):
+            while not any(ep.network_view == "work.example"
+                          for ep in context.get_system_local_endpoints()):
+                if monitor.last_event_source_error:
+                    raise monitor.last_event_source_error
+                await asyncio.sleep(0.1)
+        properties = taps.TransportProperties()
+        properties.add_pvd_preference("work.example", taps.PreferenceLevel.REQUIRE)
+        remote = taps.RemoteEndpoint().with_hostname("chat.internal.example").with_port(443)
+        pre = taps.Preconnection(remote_endpoint=remote, connection_context=context,
+                                 transport_properties=properties)
+        connection = await pre.initiate(timeout=10)
+    finally:
+        await monitor.stop()
+
+Use the actual interface name, for example ``en0`` on macOS. Keep the
+monitor running while new advertisements and expiry events are needed.
+Live reception needs permission to open an IPv6 raw ICMP socket. A
+privileged launcher can instead pass a dedicated, pre-opened socket via
+``receive_socket``; the monitor closes its duplicate, not the original.
+With ``listen=False``, feed a trusted receiver's ICMPv6 payloads using
+``provider.process_advertisement(packet, interface=..., source=...,
+destination=..., hop_limit=...)``. Supply the actual IPv6 metadata.
+Invalid packets return ``False`` without changing the table. Without a
+monitor, refresh the snapshot after input and at expiry.
+
+The first PvD option identifies the whole advertisement. Explicit
+identifiers use lowercase DNS names without a final dot. Without a PvD
+option the identifier is ``implicit:<interface>:<router-address>``. The
+provider matches autonomous /64 prefixes to IPv6 addresses already
+assigned by the host. A later advertisement can move a prefix to another
+PvD. Default routes, more-specific routes, on-link prefixes, DNS servers
+and search domains expire independently. Zero lifetime withdraws the
+corresponding item, not the rest of the advertisement. The ``ra`` field
+in each view exposes routers, flags, advertised routes and prefixes,
+search domains and the next monotonic expiry.
+
+By default select a local view or require one PvD for DNS. To authorize
+split DNS instead, pass ``dns_routes={"work.example": ["internal.example"],
+"isp.example": ["."]}`` to the provider. This keeps private suffixes
+reserved even before the first matching RA and after withdrawal. DNSSL
+is a search list, not routing authority. DNS queries use an address
+associated with the selected PvD. A missing resolver never triggers
+system DNS. An advertised name alone is not proof of network identity.
+
+PyTAPS does not configure addresses or kernel forwarding or authenticate
+routers. OS routing must enforce the intended next hop. By default the HTTP
+flag, sequence number and delay are exposed as metadata only.
+
+DHCP association
+~~~~~~~~~~~~~~~~
+
+The OS remains the DHCP client. To associate accepted leases with advertised
+PvDs, use ``RouterAdvertisementPolicyProvider("eth0", native_dhcp=True)``.
+This reads the device's DHCP objects from NetworkManager on Linux or the
+service's DHCP and DHCPv6 options from SystemConfiguration on macOS
+(``system-policy`` extra). It does not import a merged OS DNS list.
+The monitor reads these records on refresh, including its periodic poll.
+If the OS exposes no absolute expiry, keep polling: the live service record
+and installed addresses determine validity. A failed discovery withdraws
+views rather than switching to system DNS.
+
+Alternatively, leave ``native_dhcp`` off and pass snapshots from a trusted
+lease manager on the monitor's event loop. Each update replaces one family's
+state on one interface. Lifetimes are remaining seconds, not timestamps::
+
+    provider = taps.RouterAdvertisementPolicyProvider("eth0")
+    provider.update_dhcpv4("eth0", address="192.0.2.10/24", lifetime=3600,
+                           routers=["192.0.2.1"], dns_servers=["192.0.2.53"])
+    provider.update_dhcpv6("eth0", addresses={"2001:db8:1::10": 1800},
+                           dns_servers=["2001:db8:1::53"], search_domains=["office.example"],
+                           information_lifetime=900)
+    # On release of just the IPv4 lease:
+    provider.clear_dhcp("eth0", 4)
+
+Refresh on renewal with the new remaining lifetimes. Zero means expired;
+``0xffffffff`` means infinite. A monitor wakes on updates and known
+deadlines. Without one, reapply ``await provider.snapshot()`` after changes.
+An expired view cannot be used for a new lookup even before that refresh.
+
+Under `RFC 8801 Sections 3.4.1 and 3.4.2 <https://www.rfc-editor.org/rfc/rfc8801.html#section-3.4.1>`_:
+
+* One distinct explicit PvD setting L receives the IPv4 address, subnet,
+  default routers and DNS configuration. With zero or multiple claimants
+  only implicit PvDs on that link receive it. Without an eligible PvD the
+  lease is not used.
+* DHCPv6 addresses require M and a matching prefix in the same advertisement.
+  PyTAPS does not guess an implicit owner for unmatched assignments.
+  Stateless DNS and search options go to every PvD advertising O on the
+  interface, independently of the address lifetimes.
+
+Only installed source addresses are usable. The ``ra.dhcp`` entry in a view
+shows associated assignments and IPv6 information. ``dnsServers`` lists only
+usable resolvers. Each DNS socket uses a source of the server's IP family
+in the selected view, even when the application path uses the other family.
+DHCP search lists, like DNSSL, do not authorize DNS routing.
+
+PvD Additional Information
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Enable `RFC 8801 Section 4 <https://www.rfc-editor.org/rfc/rfc8801.html#section-4>`_
+discovery explicitly. Unlike passive RA processing, this sends DNS and
+HTTPS requests triggered by advertisements. On a network where the OS
+routes each source through its intended router, use the monitor above with::
+
+    provider = taps.RouterAdvertisementPolicyProvider(
+        "eth0", additional_information=True,
+    )
+    # Once the monitor has received and processed an advertisement:
+    info = provider.get_additional_information("eth0", "work.example")
+    if info is not None:
+        print(info["expires"], info["prefixes"], info.get("noInternet"))
+
+Only explicit PvDs advertising H are eligible. DNS queries use only the
+PvD's own resolvers. HTTPS uses an installed source address in that view
+and an eligible route. Neither step uses a system DNS fallback or an HTTP
+proxy. PyTAPS requests ``https://<PvD-ID>/.well-known/pvd``, validates the
+certificate chain and hostname, and requires an exact DNS subject
+alternative name for the original PvD. HTTPS redirects are bounded and
+checked again. System trust is the default; set
+``additional_information_ca_file`` to a PEM CA file for a private trust
+store. There is no option to disable authentication.
+
+The monitor fetches in the background. Standalone ``await provider.snapshot()``
+waits for due requests; call it again to refresh. An authenticated object
+appears under ``view["ra"]["additionalInformation"]`` in the resulting
+snapshot. Snapshots are historical: use ``get_additional_information`` for
+a fresh validity check. It returns a copy or ``None``. Only the mandatory
+fields and the optional ``dnsZones`` and ``noInternet`` hints are exposed.
+They never change DNS routing, authorize a network or disable a connection.
+
+The cache is per interface, attachment and PvD. The provider checks the
+identifier, expiry and coverage of all advertised IPv6 prefixes, including
+non-autonomous ones. A sequence change invalidates the object immediately
+and schedules a randomized update using the new Delay field. A monitor
+refreshes between halfway through the lifetime and expiry. Fetches are
+limited to one per PvD and five per attachment per ten seconds. A bad
+certificate, HTTP response or document suppresses further retrieval for
+that ID on the attachment; ten such failures suspend all retrieval there.
+Ordinary RA-derived paths remain available.
+
+Strict DNS over TLS
+~~~~~~~~~~~~~~~~~~~
+
+Set ``transport`` to ``"tls"`` on every server in a DNS view to require
+authenticated DNS over TLS (DoT). For example, to restrict a lookup to an
+office VPN with its own resolver::
+
+    context = taps.ConnectionContext()
+    context.apply_system_policy({
+        "interfaces": {"tun0": {"networkId": "office-vpn", "pvdId": "office",
+                                "addresses": ["10.8.0.2"]}},
+        "pvds": {"office": {"dnsServers": [{
+            "address": "10.8.0.53",
+            "transport": "tls",
+            "serverName": "resolver.office.example",
+            "caFile": "/etc/office/resolver-ca.pem",
+        }]}},
+    })
+    properties = taps.TransportProperties()
+    properties.add_pvd_preference("office", taps.PreferenceLevel.REQUIRE)
+    remote = taps.RemoteEndpoint().with_hostname("service.office.example").with_port(443)
+    pre = taps.Preconnection(remote_endpoint=remote, connection_context=context,
+                             transport_properties=properties)
+    connection = await pre.initiate(timeout=10)
+
+``address`` is the resolver's IPv4 or IPv6 address. ``serverName`` is its
+required DNS authentication name, used for SNI and certificate verification,
+not another name to resolve. Omit ``caFile`` to use the system trust store.
+Supplying a PEM file selects those trust anchors for this resolver only.
+Neither setting changes how PyTAPS authenticates the application peer.
+DoT defaults to TCP port 853. Use ``port`` for a mutually configured alternative;
+port 53 is not allowed for TLS and port 853 is not allowed for plain DNS.
+
+PyTAPS sends no query before authentication. Another configured DoT server
+in the same view can be tried, but not plaintext DNS or a system fallback.
+Use a required interface or PvD as above to exclude other candidate paths.
+DoT applies to A, AAAA, SRV, SVCB and HTTPS, including aliases and targets.
+Queries use independent TLS connections; one family can win while the other
+is waiting. The answer cache includes resolver identity and trust settings.
+
+For native Linux discovery, ``DNSOverTLS=yes`` requires an authentication
+name for each link server in ``DNSEx``. On macOS configure DoT explicitly;
+the native scoped resolver reader discovers only plain DNS. This implements
+the strict privacy profile of `RFC 8310 <https://www.rfc-editor.org/rfc/rfc8310.html#section-5>`__
+with DNS-name authentication, not DNSSEC validation.
+
+Strict DNS over HTTPS
+~~~~~~~~~~~~~~~~~~~~~
+
+For DNS over HTTPS (DoH), set ``transport`` to ``"https"`` on every
+resolver in the selected interface or PvD. For example, use the following
+policy with the required ``office`` PvD in the previous example::
+
+    context.apply_system_policy({
+        "pvds": {"office": {"dnsServers": [{
+            "address": "2001:db8::53",
+            "transport": "https",
+            "serverName": "resolver.office.example",
+            "path": "/dns-query",
+            "caFile": "/etc/office/resolver-ca.pem",
+        }]}},
+    })
+
+Replace the example address with the resolver's IPv4 or IPv6 address.
+PyTAPS connects directly to that address on the selected interface.
+The DNS name in ``serverName`` supplies the TLS identity, SNI and HTTP
+authority; it is never resolved to bootstrap the connection. Omit
+``caFile`` for system trust. The default ``port`` is 443 (53 and 853
+are rejected). The optional ``path`` is an absolute request path, not
+a full URL; it defaults to ``/dns-query``.
+
+Each query uses a separate authenticated TLS connection and an
+``application/dns-message`` POST per
+`RFC 8484 <https://www.rfc-editor.org/rfc/rfc8484.html>`__.
+PyTAPS offers HTTP/2 and HTTP/1.1 via ALPN. Both use HTTPS. It ignores
+proxy environment settings and does not follow redirects. Failover is
+limited to other DoH servers in the same view. Require the interface or
+PvD to exclude other paths from the connection race.
+
+Only a matching DNS message in an HTTP 200 response is accepted. The
+HTTP ``Age`` is deducted from the DNS lifetime, including aliases.
+``max-age`` can shorten but not extend that lifetime. ``no-store``,
+``no-cache`` and zero remaining TTL prevent local reuse. The cache
+distinguishes resolver paths, trust settings and network attachments.
+Service discovery and address racing use the same bounded lookup slots
+as plain DNS and DoT. DoH requires explicit policy on Linux and macOS;
+automatic DoH discovery and HTTP/3 are not implemented.
+
+Local service discovery
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a DNS-SD service type to look for instances on a particular link.
+This is opt-in: ordinary hostnames and ``with_service()`` do not start an
+mDNS browser. Replace ``en0`` with the name of the intended interface::
+
+    from contextlib import aclosing
+    import pytaps as taps
+
+    remote = taps.RemoteEndpoint().with_dns_sd("_chat._tcp").with_interface("en0")
+    pre = taps.Preconnection(remote_endpoint=remote)
+    async with aclosing(pre.browse()) as events:
+        async for event in events:
+            s = event.service
+            print(event.kind, s.interface, s.instance, s.target, s.port, s.addresses, s.txt)
+
+Browse one type at a time. ``instance="Kitchen"`` selects a specific
+instance label, not a fully qualified name. The optional domain is
+``.local.`` only. A service appears when its PTR, SRV and at least one
+usable A or AAAA record are available. TXT attributes are raw byte strings.
+Events are ``added``, ``updated`` and ``removed``. A name advertised on
+two interfaces identifies two independent services. The browser ages
+records independently, allows one second for goodbye rescue and withdraws
+old instances when the Connection Context reports a different network.
+Use ``aclosing`` when exiting the loop early; cancelling a pending read
+also releases the memberships.
+
+For a bounded snapshot or an actual connection, use the same remote
+identifier. Supply the expected authentication name yourself::
+
+    remote.with_protocol("tls-tcp").with_hostname("chat.example.org")
+    pre = taps.Preconnection(remote_endpoint=remote, security_parameters=taps.SecurityParameters())
+    locals_, instances = await pre.resolve()
+    for endpoint in instances:
+        print(endpoint.discovered_service.instance, endpoint.socket_address(), endpoint.port)
+    connection = await pre.initiate(timeout=5)
+
+Do not set a fixed port or address on a discovery request. ``_tcp`` allows
+TCP or TLS/TCP, ``_udp`` allows UDP or QUIC, subject to transport selection.
+TLS/TCP and QUIC require an application hostname or configured security
+server name. Multicast advertisements are not authenticated and cannot
+choose that identity. Initiate discovers afresh and races instances as
+independent targets. A snapshot waits up to 1.5 seconds, collecting siblings
+for up to 200 ms after the first usable answer. A resolved endpoint retains
+its interface, network and expiry; it is not a permanent address or a live
+subscription. Discovery does not close an established connection on removal.
+
+Select an interface on a Local or Remote Endpoint, require an interface
+or provisioning domain, or explicitly enable ``"mdns": True`` in interface
+or PvD policy. A preference alone does not restrict queries to a VPN.
+``"mdns": False`` at either level forbids multicast. A policy specifying
+encrypted DNS or an empty resolver list needs separate explicit mDNS
+permission at that level. Discovery never falls back to system or unicast
+DNS. Each browse or snapshot supports up to eight interface/family
+memberships and retains at most 64 instances and 512 records per attachment.
+Narrow the selected interfaces if that membership limit is exceeded.
+
+On a named network view, enable ``"mdns": True`` in the view or its PvD.
+Enabling mDNS on the parent interface alone is not consent for its views.
+If several eligible views share a device, explicitly select one using
+``with_network_view(name)`` or a required PvD. Otherwise discovery skips
+that device: a multicast reply carries no view identifier. Queries remain
+visible on the link. Browse results expose ``service.network_view`` and
+``service.network_id``. A change of attachment invalidates cached answers
+and removes the old instances before reporting new ones.
+
+Incremental address racing
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a dual-stack hostname, ``initiate()`` and ``initiate_with_send()`` start
+separate IPv6 and IPv4 lookups. The preferred answer (IPv6 by default) can
+start a connection without waiting for the other family. If IPv4 arrives
+first, it waits up to 50 ms for IPv6. An empty or failed IPv6 lookup ends
+that wait immediately. A higher IPv4 System Policy preference reverses
+these roles. A fixed local address restricts the lookup to its family.
+
+The DNS delay is separate from the connection-attempt stagger. A late answer
+joins the untried addresses for that path, transport and service target.
+PyTAPS alternates families when both are available, without interrupting
+earlier handshakes. Within an SRV, SVCB or HTTPS priority tier, outstanding
+queries, queued addresses and active handshakes all count as unfinished work.
+The next tier is eligible only when all three are exhausted.
+
+``wait_ready()`` waits for cleanup of losing attempts and pending resolver
+tasks. Cancelling an initiation with a timeout or calling ``abort()`` also
+stops the race. Cancellation cannot stop a system resolver call already
+running in an OS worker, but its result cannot launch another attempt.
+``resolve()`` remains an enumeration operation and waits for all requested
+families rather than returning a partial list.
+
+NAT64 and DNS64
+~~~~~~~~~~~~~~~
+
+PyTAPS uses the interface inventory, not just the address selected for
+one socket, to identify IPv6-only paths. The selected source must be in
+the inventory and the interface must have no routable IPv4 address.
+Loopback and link-local addresses do not establish routability. Use a
+scoped DNS resolver and keep the attachment's ``networkId`` current.
+For example, on a VPN that supplies an IPv6 DNS server::
+
+    remote = taps.RemoteEndpoint().with_address("198.51.100.2").with_port(443)
+    remote.with_protocol("tls-tcp").with_hostname("service.example")
+    pre = taps.Preconnection(remote_endpoint=remote, security_parameters=taps.SecurityParameters())
+    pre.connection_context.apply_system_policy({
+        "interfaces": {"tun0": {
+            "addresses": ["2001:db8:1::10"], "networkId": "office", "pvdId": "vpn",
+            "dnsServers": ["2001:db8:1::53"],
+        }},
+    })
+    pre.transport_properties.add_pvd_preference("vpn", taps.PreferenceLevel.REQUIRE)
+    connection = await pre.initiate(timeout=10)
+
+Replace the example interface, addresses and authentication name with the
+actual values. An IPv4 literal triggers an AAAA query for ``ipv4only.arpa.``
+on that attachment. The resulting RFC 7050 prefixes follow the resolver's
+order and TTL, including zero TTL. PyTAPS uses the six RFC 6052 layouts
+and does not use the well-known prefix for non-global IPv4 destinations.
+It does not assume a default prefix or borrow one from another DNS view.
+Setting ``"nat64": False`` in the interface policy disables local synthesis.
+
+For a hostname, AAAA answers (including DNS64 answers) are used first.
+An empty successful AAAA response permits immediate A lookup and synthesis.
+For TCP, TLS/TCP and QUIC, if all native attempts fail or the final one
+has not succeeded after two seconds, Initiate can also try local synthesis
+within the remaining candidate budget. The delay does not consume a lookup
+slot. Resolve does not probe reachability. TLS and QUIC authenticate the
+original name or explicitly configured identity, not the synthesized IP.
+The resolver for the target and prefix must be in the same scoped view;
+cross-view VPN synthesis and router-advertised PREF64 are not implemented.
+
+Candidate limits
+~~~~~~~~~~~~~~~~
+
+PyTAPS limits how much work one establishment can create from network
+answers (RFC 9623 Section 12.2). These are implementation limits, not
+new TAPS Selection Properties:
+
+* Up to 32 initial local path, protocol and remote endpoint combinations.
+  When oversubscribed, the first endpoint on each path and protocol is
+  considered before further endpoints on the same pair.
+* Up to 16 service targets per discovery, including fallback targets.
+  PyTAPS reserves a place for each priority in preference order while
+  space permits, then gives the remaining places to preferred tiers.
+  SRV selection draws from the entire tier using the advertised weights.
+* Up to 16 addresses per target, source and address-family lookup, and
+  256 candidates in total. Each initial branch gets an equal share of
+  the total, subdivided among its service targets and family lookups.
+  A large first reply cannot consume the share of a later reply. Unused
+  shares are not redistributed. An address outside these limits may
+  never be attempted, even if all admitted candidates fail.
+* Up to eight concurrent lookup jobs and four live connection attempts.
+  A free slot goes to the least served eligible path, then transport,
+  then endpoint on that path. Service priority, the stagger and the
+  preferred-family wait still determine eligibility.
+* A lookup job gets five seconds and a connection attempt gets ten
+  seconds from launch, including pre-Ready Framer setup. A timeout
+  cancels that job and waits for cleanup before reusing its slot.
+  The caller's initiation timeout still bounds the overall race.
+
+``resolve()`` does not apply the candidate count limits: it enumerates
+service targets in bounded batches. DNS answers with more than 64 records
+are used for the current operation without caching a partial record set.
+These limits apply per operation, not across unrelated Connections.
+
+Inspect ``connection.get_monitoring_snapshot()["candidateRace"]`` for
+``peakLookups``, ``peakAttempts``, ``candidates``, ``lookupTimeouts``,
+``attemptTimeouts``, ``branchesDiscarded``, ``targetsDiscarded`` and
+``addressesDiscarded``. Cancelling losing attempts does not count as a
+timeout. Connections that have not raced have an empty snapshot entry.
+
+DNS SRV service discovery
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a service that advertises DNS SRV records, specify the service and
+transport labels instead of a fixed port. For example, to discover
+``_chat._tcp.example.org.`` and connect over TLS/TCP::
+
+    remote = (taps.RemoteEndpoint()
+              .with_hostname("example.org")
+              .with_service("_chat._tcp")
+              .with_protocol("tls-tcp"))
+    pre = taps.Preconnection(remote_endpoint=remote)
+    locals_, remotes = await pre.resolve()  # Optional: inspect concrete endpoints.
+    connection = await pre.initiate(timeout=10)
+
+Use ``_tcp`` for TCP and TLS/TCP, and ``_udp`` for UDP and QUIC.
+``with_service("_chat._tcp.example.org.")`` also works without a separate
+hostname. An explicit port takes precedence over SRV. Ordinary names
+such as ``with_service("imap")`` use the local service database. The
+``https`` service has its own DNS mapping, described below.
+
+``resolve()`` enumerates target addresses and ports. To race them with
+their SRV priorities intact, initiate on the original Preconnection.
+Within a DNS view, the lowest numeric priority runs first. Equally ranked
+targets race in weighted order, with fresh draws even on a cache hit.
+Backups wait until all preferred lookups and connection attempts fail.
+Missing SRV records and the unavailable target ``.`` do not trigger a
+direct connection to the original hostname.
+
+The SRV record and each target address have independent TTLs. On a
+required network, both stages use scoped DNS or fail. Without a scoped
+view, dnspython queries the configured default nameservers for SRV and
+the OS resolves target addresses. A discovered target changes the socket
+destination, not the TLS or QUIC reference name: the application hostname
+is used unless the application explicitly sets a server name.
+
+SVCB and HTTPS discovery
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``with_service("https")`` on a Remote Endpoint with a hostname to
+request HTTPS records. List only application protocols your application
+can speak. PyTAPS establishes a transport; it does not encode HTTP::
+
+    remote = taps.RemoteEndpoint().with_hostname("example.org").with_service("https")
+    security = taps.SecurityParameters()
+    security.set_alpn_protocols(["h3", "h2", "http/1.1"])
+    pre = taps.Preconnection(remote_endpoint=remote, security_parameters=security)
+    connection = await pre.initiate(timeout=10)
+
+The HTTPS query name is ``example.org.`` for port 443. Adding
+``.with_port(8443)`` changes the authority port and query name to
+``_8443._https.example.org.``. A binding can advertise a different
+connection port. A bare hostname and port without a service do not
+trigger binding discovery. A fixed IP address bypasses discovery.
+
+The HTTPS mapping uses QUIC for ``h3`` and TLS/TCP for ``h2`` and
+``http/1.1``. Without an application ALPN list it assumes HTTP/1.1.
+DNS selects eligible transports, not the contents of the ClientHello.
+For example, a match on HTTP/1.1 can still negotiate HTTP/2 if the
+application supports both. A TLS peer that does not negotiate ALPN is
+usable only for HTTPS when HTTP/1.1 was offered.
+
+Other schemes need an explicit mapping. For example, for a hypothetical
+chat service using RFC 9460 port-prefix naming::
+
+    remote = taps.RemoteEndpoint().with_hostname("example.org").with_svcb(
+        "chat", default_port=7443,
+        alpn_transports={"chat": "tls-tcp", "chat3": "quic"},
+        default_alpns=["chat"],
+    )
+    security = taps.SecurityParameters()
+    security.set_alpn_protocols(["chat3", "chat"])
+    pre = taps.Preconnection(remote_endpoint=remote, security_parameters=security)
+    locals_, remotes = await pre.resolve()
+
+This queries ``_chat.example.org.`` for SVCB. The mapping declares which
+ALPN IDs use which transports and which IDs are implicit in a record
+without ``no-default-alpn``. Both mappings require peer authentication
+for the original hostname. An alias, target, port or address hint cannot
+replace that identity. They never enable cleartext fallback.
+
+Initiate races compatible records at the lowest numeric priority before
+trying backups. Equal-priority records are shuffled. The resolver follows
+up to eight aliases, using the same record type. When a binding is absent
+or incompatible, or all advertised attempts fail, PyTAPS tries the last
+alias (if any), then the original host, at the authority port. Alias loops
+fall back to the original host. A refused or timed-out binding lookup
+fails that path. Resolve returns concrete advertised endpoints, or fallback
+addresses if no advertised target resolves. Initiate on the original
+Preconnection to retain the priority and failover policy.
+
+Alias, binding and address records expire independently. All lookups
+respect the selected DNS view. Scoped queries prefer A and AAAA answers
+over same-family hints. A hint is usable on an empty address answer,
+not on a resolver error. Unsupported mandatory parameters (including
+mandatory ECH) exclude a binding. PyTAPS does not implement ECH.
 
 Session resumption and 0-RTT
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -767,16 +1594,30 @@ IPv4-mapped addresses) and 65,527 bytes for native IPv6 without jumbograms.
 These limits apply to the assembled, encoded datagram, not each part
 separately. Socket buffers, IP options and the path can impose lower limits.
 
-On ordinary UDP, either ``noFragmentation=True`` or ``noSegmentation=True``
+On unicast and multicast UDP, either ``noFragmentation=True`` or ``noSegmentation=True``
 requests a single datagram without source fragmentation. UDP itself does not
 segment Messages. PyTAPS sets IPv4 DF (or IPv6's do-not-fragment option) for
 that send only, including on a Listener's shared socket. Exceeding a known
 size limit, a local kernel rejection, or an unavailable control produces
 ``SendError`` for that Message; the Connection remains usable. A successful
-local write does not guarantee downstream delivery. The native multicast publisher does not expose
-this control. Connected UDP sockets on Linux report a payload limit derived
-from the kernel path MTU; without an estimate, ordinary UDP reports
+local write does not guarantee downstream delivery. Connected unicast UDP
+sockets on Linux report a payload limit derived from the kernel path MTU.
+Without an estimate, UDP reports
 ``singularTransmissionMsgMaxLen=0`` and the kernel checks the actual write.
+
+On Linux and macOS, when PyTAPS can identify the multicast publication's
+outgoing interface, it uses that interface's current MTU minus IP and UDP
+headers. This is a local estimate, not the smallest MTU across the group.
+The limit includes Framer output and is rechecked on a blocked retry.
+For example, to request one unfragmented datagram with a DSCP override::
+
+    context = sender.new_message_context(noSegmentation=True, msgCapacityProfile="Scavenger")
+    await sender.send(b"one packet", context)
+
+The native binding must expose the publication socket for these flags.
+If the control is unavailable, the protected Send fails rather than falling
+back to an ordinary datagram. Both the fragmentation policy and the traffic
+class are restored before the next Send.
 
 On TCP and TLS/TCP, ``noFragmentation=True`` allows TCP to split the
 stream into segments, but asks the IP layer not to fragment them. On
@@ -830,13 +1671,24 @@ recheck the limit after a path change or size error.
   reports the limitation. Explicit protection requests fail rather than
   silently sending unprotected data. Ordinary Sends remain available.
 
-On ordinary unicast UDP Connections, ``message.get("ecn")`` on a received
+On unicast and multicast UDP Connections, ``message.get("ecn")`` on a received
 Message returns the ECN codepoint from that datagram's IPv4 or IPv6 header:
 ``0`` (Not-ECT), ``1`` (ECT(1)), ``2`` (ECT(0)), or ``3`` (CE). If the
 platform or backend does not supply per-packet metadata, the value is
 ``None``. Test with ``is None`` rather than a truthiness check: zero is a
 reported value. This also applies to the first datagram accepted by a
-Listener. The native multicast receiver does not expose ECN.
+Listener. For example::
+
+    ecn = message.get("ecn")
+    print("unavailable" if ecn is None else ("Not-ECT", "ECT(1)", "ECT(0)", "CE")[ecn])
+
+For ASM and SSM, the native subscription still manages group membership.
+On supported sockets PyTAPS reads the payload, destination, interface,
+timestamp and traffic class together. It checks the destination group and
+any source and interface-index constraints before admitting a datagram.
+Timestamp and ECN reporting are independent. If PyTAPS cannot read packet
+information from the socket, the binding's reader delivers the payload
+without either measurement.
 
 UDP receive checksums are required by default, including for the first
 datagram that creates a Listener Connection. Native IPv6 UDP meets this
@@ -854,7 +1706,7 @@ zero; it does not switch off outgoing checksums. A positive minimum can be
 satisfied by full coverage, but never by an absent checksum. A socket that
 may already contain unchecked input cannot be upgraded in place.
 
-On ordinary UDP, ``msgCapacityProfile`` overrides the connection's DSCP
+On unicast and multicast UDP, ``msgCapacityProfile`` overrides the connection's DSCP
 for that datagram only. An established Connection snapshots the explicit
 or inherited profile at Send, even when a rate limit delays transmission
 past a profile change. In ``propertyEffects["connCapacityProfile"]``,
@@ -863,6 +1715,20 @@ past a profile change. In ``propertyEffects["connCapacityProfile"]``,
 shared Listener socket. IPv6 uses ``IPV6_TCLASS``. Per-datagram controls
 preserve ECN and restore the previous traffic class even on send failure.
 These settings do not guarantee that the network preserves the marking.
+
+For a multicast sender, set the profile before Initiate or Rendezvous, or
+change it while publishing. An explicit ``Default`` clears the DSCP bits for
+one datagram without clearing ECN::
+
+    sender.set_property("connCapacityProfile", "Scavenger")
+    context = sender.new_message_context(msgCapacityProfile="Default")
+    await sender.send(b"ordinary", context)  # DSCP 0
+    await sender.send(b"background")         # DSCP 1
+
+The native publisher must expose a Unix socket descriptor for marking.
+Otherwise, ``propertyEffects["connCapacityProfile"]`` reports ``unsupported``
+and publication continues without a marking change. Preserving outgoing ECN
+bits does not imply that the multicast receiver reports ECN.
 
 On TCP and TLS/TCP, ``connCapacityProfile`` configures outgoing traffic on
 the established socket. Set it before Initiate or Listen for the first
@@ -964,9 +1830,8 @@ limits on the delivery queue, not on memory a custom decoder allocates
 while constructing a frame.
 
 On framed **UDP**, ``maxSendRate`` counts application bytes before
-encoding, but the UDP size limit applies to the encoded datagram. The
-unicast no-fragmentation limit also applies after encoding; multicast
-publishers do not support that option. At 8000 bit/s, two 500-byte payloads fit in a fresh window even
+encoding, but the UDP size and no-fragmentation limits apply to the encoded
+datagram for both unicast and multicast. At 8000 bit/s, two 500-byte payloads fit in a fresh window even
 if each has a four-byte frame header. An expired Send or a frame too large
 to transmit does not spend the allowance. A multicast publisher charges a
 payload only once the native publication accepts it. A busy publication
@@ -1026,10 +1891,9 @@ and check ``end_of_message``. Parts retain the same MessageContext.
 A timed-out or cancelled wait does not consume data or spend the allowance.
 
 Set ``maxRecvRate`` on a multicast Listener's Transport Properties to give
-each accepted source address and port its own delivery allowance. With a
-Framer, each source also has its own decoder and bounded queues. Changing
-one accepted Connection's limit or waiting in its decoder does not delay a
-different source.
+each accepted Connection and each clone its own delivery allowance. The
+limit is shared across the Connection Group, but spending one allowance
+or waiting in one Framer does not delay another receiver.
 
 Each unframed UDP receiver or unframed QUIC DATAGRAM channel, including
 those accepted by a Listener, queues at most 1 MiB of unread payload and 1024 datagrams. These
@@ -1133,8 +1997,8 @@ at the requested instant. Disabling restores normal TCP retry behavior.
 Idle time and local rate waits alone are not delivery stalls. A previous
 ``Sent`` event means local acceptance and is not revoked on later timeout.
 
-Capacity profiles map to DSCP classes on ordinary
-TCP, TLS/TCP and UDP sockets and on QUIC associations. Minimum rates are
+Capacity profiles map to DSCP classes on TCP, TLS/TCP, unicast and multicast
+UDP sockets and on QUIC associations. Minimum rates are
 advisory preferences during candidate selection. Priority, sender
 checksum length, fragmentation, and segmentation requests remain advisory where
 the selected backend cannot enforce them. The read-only ``propertySupport``
@@ -1300,9 +2164,104 @@ local address. Received multicast flows are keyed by source address and source
 port, so distinct senders create distinct Connections even when they use the
 same port.
 
+For a named network view, use ``.with_network_view("office")`` in place
+of ``.with_interface("en0")`` above. Specify both to pin the device as
+well. Each eligible device joins once per group, port, view and source
+filter, even when the device has several addresses. A remote publisher
+hostname is resolved within that view and its addresses select SSM joins.
+Inspect ``listener.get_property("multicastSubscriptions")`` for the
+``device``, ``networkView`` and ``pvdId`` of each scoped join.
+
+The same publisher on separate memberships produces independent Connection
+Groups. On a single device, use distinct groups, ports or disjoint SSM
+sources. A Listener rejects ambiguous subscriptions, including an ASM
+subscription overlapping an SSM source on the same group and port. The
+receiver requires native ingress metadata; routing marks alone are not
+proof that a packet arrived on the selected link.
+
+If the same view and PvD move to one unambiguous replacement link, existing
+receivers and their clones continue on the replacement membership. Already
+queued Messages remain available. Withdrawn or superseded sockets cannot
+supply new Messages. If replacement fails, the Listener retries without
+falling back to another view. Stopping the Listener allows each membership
+to drain until its own last receiver closes. Publications do not migrate:
+after a view change initiate a new sender.
+
+For ASM and SSM, clone an accepted Connection to consume future datagrams
+from the **same publisher** independently. The first datagram and any
+backlog already queued on the original are not replayed. For example,
+with a publisher that continues sending::
+
+    source = await listener.accept()
+    try:
+        first = await source.receive()
+        clone = await source.clone()
+        original, duplicate = await asyncio.gather(source.receive(), clone.receive())
+    finally:
+        await listener.stop()
+        await source.close_group()
+
+Cloning does not join again or emit another ``ConnectionReceived``. The
+clone is receive-only and has its own bounded queue, Message Contexts and
+Framer stack. Use ``clone(framer=...)`` to replace the inherited Framer.
+Connection Properties except ``connPriority`` are shared; a local clone
+does not consume a peer admission slot. Throughput counts each datagram
+once, even when several receivers consume it or one queue overflows.
+
+Closing or aborting one receiver leaves its siblings active. Group Close
+and Abort affect all publishers and clones in that group, not the Listener.
+A running Listener can accept a publisher again after its last receiver
+closes. Stopping the Listener prevents new admissions but leaves accepted
+receivers operational until the last closes and releases the subscription.
+
+On Linux and macOS, look up a publisher's observed UDP payload rate using
+the group address, publisher tuple and ingress network, for example::
+
+    metrics = context.get_performance_metrics(
+        local_path="239.255.42.17",
+        remote_path=("192.0.2.2", 19771),
+        protocol="udp",
+        network_id=context.get_network_id("rx1"),
+    )
+    peak = (metrics or {}).get("maxRecvThroughputBps")
+
+The estimate needs two consecutive half-second windows of kernel-timestamped
+arrivals with no gap over 100 ms. It counts UDP payload before framing and
+application delivery, not bytes offered by the publisher. A finite
+``maxRecvRate``, missing or stale timestamps, or an unidentified ingress
+interface cannot start or refresh a peak. Reading queued Messages slowly
+does not create new samples. An unknown rate is ``None``, not zero. Group
+measurements do not influence unicast candidate ranking.
+
 To test against a live multicast source, start the multicast receiver example
 with the desired group, source, port, and interface-address values, then send
 traffic with the multicast sender example or another multicast-capable sender.
+Add ``--clone`` to print both the original and the clone's live traffic.
 Add ``--max-recv-rate 8000`` to the receiver command to limit delivery to
 1000 payload bytes per second per source without slowing down the sender.
 To pace the publisher instead, add ``--max-send-rate 8000`` to the sender command.
+
+Cloning a multicast sender
+--------------------------
+
+Cloning an established multicast sender opens a separate publication to
+the same group and destination port, with the same interface and hop limit.
+Omit the source port or specify zero to let the OS choose a new port for
+each publication. An explicit nonzero source port remains a constraint:
+if it is busy, ``wait_ready()`` raises ``OSError`` rather than silently
+choosing another port. The original sender stays usable::
+
+    sibling = await sender.clone()
+    try:
+        await sibling.wait_ready(timeout=3)
+        await sibling.send(b"from the second publication")
+    finally:
+        await sibling.close()
+
+The group shares ``maxSendRate`` and ``connCapacityProfile``, but each
+publication has its own rate allowance, priority and Message defaults.
+Failed or cancelled setup leaves the group's settings unchanged.
+Cancelling a ``wait_ready()`` call only cancels that wait. To abandon the
+publication, call ``sibling.abort()`` and await ``sibling.wait_closed()``.
+Use ``await sender.close_group()`` to drain pending Sends or
+``await sender.abort_group()`` to cancel them and release all publications.

@@ -3,6 +3,8 @@ import socket
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from .svcb import HTTPS, custom_binding
+
 
 @dataclass(frozen=True)
 class StunServer:
@@ -16,6 +18,8 @@ class Endpoint:
 
     def __init__(self):
         self.interface = None
+        self.network_view = None
+        self._attachment = None
         self.port = None
         self.service = None
         self.address = None
@@ -54,11 +58,32 @@ class Endpoint:
         return self
 
     def with_service(self, service):
-        """Set an IANA service name or DNS SRV service identifier."""
+        """Set an IANA service name or a DNS SRV identifier such as _chat._tcp."""
         if not isinstance(service, str) or not service.strip():
             raise ValueError("Service must be a non-empty string")
         self.service = service.strip()
         return self
+
+    @property
+    def uses_srv(self):
+        return self.port is None and bool(self.service and self.service.startswith("_"))
+
+    def srv_owner(self, protocol=None):
+        """Return the absolute DNS owner and the application's reference name."""
+        service, _, suffix = self.service.rstrip(".").partition(".")
+        transport, _, domain = suffix.partition(".")
+        protocol = protocol or self.protocol
+        if not transport and protocol:
+            transport = "_udp" if protocol in ("udp", "quic") else "_tcp"
+        transport = transport.lower()
+        if len(service) < 2 or transport not in ("_tcp", "_udp"):
+            raise ValueError("SRV service must specify a service and _tcp or _udp")
+        if protocol and (protocol in ("udp", "quic")) != (transport == "_udp"):
+            raise ValueError(f"SRV transport {transport} does not match {protocol}")
+        host = (self.host_name or domain).rstrip(".")
+        if not host or (domain and domain.lower() != host.lower()) or self.effective_address() is not None:
+            raise ValueError("SRV requires one matching hostname and no fixed address")
+        return f"{service}.{transport}.{host}.", host
 
     def with_ip_address(self, address):
         """Set one IPv4 or IPv6 address identifier."""
@@ -97,6 +122,15 @@ class Endpoint:
         if not isinstance(interface, str) or not interface.strip():
             raise ValueError("Interface must be a non-empty string")
         self.interface = interface.strip()
+        return self
+
+    def with_network_view(self, name):
+        """Restrict the endpoint to a named view of its interface."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Expected a nonempty network view name")
+        if self._attachment and name != self._attachment.name:
+            raise ValueError("Cannot move a resolved endpoint between views")
+        self.network_view = name
         return self
 
     def without_interface(self, interface=None):
@@ -156,12 +190,15 @@ class Endpoint:
         return (
             self.host_name.casefold() if self.host_name else None,
             self.address, self.port, self.service, self.interface, self.protocol,
+            self.network_view, self._attachment,
             self.multicast_group, self.multicast_source, self.hop_limit, self.stun_server,
         )
 
     def clone(self):
         new_endpoint = self.__class__()
         new_endpoint.interface = self.interface
+        new_endpoint.network_view = self.network_view
+        new_endpoint._attachment = self._attachment
         new_endpoint.port = self.port
         new_endpoint.service = self.service
         new_endpoint.address = self.address
@@ -181,6 +218,7 @@ class Endpoint:
             "service",
             "address",
             "interface",
+            "network_view",
             "protocol",
             "multicast_group",
             "multicast_source",
@@ -195,6 +233,14 @@ class Endpoint:
 
 class LocalEndpoint(Endpoint):
     """A local Endpoint and its binding constraints."""
+
+    _source_hint = None
+
+    def clone(self):
+        endpoint = super().clone()
+        if self._source_hint:
+            endpoint._source_hint = self._source_hint
+        return endpoint
 
     def with_stun_server(self, address, port, credentials=None):
         self.stun_server = StunServer(
@@ -226,6 +272,41 @@ class RemoteEndpoint(Endpoint):
     """A remote Endpoint to resolve or contact."""
 
     _rendezvous_check = None
+    binding = None
+    dns_sd = None
+    discovered_service = None
+    _nat64 = None
+
+    def with_dns_sd(self, service_type, *, instance=None):
+        """Browse a local DNS-SD type, optionally selecting one UTF-8 instance."""
+        from .mdns import ServiceType
+
+        self.dns_sd = ServiceType(service_type, instance)
+        self.binding = self.service = self.discovered_service = None
+        return self
+
+    def with_service(self, service):
+        """Select HTTPS discovery for https, or an ordinary service/SRV name."""
+        super().with_service(service)
+        self.dns_sd = self.discovered_service = None
+        self.binding = HTTPS if self.service.lower() == "https" else None
+        return self
+
+    def with_svcb(self, scheme, *, default_port, alpn_transports, default_alpns=()):
+        """Opt into an RFC 9460 Port Prefix Naming mapping for a non-HTTP scheme."""
+        self.binding = custom_binding(scheme, default_port, alpn_transports, default_alpns)
+        self.dns_sd = self.discovered_service = None
+        self.service = self.binding.scheme
+        return self
+
+    @property
+    def needs_discovery(self):
+        if self.dns_sd:
+            return self.discovered_service is None
+        return self.uses_srv or (self.binding is not None and self.effective_address() is None)
+
+    def _identifiers(self):
+        return (*super()._identifiers(), self.binding, self.dns_sd)
 
     def with_rendezvous_check(self, username, password):
         """Agree to short-term SHA-256 STUN checks with this UDP peer only."""
@@ -238,6 +319,10 @@ class RemoteEndpoint(Endpoint):
 
     def clone(self):
         cloned = super().clone()
+        cloned.binding = self.binding
+        cloned.dns_sd = self.dns_sd
+        cloned.discovered_service = self.discovered_service
+        cloned._nat64 = self._nat64
         cloned._rendezvous_check = self._rendezvous_check
         return cloned
 

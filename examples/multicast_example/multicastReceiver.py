@@ -17,25 +17,38 @@ class MulticastReceiver:
     def __init__(self):
         self.connection = None
         self.listener = None
+        self.clone_receiver = False
 
     async def handle_connection_received(self, connection):
         logger.info("Multicast flow ready.")
         self.connection = connection
-        connection.on_received(self.handle_received)
-        await connection.receive(min_incomplete_length=1)
+        if self.clone_receiver:
+            clone = await connection.clone()
+            logger.info("Clone ready for subsequent packets from this publisher.")
+            await asyncio.gather(self.read(connection, "original"), self.read(clone, "clone"))
+        else:
+            await self.read(connection, "original")
 
-    async def handle_received(self, data, context, connection):
-        logger.info(
-            "Received multicast packet from %s:%s to local %s:%s: %r",
-            context.remote_address,
-            context.remote_port,
-            context.local_address,
-            context.local_port,
-            data,
-        )
-        await connection.receive(min_incomplete_length=1)
+    async def read(self, connection, label):
+        while True:
+            try:
+                message = await connection.receive(min_incomplete_length=1)
+            except ConnectionError:
+                if connection.get_property("canReceive"):
+                    raise
+                return
+            logger.info(
+                "%s received multicast packet from %s:%s to %s:%s: %r",
+                label,
+                message.context.remote_address,
+                message.context.remote_port,
+                connection.local_endpoint.multicast_group,
+                connection.local_endpoint.port,
+                message.data,
+            )
 
     async def main(self, args):
+        self.clone_receiver = args.clone
         context = taps.ConnectionContext()
         policy_monitor = None
         local = taps.LocalEndpoint()
@@ -83,12 +96,16 @@ class MulticastReceiver:
         finally:
             if self.listener is not None:
                 await self.listener.stop()
+            if self.connection is not None:
+                await self.connection.close_group()
             if policy_monitor is not None:
                 await policy_monitor.stop()
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="PyTAPS multicast receiver example.")
+    parser.add_argument("--clone", action="store_true",
+                        help="also print future packets from an independent receiver clone")
     parser.add_argument("--allow-unchecked-udp", action="store_true",
                         help="permit IPv4 multicast without a UDP checksum")
     parser.add_argument("--max-recv-rate", type=int, metavar="BIT/S",

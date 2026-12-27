@@ -9,7 +9,9 @@ from .framer import (
     FramerFailed as FramerFailed,
 )
 from .listener import Listener as Listener
+from .mdns import Service as DiscoveredService, ServiceEvent as ServiceEvent
 from .message import MessageContext as MessageContext, ReceivedMessage as ReceivedMessage
+from .path_types import InterfaceType as InterfaceType, PvDType as PvDType
 from .multicast import do_join as do_join
 from .preconnection import (
     Preconnection as Preconnection,
@@ -39,13 +41,19 @@ from .utility import (
     setup_logger as setup_logger,
 )
 
+from .pvd import ProvisioningDomainPolicyProvider as ProvisioningDomainPolicyProvider
+from .router_advertisement import RouterAdvertisementPolicyProvider as RouterAdvertisementPolicyProvider
+
 __all__ = [
+    "InterfaceType",
+    "PvDType",
     "Connection",
     "PartialSendError",
     "ConnectionContext",
     "ConnectionGroup",
     "ConnectionState",
     "DeframingFailed",
+    "DiscoveredService",
     "DarwinNetworkPathEventSource",
     "DarwinNetworkPolicyResolver",
     "Framer",
@@ -55,12 +63,15 @@ __all__ = [
     "MessageContext",
     "NativeRouteEventSource",
     "NativeSystemPolicyProvider",
+    "ProvisioningDomainPolicyProvider",
+    "RouterAdvertisementPolicyProvider",
     "NetworkManagerPolicyResolver",
     "PreferenceLevel",
     "Preconnection",
     "ReceivedMessage",
     "RemoteEndpoint",
     "SecurityParameters",
+    "ServiceEvent",
     "PortableInterfacePolicyProvider",
     "SystemPolicyEventSource",
     "SystemPolicyMonitor",

@@ -370,6 +370,57 @@ async def test_mixed_quic_load_survives_shared_link_loss():
         assert link.dropped and link.peak > 1
 
 
+@pytest.mark.asyncio
+async def test_quic_datagram_acked_after_loss_on_wire():
+    """Deliver a real 1-RTT packet only after recovery has declared it lost."""
+    received = Receiver(0)
+    payload = b"d" * 800
+
+    class ReorderingLink(FifoLink):
+        armed = False
+        held = None
+
+        def datagram_received(self, data, addr):
+            # Only the test payload fits this band, not ACKs, PINGs or MTU probes.
+            if self.armed and addr != self.target and len(payload) < len(data) < 1200:
+                self.held = data
+                self.armed = False
+                return
+            super().datagram_received(data, addr)
+
+    async with AsyncExitStack() as stack, asyncio.timeout(10):
+        server, address = await quic_sink(received, datagrams=True)
+        stack.callback(server.close)
+        proxy, link = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: ReorderingLink(address, 1_000_000), local_addr=LOCAL,
+        )
+        stack.callback(link.close)
+        remote = taps.RemoteEndpoint().with_address(LOCAL[0]).with_protocol("quic")
+        remote.with_port(proxy.get_extra_info("sockname")[1])
+        security = taps.SecurityParameters()
+        security.add_trust_ca(str(KEYS / "MyRootCA.pem"))
+        security.with_server_name("localhost")
+        security.set_alpn_protocols(["group-load"])
+        stream = await taps.Preconnection(remote_endpoint=remote, security_parameters=security).initiate(timeout=5)
+        stack.push_async_callback(stream.close_group)
+        channel = await stream.clone(connection_properties={"_pytaps.quicTransportMode": "Datagram"})
+        protocol = stream.quic_association.protocol
+        delivery = protocol.datagram_delivery
+        link.armed = True
+        await channel.send(payload)
+        while delivery.lost_frames == 0:
+            await protocol.ping()
+        assert link.held and received.totals[1] == delivery.acked_bytes == 0
+        assert delivery.lost_bytes == len(payload)
+        proxy.sendto(link.held, address)
+        await protocol.ping()
+        await protocol.ping()
+        assert received.totals[1] == len(payload)
+        assert delivery.acked_bytes == delivery.eligible_acked_bytes == len(payload)
+        assert delivery.acked_frames == delivery.packetized_frames == 1
+        assert delivery.lost_bytes == delivery.lost_frames == 0
+
+
 async def datagram_delivery_estimate(link_bps, port, *, mixed=True):
     loop = asyncio.get_running_loop()
     count = link_bps // 2000

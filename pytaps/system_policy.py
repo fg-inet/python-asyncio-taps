@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
+from . import ipv6_sources
+
 try:
     import netifaces
 except ImportError:
@@ -129,7 +131,7 @@ class DarwinNetworkPolicyResolver(InterfacePolicyResolver):
                     merged[key] = value
             elif (
                 key == "interfaceType"
-                and merged.get(key) not in {None, "other"}
+                and merged.get(key) not in {None, "other", "unknown"}
             ):
                 continue
             else:
@@ -396,19 +398,19 @@ class DarwinNetworkPathEventSource(SystemPolicyEventSource):
         return str(name)
 
     def _interface_type_name(self, interface_type):
-        return self._interface_types.get(interface_type, "other")
+        return self._interface_types.get(interface_type, "unknown")
 
     def _path_status_name(self, status):
         return self._path_statuses.get(status, "unknown")
 
-    def _optional_path_flag(self, name, path):
+    def _optional_path_flag(self, name, path, *, default=False):
         function = self._path_flags.get(name)
         if function is None:
-            return False
+            return default
         try:
             return bool(function(path))
         except (AttributeError, TypeError, ValueError):
-            return False
+            return default
 
     def _policies_for_path(self, path, path_id):
         interfaces = {}
@@ -436,6 +438,7 @@ class DarwinNetworkPathEventSource(SystemPolicyEventSource):
         expensive = self._optional_path_flag(
             "nw_path_is_expensive",
             path,
+            default=None,
         )
         constrained = self._optional_path_flag(
             "nw_path_is_constrained",
@@ -445,8 +448,7 @@ class DarwinNetworkPathEventSource(SystemPolicyEventSource):
             "pathStatus": self._path_status_name(
                 self._get_path_status(path)
             ),
-            "expensive": expensive,
-            "metered": expensive,
+            **({"expensive": expensive, "metered": expensive} if expensive is not None else {}),
             "constrained": constrained,
             "ultraConstrained": self._optional_path_flag(
                 "nw_path_is_ultra_constrained",
@@ -608,7 +610,7 @@ class NetworkManagerPolicyResolver(InterfacePolicyResolver):
                 policy["managed"] = managed == "yes"
 
             metered_value = record.get("GENERAL.METERED", "").lower()
-            if metered_value and metered_value != "unknown":
+            if metered_value.split(" ", 1)[0] in ("yes", "no", "guess-yes", "guess-no"):
                 metered = (
                     metered_value.startswith("yes")
                     or metered_value.startswith("guess-yes")
@@ -850,6 +852,7 @@ class NativeSystemPolicyProvider(PortableInterfacePolicyProvider):
         platform_policy_resolver=None,
     ):
         super().__init__(source=source)
+        self._ipv6_metadata = {}
         self.link_state_reader = (
             link_state_reader or self._read_linux_link_state
         )
@@ -1028,6 +1031,7 @@ class NativeSystemPolicyProvider(PortableInterfacePolicyProvider):
 
     def snapshot(self):
         portable = super().snapshot()
+        self._ipv6_metadata = ipv6_sources.enrich(portable.interfaces, self._ipv6_metadata)
         routes_by_interface = self._routes_by_interface()
         platform_policies = self._platform_policy_snapshot()
         interfaces = {}

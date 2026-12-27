@@ -3193,35 +3193,19 @@ def test_multicast_adapter_uses_mcrx_core(monkeypatch):
 
 def test_multicast_got_mc_keys_connections_by_source_address_and_port():
     loop = asyncio.new_event_loop()
-    local = taps.LocalEndpoint().with_address("232.1.1.1").with_port(5000)
-    remote = taps.RemoteEndpoint().with_address("127.0.0.1").with_port(5000)
+    local = taps.LocalEndpoint().with_any_source_multicast_group_ip("239.1.1.1").with_port(5000)
     properties = taps.TransportProperties().allow_unchecked_receive().set_property("maxRecvRate", 8000)
     preconnection = taps.Preconnection(
         local_endpoint=local,
-        remote_endpoint=remote,
         transport_properties=properties,
         event_loop=loop,
     )
-    delivered = []
-
-    def accept(connection):
-        delivered.append(connection)
-        return True
-
-    listener = types.SimpleNamespace(
-        local_endpoint=local,
-        remote_endpoint=remote,
-        transport_properties=properties,
-        security_parameters=None,
-        loop=loop,
-        framer=None,
-        active_ports={},
-        _deliver_connection=accept,
-    )
+    listener = Listener(preconnection)
+    listener._mark_listening()
 
     try:
-        preconnection.got_mc(listener, b"first", 6000)
-        preconnection.got_mc(listener, b"next", 6000)
+        preconnection.got_mc(listener, b"first", 6000, source_address="127.0.0.1")
+        preconnection.got_mc(listener, b"next", 6000, source_address="127.0.0.1")
         preconnection.got_mc(
             listener,
             b"second-source",
@@ -3232,7 +3216,8 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
 
         first = listener.active_ports[("127.0.0.1", 6000)]
         second = listener.active_ports[("127.0.0.2", 6000)]
-        assert delivered == [first, second]
+        assert listener._accepted_connections == [first, second]
+        assert first.connection_group is second.connection_group
         assert first.remote_endpoint.address == "127.0.0.1"
         assert [data for data, _ in first.transports[0].recv_buffer] == [b"first", b"next"]
         assert first.get_property("propertyEffects")["maxRecvRate"] == "applied:delivery-window"
@@ -3246,6 +3231,8 @@ def test_multicast_got_mc_keys_connections_by_source_address_and_port():
             == b"second-source"
         )
     finally:
+        loop.run_until_complete(listener.stop())
+        loop.run_until_complete(asyncio.sleep(0))
         loop.close()
 
 
@@ -3335,11 +3322,16 @@ def test_multicast_send_uses_mctx_core(monkeypatch):
 
     connection.on_sent(handle_sent)
     loop.run_until_complete(transport.active_open(None))
+    # This binding has no fileno(). Marking is advisory; still publish once.
+    connection.set_property("connCapacityProfile", "Capacity-Seeking")
+    assert connection.get_property("propertyEffects")["connCapacityProfile"] == "unsupported"
+    assert connection.get_property("propertySupport")["message"]["msgCapacityProfile"] == "unsupported"
     for prop in ("noFragmentation", "noSegmentation"):
+        assert connection.get_property("propertySupport")["message"][prop] == "unsupported"
         flagged = connection.new_message_context(safelyReplayable=True, **{prop: True})
         with pytest.raises(NotImplementedError, match="source fragmentation"):
             loop.run_until_complete(transport.write(b"not published", flagged, True))
-    context = connection.new_message_context(safelyReplayable=True, final=False)
+    context = connection.new_message_context(safelyReplayable=True, final=False, msgCapacityProfile="Scavenger")
     loop.run_until_complete(transport.write(b"hello", context, True))
     loop.run_until_complete(asyncio.sleep(0))
     loop.run_until_complete(transport.close())

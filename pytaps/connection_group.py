@@ -16,6 +16,7 @@ class ConnectionGroup:
     def __init__(self, initial_connection=None):
         self.connections = []
         self.shared_connection_properties = {}
+        self._idle_keep_alive_explicit = False
         self.connection_context = None
         self._peer_connections = set()
         self.current_path = {
@@ -37,9 +38,10 @@ class ConnectionGroup:
         return len(self.connections)
 
     def add_connection(self, connection, *, from_peer=False):
-        if self.connection_context is None:
-            self.connection_context = connection.connection_context
-            self.connection_context.attach_group()
+        # A listening QUIC association can reuse an empty group. Preserve
+        # the last shared settings, not the last (closed) Connection.
+        new_group = not self.shared_connection_properties
+        if new_group:
             self.shared_connection_properties = {
                 prop: connection.transport_properties.get(prop)
                 for prop in self.ENTANGLED_PROPERTIES
@@ -53,7 +55,7 @@ class ConnectionGroup:
             and len(self._peer_connections) >= limit
         ):
             raise RuntimeError("ConnectionGroup limit reached")
-        if self.connections:
+        if not new_group:
             changes = {
                 prop: self.shared_connection_properties[prop]
                 for prop in ("maxSendRate", "maxRecvRate", "recvChecksumLen")
@@ -65,6 +67,15 @@ class ConnectionGroup:
                     connection._validate_connection_property(prop, value)
             for prop, value in changes.items():
                 connection._set_local_connection_property(prop, value, explicit=value != CONNECTION_PROPERTY_DEFAULTS[prop])
+        if self.connection_context is None:
+            self.connection_context = connection.connection_context
+            self.connection_context.attach_group()
+            if not new_group:
+                explicit = connection.transport_properties.explicit_connection_properties
+                if self._idle_keep_alive_explicit:
+                    explicit.add("keepAliveTimeout")
+                else:
+                    explicit.discard("keepAliveTimeout")
         current_group = getattr(connection, "connection_group", None)
         if current_group is not None and current_group is not self:
             current_group.remove_connection(connection)
@@ -76,7 +87,8 @@ class ConnectionGroup:
         self._transfer_connection_context(connection)
         connection.connection_context = self.connection_context
         self._apply_shared_properties(connection)
-        if (
+        # A new socket's initial path is not a migration from its parent.
+        if connection.protocol not in {"udp", "tcp", "tls-tcp"} and (
             self.current_path["local"] is not None
             or self.current_path["remote"] is not None
         ):
@@ -91,25 +103,32 @@ class ConnectionGroup:
         if getattr(connection, "connection_group", None) is self:
             connection.connection_group = None
         if not self.connections and self.connection_context is not None:
+            self._idle_keep_alive_explicit = (
+                "keepAliveTimeout" in connection.transport_properties.explicit_connection_properties
+            )
             self.connection_context.detach_group()
             self.connection_context = None
 
     def set_property(self, prop, value, *, explicit=True):
         if prop not in self.ENTANGLED_PROPERTIES:
             return
+        self._set_properties({prop: value}, explicit=explicit)
+
+    def _set_properties(self, changes, *, explicit=True):
+        """Validate and commit a clone's shared overrides as one group change."""
+        if not changes:
+            return
+        if not changes.keys() <= self.ENTANGLED_PROPERTIES:
+            raise ValueError("Only entangled properties can be applied to a Connection Group")
         proposals = []
         for connection in self.connections:
-            proposed = connection._propose_connection_property(
-                prop,
-                value,
-                explicit=explicit,
-            )
-            normalized = proposed.get(prop)
-            connection._validate_connection_property(
-                prop,
-                normalized,
-                transport_properties=proposed,
-            )
+            proposed = connection._propose_connection_properties(changes, explicit=explicit)
+            for prop in changes:
+                connection._validate_connection_property(
+                    prop,
+                    proposed.get(prop),
+                    transport_properties=proposed,
+                )
             proposals.append((connection, proposed))
 
         previous_shared = self.shared_connection_properties.copy()
@@ -121,31 +140,27 @@ class ConnectionGroup:
             )
             for connection, _proposed in proposals
         ]
-        normalized = (
-            proposals[0][1].get(prop)
-            if proposals
-            else value
-        )
         try:
-            self.shared_connection_properties[prop] = normalized
+            for prop, value in changes.items():
+                self.shared_connection_properties[prop] = proposals[0][1].get(prop) if proposals else value
             for connection, proposed in proposals:
                 connection.transport_properties = proposed
             for connection, _proposed in proposals:
-                connection._apply_connection_properties(
-                    strict_property=prop,
-                )
+                for prop in changes:
+                    connection._apply_connection_properties(strict_property=prop)
         except Exception:
             self.shared_connection_properties = previous_shared
             for connection, properties, effects in previous_state:
                 connection.transport_properties = properties
                 connection._backend_property_effects = effects
             for connection, _properties, _effects in previous_state:
-                try:
-                    connection._apply_connection_properties(
-                        strict_property=prop,
-                    )
-                except Exception:
-                    pass
+                # A backend may reject the same option on rollback. Still
+                # restore the other live settings, not just their snapshots.
+                for prop in reversed(changes):
+                    try:
+                        connection._apply_connection_properties(strict_property=prop)
+                    except Exception:
+                        pass
             raise
 
     def set_derived_property(self, prop, value):
@@ -191,7 +206,7 @@ class ConnectionGroup:
         for connection in connections:
             connection.abort(reason="Connection group aborted")
         close_tasks = [
-            connection._close_task
+            asyncio.shield(connection._close_task)
             for connection in connections
             if connection._close_task is not None
         ]

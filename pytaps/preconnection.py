@@ -5,12 +5,13 @@ from copy import deepcopy
 from dataclasses import replace
 from xml.etree.ElementTree import fromstring
 
+from . import network_views
 from .connection import Connection
 from .connection_context import ConnectionContext
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import Framer
 from .listener import Listener
-from .resolver import endpoint_addresses
+from .resolver import endpoint_addresses, scoped_endpoints, service_endpoints
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
     MessageContext,
@@ -21,8 +22,6 @@ from .securityParameters import SecurityParameters
 from .stun import StunError, discover_reflexive_binding
 from .transportProperties import PreferenceLevel, TransportProperties, normalize_direction
 from . import transports as transport_impl
-from .transports import UdpTransport
-from .udp import checksum_mode
 from .utility import (
     ConnectionState,
     build_protocol_candidates,
@@ -727,7 +726,15 @@ class Preconnection:
             was requested, resolves address and finally calls relevant
             connection call.
         """
-        # Assertions
+        new_connection = self._prepare_initiate()
+        new_connection.race_task = self.loop.create_task(new_connection.race())
+        logger.info("Returning connection object.")
+        if timeout is not None:
+            await self._wait_for_initiation(new_connection, timeout)
+        return new_connection
+
+    def _prepare_initiate(self):
+        """Validate and snapshot before scheduling any candidate attempts."""
         if not self.remote_endpoints:
             raise Exception("A remote endpoint needs "
                             "to be specified to initiate")
@@ -742,13 +749,7 @@ class Preconnection:
         ):
             snapshot.connection_context = self.connection_context.isolated()
             snapshot.connection_context.register_preconnection()
-        new_connection = Connection(snapshot)
-        # Race the candidate sets
-        new_connection.race_task = self.loop.create_task(new_connection.race())
-        logger.info("Returning connection object.")
-        if timeout is not None:
-            await self._wait_for_initiation(new_connection, timeout)
-        return new_connection
+        return Connection(snapshot)
 
     @staticmethod
     async def _cancel_initiation(connection):
@@ -808,12 +809,89 @@ class Preconnection:
         return listener
 
     async def rendezvous(self, timeout=None, retry_interval=0.25):
+        """Return one peer Connection, or (send Connection, Listener) for ASM."""
         bindings, self._resolved_bindings = self._resolved_bindings, {}
         try:
+            if any(ep.is_multicast for ep in self.local_endpoints + self.remote_endpoints):
+                return await self._multicast_rendezvous(timeout)
             return await self._rendezvous(timeout, retry_interval, bindings)
         finally:
             for _, binding in bindings.values():
                 binding.close()
+
+    def _multicast_halves(self):
+        if any(ep.multicast_source is not None for ep in self.local_endpoints):
+            raise ValueError("Rendezvous is not supported for source-specific multicast (SSM)")
+        if (len(self.remote_endpoints) != 1 or not self.remote_endpoint.is_multicast
+                or len(self.local_endpoints) > 1):
+            raise ValueError("Multicast Rendezvous requires one remote ASM group and at most one local Endpoint")
+        remote = self.remote_endpoint
+        local = self.local_endpoint or LocalEndpoint()
+        if any(ep.protocol not in (None, "udp") for ep in (local, remote)):
+            raise ValueError("Multicast Rendezvous requires UDP")
+        port = remote.effective_port("udp")
+        if not port:
+            raise ValueError("Multicast Rendezvous requires a destination port")
+        if local.is_multicast and (
+            local.multicast_group != remote.multicast_group or local.effective_port("udp") not in (None, port)
+        ):
+            raise ValueError("Multicast Rendezvous requires matching group addresses and ports")
+        if self.transport_properties.get("direction") != "Bidirectional":
+            raise ValueError("Multicast Rendezvous requires bidirectional communication")
+
+        self._framer_configuration_locked = True
+        receiver, publisher = self.clone(), self.clone()
+        receiver._rendezvous_mode = publisher._rendezvous_mode = True
+        # The destination group is not a filter on the publishers' addresses.
+        membership = local.clone().with_any_source_multicast_group_ip(remote.multicast_group)
+        receiver.local_endpoints = [membership.with_port(port).with_protocol("udp")]
+        receiver.remote_endpoints = []
+        receiver.transport_properties.set_property("direction", "Unidirectional Receive")
+        receiver.transport_properties.default_property("maxSendRate")
+
+        # In the RFC 9622 Section 6.1.5 form, the local group port belongs
+        # to the membership, not to the publisher's unicast source socket.
+        if local.is_multicast:
+            source = publisher.local_endpoint
+            source.multicast_group = source.port = source.service = None
+        publisher.remote_endpoint.with_protocol("udp")
+        publisher.transport_properties.set_property("direction", "Unidirectional Send")
+        publisher.transport_properties.default_property("maxRecvRate")
+        return receiver, publisher
+
+    async def _multicast_rendezvous(self, timeout):
+        listener = sender = None
+        deadline = None if timeout is None else self.loop.time() + timeout
+
+        def remaining():
+            return None if deadline is None else max(0, deadline - self.loop.time())
+
+        try:
+            receiver, publisher = self._multicast_halves()
+            listener = await receiver.listen()
+            # Keep early sources private until both halves are usable. Stop
+            # must abort unclaimed sources even when the caller uses callbacks.
+            listener.connection_received = listener.stopped = None
+            await listener.wait_listening(timeout=remaining())
+            sender = await publisher.initiate()
+            await sender.wait_ready(timeout=remaining())
+            sender._mark_rendezvous_done()
+            schedule_callback(self.loop, publisher.rendezvous_done, (sender, listener), (sender,), ())
+            listener._finish_multicast_rendezvous()
+            return sender, listener
+        except BaseException as error:
+            try:
+                if sender is not None:
+                    if sender.state is ConnectionState.ESTABLISHING:
+                        await self._cancel_initiation(sender)
+                    else:
+                        await sender.close()
+            finally:
+                if listener is not None:
+                    await listener.stop()
+            if not isinstance(error, asyncio.CancelledError):
+                schedule_callback(self.loop, self.establishment_error, (error, self), (error,), ())
+            raise
 
     def _active_rendezvous_locals(self, mapped):
         """Only unmapped UDP sources need another candidate socket."""
@@ -1019,6 +1097,12 @@ class Preconnection:
             endpoint.effective_port(endpoint.protocol or protocol) or 0,
         )
 
+    def browse(self):
+        """Yield interface-scoped DNS-SD events until cancelled or explicitly closed."""
+        from .dns_sd import browse
+
+        return browse(self)
+
     async def resolve(self):
         """Resolve configured Endpoint names into concrete Endpoint lists."""
         async with self._resolve_lock:
@@ -1029,6 +1113,14 @@ class Preconnection:
         async def resolve_endpoints(endpoints, *, local=False):
             resolved = []
             for endpoint in endpoints:
+                if not local and endpoint.needs_discovery:
+                    resolved.extend(await service_endpoints(self, endpoint))
+                    continue
+                if not local:
+                    scoped = await scoped_endpoints(self, endpoint)
+                    if scoped is not None:
+                        resolved.extend(scoped)
+                        continue
                 if endpoint.host_name is None or endpoint.effective_address() is not None:
                     endpoint_copy = endpoint.clone()
                     if endpoint_copy.port is None and endpoint_copy.service is not None:
@@ -1060,6 +1152,19 @@ class Preconnection:
         bindings = {}
         try:
             resolved_locals.extend(await self._resolve_server_reflexive_endpoints(bindings))
+            # An earlier answer can become stale while a sibling view is resolving.
+            if any(ep._attachment for ep in resolved_remotes):
+                current = []
+                for ep in resolved_remotes:
+                    if ep._attachment:
+                        try:
+                            network_views.current(self.connection_context, ep)
+                        except OSError:
+                            continue
+                    current.append(ep)
+                if not current:
+                    raise OSError("Network views changed during resolution")
+                resolved_remotes = current
         except BaseException:
             for _, binding in bindings.values():
                 binding.close()
@@ -1204,10 +1309,10 @@ class Preconnection:
     def on_rendezvous_done(self, callback):
         self.rendezvous_done = callback
 
-    def got_mc(self, listener, data, port, source_address=None):
+    def got_mc(self, listener, data, port, source_address=None, *, ecn=None, arrival=None, ingress_path=None,
+               subscription=None):
         """Route a multicast datagram to its source-specific Connection."""
         try:
-            cb_data = data
             source_address = (
                 source_address
                 or (
@@ -1220,44 +1325,9 @@ class Preconnection:
             if source_address is None:
                 raise ValueError("Multicast packet did not include a source address")
             remote_key = (source_address, port)
-            if remote_key in listener.active_ports:
-                listener.active_ports[remote_key].transports[
-                    0
-                ].datagram_received(
-                    cb_data,
-                    (source_address, port),
-                )
-            else:
-                rp = RemoteEndpoint()
-                rp.with_address(source_address)
-                rp.with_port(port)
-                precon = Preconnection(
-                    local_endpoints=[listener.local_endpoint],
-                    remote_endpoints=[rp],
-                    transport_properties=listener.transport_properties,
-                    security_parameters=listener.security_parameters,
-                    event_loop=listener.loop,
-                )
-                for framer in getattr(listener, "framers", ()):
-                    precon.add_framer(framer)
-                conn = Connection(precon)
-                new_udp = UdpTransport(conn,
-                                       conn.local_endpoint,
-                                       conn.remote_endpoint)
-                new_udp.checksum_mode = checksum_mode(source_address, listener.transport_properties,
-                                                      native_multicast=True, listener=True)
-                if new_udp.framer_stack is None:
-                    # The native reader can drain several packets in one callback.
-                    # Commit the receive budget and enqueue the first packet before it returns.
-                    if new_udp.finish_passive_open(listener):
-                        listener.active_ports[remote_key] = conn
-                        new_udp.datagram_received(cb_data, remote_key)
-                    return
-                listener.active_ports[remote_key] = conn
-
-                conn._closed_waiter.add_done_callback(lambda _: listener.active_ports.pop(remote_key, None))
-                listener._start_multicast_source(new_udp)
-                # The native reader may call us again before any task runs.
-                new_udp.datagram_received(cb_data, remote_key)
+            # A native reader can drain several packets before any task runs.
+            source = listener._multicast_source(remote_key, subscription)
+            if source is not None:
+                source.datagram_received(data, remote_key, ecn=ecn, arrival=arrival, ingress_path=ingress_path)
         except Exception:
             logger.exception("Error while handling multicast datagram.")
