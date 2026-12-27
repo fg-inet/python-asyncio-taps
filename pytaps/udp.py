@@ -301,6 +301,28 @@ def _packet_family(sock, destination=None):
     return family
 
 
+def _dscp_option(family):
+    if family == socket.AF_INET:
+        return socket.IPPROTO_IP, "IP_TOS"
+    if family == socket.AF_INET6:
+        return socket.IPPROTO_IPV6, "IPV6_TCLASS"
+    raise NotImplementedError("No UDP traffic class for this address family")
+
+
+def peer_dscp_effect(transport, destination, dscp):
+    """Report the peer's send policy without changing the Listener's socket."""
+    try:
+        sock = transport.get_extra_info("socket")
+        level, name = _dscp_option(_packet_family(sock, destination))
+        # Per-datagram controls need a duplicate and a readable baseline
+        # for preserving ECN and restoring the shared socket after the send.
+        with sock.dup() as sender:
+            sender.getsockopt(level, getattr(socket, name))
+    except (AttributeError, NotImplementedError, OSError):
+        return "unsupported"
+    return f"per-packet:{name}:DSCP={dscp}"
+
+
 def send_with_controls(transport, data, destination=None, *, unfragmented=False, dscp=None):
     sock = transport.get_extra_info("socket")
     if sock is None or not hasattr(sock, "dup"):
@@ -319,9 +341,9 @@ def send_with_controls(transport, data, destination=None, *, unfragmented=False,
         if unfragmented:
             set_option(*_df_option(family))
         if dscp is not None:
-            level, name = ((socket.IPPROTO_IP, socket.IP_TOS) if family == socket.AF_INET
-                           else (socket.IPPROTO_IPV6, socket.IPV6_TCLASS))
-            set_option(level, name, (dscp << 2) | (sender.getsockopt(level, name) & 3))
+            level, name = _dscp_option(family)
+            option = getattr(socket, name)
+            set_option(level, option, (dscp << 2) | (sender.getsockopt(level, option) & 3))
         if destination is None:
             sender.send(data)
         else:

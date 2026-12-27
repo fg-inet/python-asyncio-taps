@@ -63,6 +63,20 @@ An untrusted certificate, wrong hostname, wrong pin or trust veto must fail
 establishment. Restarting the server checks full-handshake fallback without
 changing the address, port or certificate. These controls do not test 0-RTT.
 
+Unicast UDP capacity profiles
+-----------------------------
+
+Run ``python -m pytest -q -rP --show-capture=stdout tests/test_udp_dscp.py``.
+Set ``PYTAPS_REQUIRE_UDP_CAPTURE=1`` to require loopback packet capture,
+as in Linux and macOS CI. The receiver checks also run without tcpdump.
+
+The tests match IPv4 and IPv6 packets by ports and payload on an initiating
+socket and two concurrent peers sharing a Listener. They check all six
+profiles, live changes, one-Message overrides, resets, the four ECN values
+and recovery after a kernel size error. A separate receiver check changes
+the Connection profile while a Send is waiting for its rate budget.
+These checks do not cover the optional multicast bindings.
+
 TCP and TLS/TCP capacity profiles
 ---------------------------------
 

@@ -3546,6 +3546,10 @@ class TransportLayer(asyncio.Protocol):
     def _apply_capacity_profile(self):
         profile = self.connection.transport_properties.get("connCapacityProfile")
         dscp = CAPACITY_PROFILE_DSCP[profile]
+        peer_effect = getattr(self.transport, "capacity_profile_effect", None)
+        if peer_effect is not None:
+            self._record_property_effect("connCapacityProfile", peer_effect(dscp))
+            return
         sock = self._transport_socket()
         effect = "unsupported"
         try:
@@ -4250,7 +4254,8 @@ class UdpTransport(FramedDatagramTransport):
                 self.checksum_mode in {"native-ipv6", "kernel-filter"}
             )
             self._record_property_effect("recvChecksumLen", self.checksum_mode)
-        self._apply_capacity_profile()
+        if strict_property in {None, "connCapacityProfile"}:
+            self._apply_capacity_profile()
 
     async def active_open(self, transport):
         self.transport = transport
@@ -4288,14 +4293,14 @@ class UdpTransport(FramedDatagramTransport):
                 limit = self.message_size_limits()["singularTransmissionMsgMaxLen"]
                 if limit and len(data) > limit:
                     raise ValueError("Framed UDP Message exceeds singularTransmissionMsgMaxLen")
-            default = self.connection.transport_properties.get("connCapacityProfile")
-            profile = message_context.capacity_profile or default
-            # An initiating socket has its own default. Listener peers share
-            # one socket, so apply their non-default profile per datagram.
-            baseline = default if self.connection.active else "Default"
             if not await self._wait_for_send_budget(payload_size, message_context):
                 self.connection._queue_send_event("expired", message_context, send_call_id=send_call_id)
                 return
+            # Send snapshots the requested profile, but a live change can
+            # relabel the initiating socket while we wait for capacity.
+            default = self.connection.transport_properties.get("connCapacityProfile")
+            profile = message_context.capacity_profile or default
+            baseline = default if self.connection.active else "Default"
             await self._write_raw(
                 data, unfragmented=unfragmented,
                 dscp=CAPACITY_PROFILE_DSCP[profile] if profile != baseline else None,

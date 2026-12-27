@@ -255,6 +255,9 @@ Latest correctness fixes
 5. **Per-datagram capacity override.** IPv4 and IPv6 socket peers observe
    inherited, overridden, explicitly default and restored DSCP values. Tests
    exercise both socket roles and combine an override with a DF request.
+   Listener peers report a per-packet policy, not an unsupported socket
+   setting. Rate-limited Sends retain their original explicit or inherited
+   profile when the initiating socket's baseline changes during the wait.
 6. **Unsupported security parameters.** A generic algorithm list, external
    PSK or external signer handle rules out all current backends. Initiate
    and Listen fail rather than ignoring the request. Configuration and
@@ -914,7 +917,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - ``partial``
      - Datagram establishment, listening, per-peer Connections, transfer,
        partial delivery, multicast variants, replay-safety enforcement, and
-       capacity-profile DSCP markings exist. Ordinary UDP enforces both
+       capacity-profile DSCP markings exist. For Sections 8.1.6 and 9.1.3.8
+       of RFC 9622, ``tests/test_udp_dscp.py`` checks all six profiles on
+       IPv4 and IPv6 loopback packets, including live changes, concurrent
+       Listener peers, ECN preservation and recovery after a failed send.
+       Ordinary UDP enforces both
        no-fragmentation and no-segmentation per Message where the OS supports
        them. IPv4 loopback captures verify DF on initiating and shared Listener
        sockets, restoration for ordinary sends, and separate tests verify

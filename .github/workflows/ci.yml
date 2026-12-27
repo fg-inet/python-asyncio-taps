@@ -18,18 +18,19 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -m pip install -e '.[test,quic]'
-      - name: Verify IPv4 and IPv6 TCP and TLS DSCP on Darwin
+      - name: Verify IPv4 and IPv6 UDP, TCP and TLS DSCP on Darwin
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -o pipefail
-          log="$RUNNER_TEMP/tcp-dscp.log"
+          log="$RUNNER_TEMP/dscp.log"
           status=0
-          PYTAPS_REQUIRE_TCP_CAPTURE=1 python -m pytest -q -rfP --tb=short --show-capture=stdout -W error \
-            tests/test_tcp_dscp.py 2>&1 | tee "$log" || status=$?
-          sed -n 's/^TCP DSCP: /::notice title=TCP DSCP::/p' "$log"
+          PYTAPS_REQUIRE_TCP_CAPTURE=1 PYTAPS_REQUIRE_UDP_CAPTURE=1 \
+            python -m pytest -q -rfP --tb=short --show-capture=stdout -W error \
+            tests/test_tcp_dscp.py tests/test_udp_dscp.py 2>&1 | tee "$log" || status=$?
+          sed -n -E 's/^(TCP|UDP) DSCP: /::notice title=\1 DSCP::/p' "$log"
           if [[ "$status" != 0 ]]; then
-            head -35 "$log" | tr '\n' '|' | sed 's/^/::error title=TCP DSCP diagnostics::/'
+            head -35 "$log" | tr '\n' '|' | sed 's/^/::error title=DSCP diagnostics::/'
           fi
           exit "$status"
       - name: Verify IPv4 and IPv6 TCP and TLS delivery stalls
@@ -260,7 +261,7 @@ jobs:
           sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
           exit "$status"
 
-      - name: Verify UDP DF, TCP/TLS keep-alive and dual-stack TCP/TLS and QUIC at MTU 1500 and 1280
+      - name: Verify dual-stack DSCP, UDP DF, TCP/TLS keep-alive and TCP/TLS and QUIC at MTU 1500 and 1280
         if: matrix.python-version == '3.14'
         shell: bash
         run: |
@@ -275,7 +276,8 @@ jobs:
             ip link set dev lo mtu 1500 up
             setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_TCP_CAPTURE=1 \
-              "$2" -m pytest -q -rfP --tb=short --show-capture=stdout -W error tests/test_tcp_dscp.py
+              PYTAPS_REQUIRE_UDP_CAPTURE=1 "$2" -m pytest -q -rfP --tb=short --show-capture=stdout -W error \
+                tests/test_tcp_dscp.py tests/test_udp_dscp.py
             setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
               env PATH="$1:$PATH" HOME="$3" LD_LIBRARY_PATH="$4" PYTAPS_REQUIRE_UDP_CAPTURE=1 \
               PYTAPS_REQUIRE_TCP_CAPTURE=1 "$2" -m pytest -q -W error tests/test_udp_fragmentation.py \
@@ -320,14 +322,14 @@ jobs:
               tests/test_quic_path_mtu.py
           ' sh "$capture_dir" "$(command -v python)" "$HOME" "${LD_LIBRARY_PATH:-}" 2>&1 | tee "$RUNNER_TEMP/udp-wire.log"
 
-      - name: Report TCP DSCP evidence
+      - name: Report TCP and UDP DSCP evidence
         if: always() && matrix.python-version == '3.14'
         shell: bash
         run: |
           log="$RUNNER_TEMP/udp-wire.log"
           if [[ -f "$log" ]]; then
             # Earlier throughput steps leave room for only one more notice.
-            sed -n 's/^TCP DSCP: //p' "$log" | paste -sd ';' - | sed 's/^./::notice title=TCP DSCP::&/'
+            sed -n -E '/^(TCP|UDP) DSCP: /p' "$log" | paste -sd ';' - | sed 's/^./::notice title=TCP and UDP DSCP::&/'
           fi
 
       - name: Report TCP and QUIC path MTU evidence

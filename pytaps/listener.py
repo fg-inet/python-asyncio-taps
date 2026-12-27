@@ -21,7 +21,7 @@ from .multicast import (
 )
 from .transports import QuicAssociationManager, TcpTransport, UdpTransport
 from .transportProperties import PreferenceLevel
-from .udp import checksum_mode, open_udp_endpoint, send_with_controls, set_udp_reading, start_udp_metadata_reader
+from .udp import checksum_mode, open_udp_endpoint, peer_dscp_effect, send_with_controls, set_udp_reading, start_udp_metadata_reader
 from .utility import (
     EVENT_HISTORY_LIMIT,
     ConnectionState,
@@ -1630,6 +1630,11 @@ class _UdpPeerTransport:
         if self.handler is None or self.handler.transport is None:
             raise ConnectionAbortedError("UDP peer transport closed")
         self.handler.transport.sendto(data, self.address)
+
+    def capacity_profile_effect(self, dscp):
+        if self.handler is None:
+            return "unsupported"
+        return peer_dscp_effect(self.handler.transport, self.address, dscp)
 
     def send_with_controls(self, data, **controls):
         if self.handler is None or self.handler.transport is None:

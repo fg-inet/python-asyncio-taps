@@ -829,8 +829,14 @@ satisfied by full coverage, but never by an absent checksum. A socket that
 may already contain unchecked input cannot be upgraded in place.
 
 On ordinary UDP, ``msgCapacityProfile`` overrides the connection's DSCP
-for that datagram only, including on a shared Listener socket. The marking
-is observable by the receiver on loopback; a network may change or ignore it.
+for that datagram only. An established Connection snapshots the explicit
+or inherited profile at Send, even when a rate limit delays transmission
+past a profile change. In ``propertyEffects["connCapacityProfile"]``,
+``applied:IP_TOS:DSCP=10`` describes a dedicated IPv4 socket, whereas
+``per-packet:IP_TOS:DSCP=10`` describes one peer's outgoing policy on a
+shared Listener socket. IPv6 uses ``IPV6_TCLASS``. Per-datagram controls
+preserve ECN and restore the previous traffic class even on send failure.
+These settings do not guarantee that the network preserves the marking.
 
 On TCP and TLS/TCP, ``connCapacityProfile`` configures outgoing traffic on
 the established socket. Set it before Initiate or Listen for the first

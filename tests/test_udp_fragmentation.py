@@ -18,7 +18,7 @@ from pytaps import udp
 
 
 @asynccontextmanager
-async def udp_pair(listen=False, family=socket.AF_INET):
+async def udp_pair(listen=False, family=socket.AF_INET, *, listener=None):
     async with AsyncExitStack() as stack:
         host = "127.0.0.1" if family == socket.AF_INET else "::1"
         peer = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
@@ -26,10 +26,11 @@ async def udp_pair(listen=False, family=socket.AF_INET):
         peer.setblocking(False)
         config = dict(transport_properties=taps.TransportProperties().unreliable_datagram().allow_unchecked_receive(),
                       security_parameters=taps.SecurityParameters.disabled())
-        if listen:
+        if listen and listener is None:
             local = taps.LocalEndpoint().with_address(host).with_port(0).with_protocol("udp")
             listener = await taps.Preconnection(local_endpoint=local, **config).listen(timeout=3)
             stack.push_async_callback(listener.stop)
+        if listener is not None:
             peer.sendto(b"open", listener.handler.local_sockname)
             conn = await listener.accept(timeout=3)
             transport = listener.handler.transport
