@@ -175,6 +175,7 @@ class Connection:
         self.state = ConnectionState.ESTABLISHING
         # List of possible underlying transports
         self.transports = []
+        self._pool = None
         self.protocol = None
         self._protocol_capabilities = None
         self._backend_property_effects = {}
@@ -377,6 +378,8 @@ class Connection:
         )
 
     def _records_protocol_establishment(self):
+        if self._pool is not None:
+            return False  # Establishment belongs to the underlying members.
         if self._multicast_source is not None and self.active:
             return False  # A local receiver clone reused the publisher's subscription.
         if self.protocol != "quic":
@@ -644,7 +647,9 @@ class Connection:
                 continue
             self._report_receive_error(message_context, reason)
             waiter.set_exception(reason)
-        if waiters and self.transports and isinstance(self.transports[0], (DatagramTransport, FramedStreamTransport)):
+        if waiters and self.transports and (
+            self._pool is not None or isinstance(self.transports[0], (DatagramTransport, FramedStreamTransport))
+        ):
             self.transports[0]._wake_receive_waiter()
 
     def _report_clone_error(self, reason, *, detached=False):
@@ -1087,6 +1092,8 @@ class Connection:
         return received_message
 
     def _check_send_allowed(self, message_context=None):
+        if self._pool is not None and message_context is not None and message_context.ordered:
+            return RuntimeError("msgOrdered requires an ordered Connection")
         if self._sent_final_message or (
             self._final_message_id is not None
             and getattr(message_context, "message_id", None) != self._final_message_id
@@ -1202,6 +1209,9 @@ class Connection:
             self.protocol,
             self.transport_properties,
         )
+        if self._pool is not None:
+            support["connection"].update(maxSendRate="unsupported", maxRecvRate="unsupported")
+            support["message"]["msgOrdered"] = "unsupported"
         multicast_sender = self._is_multicast_sender()
         if multicast_sender and self._backend_property_effects.get("connCapacityProfile") == "unsupported":
             support["message"]["msgCapacityProfile"] = "unsupported"
@@ -1262,7 +1272,7 @@ class Connection:
         if self.protocol in {"tcp", "tls-tcp"}:
             if context.no_segmentation:
                 return NotImplementedError("TCP streams cannot guarantee noSegmentation")
-            if context.no_fragmentation and not (
+            if context.no_fragmentation and self._pool is None and not (
                 self.transports and isinstance(self.transports[0], TcpTransport)
                 and self.transports[0].ensure_no_fragmentation()
             ):
@@ -1310,6 +1320,8 @@ class Connection:
     ):
         properties = transport_properties or self.transport_properties
         selected_protocol = self.protocol if protocol is None else protocol
+        if self._pool is not None and canonical in {"maxSendRate", "maxRecvRate"} and value != "Unlimited":
+            raise NotImplementedError("Aggregate rate caps are not supported on pooled Connections")
 
         if (canonical == "recvChecksumLen" and value != 0 and selected_protocol == "udp"
                 and self.transports and getattr(self.transports[0], "checksum_mode", None) == "unchecked-permitted"):
@@ -1513,6 +1525,7 @@ class Connection:
                 "localEndpoint": self.local_endpoint,
                 "remoteEndpoint": self.remote_endpoint,
                 "groupSize": len(self.connection_group) if self.connection_group else 1,
+                "poolSize": self._pool.size if self._pool is not None else 1,
                 "securityAvailable": (
                     self.protocol in {"tls-tcp", "quic"}
                     or self.security_context is not None
@@ -1584,7 +1597,7 @@ class Connection:
 
     def _needs_close_cleanup(self):
         # A cancelled candidate can still own DNS sockets or be stopping a Framer.
-        return (self._aborting_race or self._pending_clone_properties is not None
+        return (self._pool is not None or self._aborting_race or self._pending_clone_properties is not None
                 or self.protocol == "quic" or self._is_multicast_sender())
 
     async def wait_closed(self, timeout=None):
@@ -1739,6 +1752,8 @@ class Connection:
         Connection per association because DATAGRAM frames have no stream or
         application-flow identifier.
         """
+        if self._pool is not None:
+            raise NotImplementedError("Clone is not supported on a pooled Connection")
         template = self._originating_preconnection.clone()
         template.local_endpoints = [
             self.local_endpoint.clone()
@@ -1922,6 +1937,8 @@ class Connection:
         # longer get a completion if the caller retries on a failed stream.
         if self._is_terminal():
             raise RuntimeError("Cannot send on a closed Connection")
+        if self._pool is not None and not end_of_message:
+            raise ValueError("Pooled Connections require complete Messages")
         if isinstance(data, str):
             data = data.encode()
         context, series = self._prepare_send_context(
@@ -2877,7 +2894,7 @@ class Connection:
             transport = self.transports[0]
             read_task = None
             try:
-                if (isinstance(transport, DatagramTransport)
+                if (self._pool is not None or isinstance(transport, DatagramTransport)
                         or (isinstance(transport, FramedStreamTransport) and transport.framer_stack is not None)):
                     return await transport.receive_for_waiter(min_incomplete_length, max_length, waiter)
                 read_task = transport.receive(min_incomplete_length, max_length)
@@ -3080,6 +3097,9 @@ class Connection:
         return reason
 
     def _handle_system_policy_update(self, changes):
+        if self._pool is not None:
+            self._pool.check_policy()
+            return
         if self._is_terminal() or self.local_endpoint is None:
             return
         if self._multicast_source is not None and self.local_endpoint.network_view:
@@ -3417,7 +3437,10 @@ class Connection:
         if self.remote_endpoint is not None:
             template.remote_endpoints = [self.remote_endpoint.clone()]
             template.remote_endpoint.address = best.remote_address
-        new_connection = await template.initiate(timeout=timeout)
+        if self._pool is not None:
+            new_connection = await template.initiate(timeout=timeout, pool_size=self._pool.target)
+        else:
+            new_connection = await template.initiate(timeout=timeout)
         self._last_reestablished_connection = new_connection
         self._record_event(
             "reestablished",

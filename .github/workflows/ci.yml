@@ -105,8 +105,8 @@ jobs:
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
       - name: Verify incremental dual-stack DNS and bounded candidate racing
         run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
-      - name: Verify IPv4 and IPv6 listener bindings and admission across PvDs
-        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py
+      - name: Verify IPv4 and IPv6 listeners and unordered pools across PvDs
+        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py
       - name: Verify strict DoT and DoH and plaintext fallback isolation
         run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver

@@ -11,6 +11,7 @@ from .connection_context import ConnectionContext
 from .endpoint import LocalEndpoint, RemoteEndpoint
 from .framer import Framer
 from .listener import Listener
+from .pool import PooledTransport
 from .resolver import endpoint_addresses, scoped_endpoints, service_endpoints
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
@@ -720,14 +721,20 @@ class Preconnection:
                 precon = self.from_yang(YANG_FMT_XML, text)
         return precon
 
-    async def initiate(self, timeout=None):
+    async def initiate(self, timeout=None, *, pool_size=1):
         """ Initiates the preconnection, i.e. chooses candidate protocol,
             initializes security parameters if an encrypted connection
             was requested, resolves address and finally calls relevant
-            connection call.
+            connection call. A pool_size greater than one requests one
+            unordered Message Connection over private, compatible members.
         """
+        PooledTransport.validate(self, pool_size)
         new_connection = self._prepare_initiate()
-        new_connection.race_task = self.loop.create_task(new_connection.race())
+        if pool_size > 1:
+            pool = PooledTransport(new_connection, pool_size)
+            new_connection.race_task = self.loop.create_task(pool.open())
+        else:
+            new_connection.race_task = self.loop.create_task(new_connection.race())
         logger.info("Returning connection object.")
         if timeout is not None:
             await self._wait_for_initiation(new_connection, timeout)
@@ -772,10 +779,12 @@ class Preconnection:
         message_context=None,
         end_of_message=True,
         timeout=None,
+        *,
+        pool_size=1,
     ):
         if not end_of_message:
             raise ValueError("InitiateWithSend does not support partial sends")
-        connection = await self.initiate()
+        connection = await self.initiate(pool_size=pool_size)
         try:
             await connection.initiate_with_send(data, message_context, end_of_message)
         except BaseException:

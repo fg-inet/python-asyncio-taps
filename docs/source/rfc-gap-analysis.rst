@@ -182,7 +182,7 @@ Cross-RFC status
        DNS views support interface-bound plain DNS, strict DNS over TLS
        and strict DNS over HTTPS on Linux and macOS. Linux also discovers plain and named strict TLS
        resolvers from systemd-resolved and Darwin reads configd's
-       interface-scoped unicast resolver table. Pooling, concurrent multipath,
+       interface-scoped unicast resolver table. Cross-Initiate reuse of pools, concurrent multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -1071,11 +1071,16 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        default, at most 64 per direction per cache entry). Subnet aggregation
        and persistent state are not integrated.
        Isolated Connections do not opt into the kernel's TFO cookie cache.
-   * - Connection pooling
-     - ``missing``
-     - No general Pooled Connection abstraction or pool selection and reuse
-       policy is implemented. QUIC Clone association reuse is narrower than a
-       general pool.
+   * - Connection pooling (Sections 7.1 and 7.2)
+     - ``partial``
+     - An explicit ``pool_size`` distributes unordered, complete Messages
+       over private TCP, TLS/TCP or UDP sockets or bidirectional QUIC streams
+       on one association. The application sees one Connection. Stream
+       members require a Framer. ``tests/test_pool.py`` checks IPv4 and IPv6,
+       reversed replies, PvD and peer authentication isolation, surviving
+       member failover without replay, cancellation and cleanup. Pools are
+       bounded to 16 members, do not replenish or span Initiates and do not
+       implement aggregate rate caps.
    * - Path changes and migration
      - ``partial``
      - Advisories, path snapshots, and re-establishment suggestions exist.
@@ -1244,7 +1249,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        Receive history uses unique inbound STREAM offsets and received
        DATAGRAM bytes on the validated path, independent of application
        reads. It is not a measurement of spare bandwidth.
-       Concurrent multipath and general pooling remain.
+       Unordered stream pools share one association; concurrent multipath
+       and pooled DATAGRAMs are not implemented.
    * - Multicast receive and send
      - ``partial``
      - Optional native bindings provide useful runtime support through final
@@ -1325,9 +1331,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Managed DNS views,
-   TLS/TCP server ticket-key management, pooling and
-   concurrent multipath are separate projects; ordinary QUIC clone reuse
-   and validated handover are not substitutes for them. Missing MPTCP,
+   TLS/TCP server ticket-key management, automatic pool replenishment and
+   concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
 
 **Evidence still needed before deployment claims:**

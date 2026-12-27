@@ -3971,8 +3971,11 @@ class TransportLayer(asyncio.Protocol):
 
     async def close(self):
         logger.info("Closing connection.")
-        await self._stop_framers()
-        await self._close_raw()
+        try:
+            await self._stop_framers()
+        finally:
+            # A failed application stop hook must not strand the socket.
+            await self._close_raw()
         await self._wait_for_raw_close()
         self.connection._report_closed()
 
@@ -5382,7 +5385,11 @@ class QuicTransport(FramedStreamTransport):
     async def close(self):
         logger.info("Closing QUIC stream.")
         self._discard_frame_reader()
-        await self._stop_framers()
+        try:
+            await self._stop_framers()
+        except BaseException as error:
+            await self.abort(error)
+            raise
         if self._draining_receives:
             self.connection._report_closed()
             return

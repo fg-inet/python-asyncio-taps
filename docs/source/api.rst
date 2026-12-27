@@ -214,6 +214,49 @@ Alternatively, a coroutine can be called using *await* from within another corou
 	loop.create_task(initiate_connection(preconnection))
 	loop.run_forever()
 
+Pooling unordered Messages
+--------------------------
+
+Use ``pool_size`` on ``initiate`` or ``initiate_with_send`` when your
+application can handle replies in any order. The default is 1 (no pool).
+With 2 to 16 members, the application sees one Connection, not a group of
+public Clones. For a bidirectional stream service, use the same Message
+Framer at both ends. For example, with a configured client Preconnection
+and the repository's length-prefixed echo service:
+
+.. code-block:: python
+
+    from examples.framer_example.lengthPrefixFramer import LengthPrefixFramer
+
+    preconnection.transport_properties.ignore("preserveOrder")
+    preconnection.add_framer(LengthPrefixFramer())
+    conn = await preconnection.initiate(pool_size=2, timeout=5)
+    try:
+        await conn.send(b"request:1")
+        await conn.send(b"request:2")
+        for _ in range(2):
+            reply = await conn.receive(timeout=5)
+            print(reply.data)  # Match by payload, not request order.
+    finally:
+        await conn.close()
+
+The winning candidate determines the peer, protocol, security and network
+view. TCP and TLS/TCP use separate sockets; QUIC uses bidirectional streams
+on one association. Explicit unicast UDP endpoints need no Framer. The
+listener accepts each member separately. No pool is shared between Initiates.
+Ready and any initial Send wait for every member; failed or cancelled setup
+tears down the whole pool.
+
+Complete Sends rotate across live members. Receive returns available Messages
+without waiting for slower members. A partial Receive continues the same
+Message. If a member fails, later Sends use survivors; an interrupted Send
+is never automatically replayed. ``get_property("poolSize")`` reports the
+remaining count. Losing the last member fails the Connection. Start a new
+Initiate to replenish the pool.
+
+This mode does not support ordered Messages, partial Sends, Clone, aggregate
+rate caps, multicast, Rendezvous or QUIC DATAGRAMs.
+
 Listening for a Connection
 --------------------------
 
