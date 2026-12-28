@@ -56,9 +56,10 @@ def loopback(monkeypatch):
 
 @HOSTS
 @PROTOCOLS
-async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol):
+@pytest.mark.parametrize("initial", ["Handover", "Aggregate", "Interactive"])
+async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol, initial):
     async with service(protocol, host) as (pre, _, stack):
-        configure(pre, "Handover")
+        configure(pre, initial)
         pre.set_property("isolateSession", True)
         update(pre, (host, host))
         parent = await pre.initiate(pool_size=2, timeout=4)
@@ -68,6 +69,8 @@ async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol
         stack.push_async_callback(child.close)
         await child.wait_ready(timeout=4)
         pools = (parent, child)
+        if initial != "Handover":
+            assert paths(child) == {"alpha", "beta"}
         assert parent.get_property("multipathPolicy") == "Aggregate"
         await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in pools))
         parent.set_property("multipathPolicy", "Interactive")

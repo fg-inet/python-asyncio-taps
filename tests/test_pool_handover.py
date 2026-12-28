@@ -416,10 +416,10 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
         async with echo(sock, protocol, sources):
             update(0)
             pool = await pre.initiate(pool_size=2, timeout=4)
-            child = await pool.clone() if independent and protocol == "quic" else None
             original = list(pool._pool._members)
             now = asyncio.get_running_loop().time
             try:
+                child = await pool.clone() if protocol == "quic" else None
                 start = now()
                 for data in (b"1234", b"5678"):
                     await pool.send(data)
@@ -464,11 +464,14 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
                 if protocol == "quic":
                     assert pool._pool._members == original
                     assert original[0].quic_association.path_validation_successes == 2
-                    if child is not None:
-                        assert child.get_property("currentPath") == pool.get_property("currentPath")
-                        await child.send(b"same association")
-                        assert (await child.receive(timeout=3)).data == b"same association"
-                        assert sources[-1] == ips[0]
+                    assert child.get_property("currentPath") == pool.get_property("currentPath")
+                    # The parent's "back" consumed the shared four-byte
+                    # allowance, even though the next Receive is on a clone.
+                    start = now()
+                    await child.send(b"also")
+                    assert (await child.receive(timeout=3)).data == b"also"
+                    assert now() - start >= .98
+                    assert sources[-1] == ips[0]
             finally:
                 if independent:
                     link_state(True)
