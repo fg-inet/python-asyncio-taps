@@ -1983,6 +1983,15 @@ class QuicAssociationManager:
             for stream_id in self.streams_by_id
         )
 
+    def queued_stream_bytes(self):
+        # Count unsent bytes on this path, including sibling streams.
+        # Bytes already in flight are not a queue on a high-RTT path.
+        quic = getattr(self.protocol, "_quic", None)
+        if quic is None:
+            return 0
+        return sum(max(0, stream.sender._buffer_stop - stream.sender.highest_offset)
+                   for stream in quic._streams.values() if stream.stream_id in self.streams_by_id)
+
     def _set_receive_cap(self, member, capped):
         if capped != (member in self._recv_capped_members):
             if capped:

@@ -90,7 +90,7 @@ for family, host, version in [(socket.AF_INET, "203.0.113.1", 4), (socket.AF_INE
     if scenario == "handover":
         # Two listeners on different relay addresses, on the same port.
         pair = ("192.0.2.1", "198.51.100.1") if version == 4 else ("2001:db8:1::1", "2001:db8:2::1")
-        for protocol in ("tcp", "tls-tcp", "udp"):
+        for protocol in ("tcp", "tls-tcp", "udp", "quic"):
             port = 0
             for index, address in enumerate(pair):
                 sock = socket.socket(family, socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM)

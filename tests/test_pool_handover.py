@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 import pytest
 from test_listener_views import HOSTS, KEYS, LO, PROTOCOLS, V4, attach, template
 from test_pool import service
-from test_pool_multipath import PROTOCOLS as SOCKETS, update as update_paths
+from test_pool_multipath import loopback as loopback, paths, update as update_paths
 from test_quic_integration import _wait_until
 
 import pytaps as taps
@@ -253,12 +253,13 @@ async def test_quic_vpn_withdrawn_during_validation_does_not_commit(monkeypatch)
         assert sum(e["name"] == "sent" for e in pool.get_event_history()) == 2
 
 
-async def test_quic_association_lost_during_handover_fails_held_send():
-    async with service("quic") as (pre, accept, stack):
-        configure(pre, V4)
+@HOSTS
+async def test_quic_association_lost_during_handover_fails_held_send(host):
+    async with service("quic", host) as (pre, accept, stack):
+        configure(pre, host)
         pool, _ = await connected(pre, accept, stack)
         association = pool._pool._members[0].quic_association
-        policy(pre, V4, available=False)
+        policy(pre, host, available=False)
         await _wait_until(lambda: pool._pool._handover is not None)
         await pool.send(b"never")
         await association.abort_association("peer gone")
@@ -267,6 +268,38 @@ async def test_quic_association_lost_during_handover_fails_held_send():
         assert sum(e["name"] == "send_error" for e in pool.get_event_history()) == 1
         assert not pool._pool._handover and not pool._pool._members
         assert not pool._send_calls and not association._client_transports
+
+
+@HOSTS
+async def test_loss_during_validation_uses_authenticated_alternative(host, loopback, monkeypatch):
+    async with service("quic", host) as (pre, accept, stack):
+        configure(pre, host)
+        update_paths(pre, (host, host))
+        pool, _ = await connected(pre, accept, stack)
+        lost = pool._pool._members[0].quic_association
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_validation(timeout):
+            entered.set()
+            await release.wait()
+            raise ConnectionError("association disappeared during path validation")
+
+        monkeypatch.setattr(lost, "_await_migration_validation", hold_validation)
+        update_paths(pre, (host, host), devices=("beta",))
+        await asyncio.wait_for(entered.wait(), 2)
+        await pool.send(b"held")
+        await lost.abort_association("lost")
+        await _wait_until(lambda: not pool._pool._live)
+        release.set()
+        peer = await accept()
+        assert (await peer.receive(timeout=2)).data == b"held"
+        await _wait_until(lambda: pool.get_property("poolSize") == 2)
+        assert paths(pool) == {"beta"}
+        new = {m.quic_association for m in pool._pool._live}
+        assert len(new) == 1 and lost not in new
+        assert all(m.local_endpoint.network_view == "work" for m in pool._pool._live)
+        await pool.close_group()
+        assert not lost._client_transports and not new.pop()._client_transports
 
 
 @HOSTS
@@ -379,7 +412,7 @@ def link_state(up):
 
 
 @pytest.mark.skipif("PYTAPS_PAIR_tcp_4_0" not in os.environ, reason="requires independent relay addresses")
-@SOCKETS
+@PROTOCOLS
 @pytest.mark.parametrize("version,addresses", [
     (4, ("192.0.2.2", "198.51.100.2")), (6, ("2001:db8:1::2", "2001:db8:2::2")),
 ])

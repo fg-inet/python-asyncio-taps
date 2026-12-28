@@ -242,7 +242,8 @@ and the repository's length-prefixed echo service:
 
 The winning candidate determines the peer, protocol, security and network
 view. TCP and TLS/TCP use separate sockets; QUIC uses bidirectional streams
-on one association. Explicit unicast UDP endpoints need no Framer. The
+on one association by default, or one association per scheduled path.
+Explicit unicast UDP endpoints need no Framer. The
 listener accepts each member separately. Each Initiate owns its pool, even
 when QUIC streams use the same authenticated association.
 Ready and any initial Send wait for every member; failed or cancelled setup
@@ -294,8 +295,8 @@ a reply belonging to the other.
         await parent.close_group()
 
 TCP, TLS/TCP and UDP open fresh sockets to the selected peer. QUIC opens
-additional bidirectional streams on the same association, not another
-handshake. A QUIC path change is validated once for all the pools. The
+additional bidirectional streams on matching associations, not another
+handshake per clone. A QUIC migration is validated once per association. The
 optional ``framer`` argument replaces the cloned pool's Framer stack.
 
 Message defaults and ``connPriority`` are copied but can then change
@@ -322,12 +323,13 @@ interface policy with usable addresses. For example, with the framed client abov
     conn = await preconnection.initiate(pool_size=2, timeout=5)
 
 If policy withdraws the active path or every member fails, the same public
-Connection can move to another eligible address or interface. TCP, TLS/TCP
-and UDP try other local paths to the current peer, then compatible numeric
+Connection can move to another eligible address or interface. Pools
+try other local paths to the current peer, then compatible numeric
 Remote Endpoints supplied by the application. An explicit ``remove_remote``
 skips the withdrawn peer. A successful open becomes the primary and the pool
-replenishes around it. QUIC validates a new path on the existing association
-and keeps its streams. A healthy path is not preempted when an old interface returns.
+replenishes around it. QUIC can validate a local path on a live association
+and keep its streams. A different peer requires a different association.
+A healthy path is not preempted when an old interface returns.
 Neither ``Disabled`` (the Initiate default) nor ``Passive`` starts handover.
 
 The protocol, address family, security settings and configured
@@ -347,9 +349,11 @@ use of several paths or detection of silent UDP packet loss.
 QUIC pool recovery
 ~~~~~~~~~~~~~~~~~~
 
-When an established, authenticated QUIC pool loses its entire association,
-PyTAPS attempts a new handshake on the same permitted local path to the
-same peer. This is not migration and does not require active multipath.
+When an established QUIC pool loses an association, surviving paths
+take over subsequent Sends. If none survive, an authenticated pool with
+``multipath=Active`` tries authorized alternative paths and explicit
+backup peers. It can also reconnect to the original peer on the original
+path if still permitted, even without active multipath.
 The replacement may resume TLS but sends no queued application data in
 0-RTT. It must negotiate the original ALPN and pass the original security
 and network constraints. A withdrawn VPN, rejected authentication, or an
@@ -366,8 +370,9 @@ guarantee peer delivery. Applications needing confirmation should use
 their own acknowledgments.
 
 Failure to restore a first stream terminates the affected pool. Closing or
-aborting cancels recovery. Association loss during a pending migration fails
-the pool rather than reconnecting on an unvalidated path.
+aborting cancels recovery. Association loss during a pending migration
+requires an independently authorized alternative. Without one the pool
+fails closed rather than sending on an unvalidated path.
 A reset of one stream is ordinary member loss;
 resetting every stream does not request another handshake. Non-pooled QUIC
 Connections are not transparently replaced.
@@ -414,9 +419,11 @@ opening the socket does not prove that the peer is reachable. Silence alone
 does not trigger failover. If the application detects a silent outage, it
 can withdraw the failed Endpoint explicitly.
 
-Cloned pools inherit the choices at Clone. Independent sockets can then
-switch separately. QUIC streams share a validated local path; adding a
-server address does not authorize redirecting the association. An ordinary
+Cloned pools inherit the choices at Clone. Each pool can then change
+its Remote Endpoints independently. QUIC never redirects existing streams
+to another server. A new peer must authenticate under the original identity
+and negotiate the same ALPN. Changing IP addresses requires a stable hostname
+or an explicit server name for TLS/TCP and QUIC. An ordinary
 connected TCP, TLS/TCP or UDP socket cannot switch peers. If an active
 Endpoint is withdrawn without a usable alternative or permission to move,
 the affected Connection aborts. Await ``wait_closed()`` for pool cleanup.
@@ -426,7 +433,7 @@ Messages already assigned to failed sockets.
 Concurrent pool paths
 ~~~~~~~~~~~~~~~~~~~~~
 
-Unordered TCP, TLS/TCP and unicast UDP pools also support the two concurrent
+Unordered TCP, TLS/TCP, unicast UDP and QUIC stream pools support the two concurrent
 policies in RFC 9622 Section 8.1.7. Supply eligible interfaces through System
 Policy and enable active multipath before Initiate. For example, using the
 framed Preconnection above:
@@ -446,7 +453,7 @@ framed Preconnection above:
         await conn.close()
 
 * ``Aggregate`` distributes whole Messages by byte count, weighted by
-  recent send throughput. A blocked or backlogged TCP writer can yield to
+  recent send throughput. A backlogged TCP or QUIC writer can yield to
   a less busy path. Without throughput evidence, paths start equally weighted.
 * ``Interactive`` estimates completion time from smoothed RTT, queued
   bytes, Message size and throughput. It adds a local penalty for expensive
@@ -471,8 +478,11 @@ These are local scheduling choices, not bandwidth guarantees. The peer
 must tolerate separate transport connections and unordered Messages.
 Only supply destinations that can handle the same application's Messages.
 PyTAPS does not stripe an individual Message or combine different VPNs,
-authenticated identities or address families. A single QUIC association still supports only
-``Handover`` and is not a candidate for either concurrent policy.
+authenticated identities or address families. QUIC uses separate authenticated
+associations with independent congestion control. Streams within a path
+share the association's queue and measurements. This is not native Multipath
+QUIC: a single association still supports only ``Handover``. QUIC DATAGRAMs
+and unidirectional streams are not pool members.
 
 Listening for a Connection
 --------------------------
@@ -762,8 +772,8 @@ Connection in the group. A passive peer using the Listener default
 
 ``migrate_path`` is an implementation extension rather than a standard RFC
 9622 action. ``multipath=Disabled`` rejects active migration, as required by
-RFC 9623. The backend supports ``multipathPolicy=Handover`` only; it does not
-claim concurrent ``Interactive`` or ``Aggregate`` multipath.
+RFC 9623. A single association supports ``multipathPolicy=Handover`` only;
+the concurrent policies require a pool of independent associations.
 
 The ``quicAssociation`` read-only snapshot includes ``currentPath``,
 ``previousPath``, ``networkPaths``, ``migrationInProgress``,
@@ -1738,7 +1748,7 @@ By default, independent QUIC Initiates use separate associations, even in
 one ``ConnectionContext``. A resumed handshake still creates a new association.
 Use ``Clone`` to multiplex streams within a Connection Group
 (`RFC 9623 Section 4.5 <https://www.rfc-editor.org/rfc/rfc9623.html#section-4.5>`__).
-Private streams within a single pool also share their association.
+Private streams on the same path within a pool also share their association.
 
 As a **nonstandard PyTAPS extension**, both Initiates can opt into sharing
 a compatible live association without another handshake. Enable this on
@@ -2246,7 +2256,7 @@ partially changing an entangled Connection Group. This includes
 a receive cap on a multicast publisher,
 a send cap on a multicast receiver, RFC 5482 TCP User
 Timeout advertisement, and concurrent multipath policies outside active
-unordered TCP, TLS/TCP and unicast UDP pools.
+unordered TCP, TLS/TCP, QUIC stream and unicast UDP pools.
 
 Group scheduling orders queued Messages at a group flush. For competing
 QUIC stream Sends, Fair Capacity and Weighted Fair Queueing also divide

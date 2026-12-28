@@ -9,20 +9,64 @@ from collections import Counter
 from contextlib import asynccontextmanager
 
 import pytest
-from test_listener_views import KEYS, template
+from test_listener_views import HOSTS, KEYS, PROTOCOLS, V4, template
 from test_pool_handover import link_state
-from test_pool_multipath import PROTOCOLS, configure, paths, update
+from test_pool_multipath import configure, loopback as loopback, observe, paths, update
 from test_quic_integration import _wait_until
 
+import pytaps as taps
 from examples.framer_example.lengthPrefixFramer import LengthPrefixFramer as Frame
 
 SCENARIO = os.getenv("PYTAPS_POOL_SCENARIO")
-pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(
-    SCENARIO not in {"clear", "loss"}, reason="requires linux_quic_handover.sh clear or loss")]
+pytestmark = pytest.mark.asyncio
 
 
 @asynccontextmanager
 async def receiver(sock, protocol, record):
+    if protocol == "quic":
+        from aioquic.asyncio import QuicConnectionProtocol
+        from aioquic.asyncio.server import QuicServer
+        from aioquic.quic.configuration import QuicConfiguration
+        from aioquic.quic.events import StreamDataReceived
+
+        class Peer(QuicConnectionProtocol):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.buffers = {}
+
+            def datagram_received(self, data, addr):
+                self.source = addr[0]
+                super().datagram_received(data, addr)
+
+            def quic_event_received(self, event):
+                if not isinstance(event, StreamDataReceived):
+                    return
+                buf = self.buffers.setdefault(event.stream_id, bytearray())
+                buf.extend(event.data)
+                while len(buf) >= Frame.HEADER_LENGTH:
+                    size, _, _ = Frame.HEADER.unpack_from(buf)
+                    end = Frame.HEADER_LENGTH + size
+                    if len(buf) < end:
+                        break
+                    if record(self.source, bytes(buf[Frame.HEADER_LENGTH:end])):
+                        self._quic.send_stream_data(event.stream_id, bytes(buf[:end]))
+                    del buf[:end]
+                if event.end_stream:
+                    self._quic.send_stream_data(event.stream_id, b"", end_stream=True)
+                    self.buffers.pop(event.stream_id)
+
+        config = QuicConfiguration(is_client=False, alpn_protocols=["taps-test"])
+        config.load_cert_chain(KEYS / "localhost.pem", KEYS / "localhost.pem")
+        server = QuicServer(configuration=config, create_protocol=Peer)
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: server, sock=sock)
+        try:
+            yield
+        finally:
+            server.close()
+            transport.close()
+            await asyncio.sleep(0)
+        return
+
     if protocol == "udp":
         class Peer(asyncio.DatagramProtocol):
             def datagram_received(self, data, addr):
@@ -85,6 +129,79 @@ async def check_shared_limits(pool, probes, addresses):
         pool.default_property(prop)
 
 
+async def interrupt_quic_send(pool, child, deliveries):
+    """Cut the low-latency association after an acknowledged frame prefix."""
+    completions = []
+
+    async def failed(context, error, connection):
+        completions.append((context.message_id, error.bytes_sent))
+
+    async def sent(context, connection):
+        completions.append((context.message_id, "sent"))
+
+    alpha = next(m for m in pool._pool._live if m.local_endpoint.interface == "alpha")
+    lost = alpha.quic_association
+    sid = alpha.transports[0].stream_id
+    stream = lost.protocol._quic._streams[sid]
+    offset = stream.sender._buffer_stop
+    lost.stream_write_buffer_high_water = 16
+    stream.max_stream_data_remote = offset + 8
+    before = len(deliveries)
+    pool.on_send_error(failed)
+    pool.on_sent(sent)
+    interrupted = await pool.send(b"interrupted" * 100, taps.MessageContext(safely_replayable=True))
+    await _wait_until(lambda: stream.sender._buffer_start == offset + 8 and stream.sender._buffer_stop == offset + 24)
+    await lost.abort_association("lost after prefix")
+    await _wait_until(lambda: bool(completions))
+    assert completions == [(interrupted, 24)]
+    fresh = await pool.send(b"probe-after-loss")
+    assert (await pool.receive(timeout=3)).data == b"probe-after-loss"
+    await _wait_until(lambda: all(paths(c) == {"alpha", "beta"} and
+                                  all(m.quic_association is not lost for m in c._pool._live)
+                                  for c in (pool, child)))
+    restored = {m.quic_association for m in pool._pool._live}
+    assert lost not in restored and restored == {m.quic_association for m in child._pool._live}
+    assert completions == [(interrupted, 24), (fresh, "sent")]
+    assert len(deliveries) == before
+
+
+@HOSTS
+@pytest.mark.skipif(SCENARIO is not None, reason="separate loopback control")
+async def test_quic_prefix_loss_on_one_of_two_associations(host, loopback):
+    observed = []
+
+    def record(source, data):
+        if data.startswith(b"probe"):
+            return True
+        observed.append(data)
+        return False
+
+    with socket.socket(socket.AF_INET if host == V4 else socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+        sock.bind((host, 0))
+        pre = template("quic", server=False, host=host, port=sock.getsockname()[1])
+        pre.transport_properties.ignore("preserveOrder")
+        pre.add_framer(Frame())
+        configure(pre)
+        update(pre, (host, host))
+        async with receiver(sock, "quic", record):
+            pool = await pre.initiate(pool_size=2, timeout=4)
+            try:
+                child = await pool.clone()
+                for i in range(2):
+                    await pool.send(b"probe")
+                    assert (await pool.receive(timeout=2)).data == b"probe"
+                for m in pool._pool._live:
+                    observe(m, 4_000_000, .001 if m.local_endpoint.interface == "alpha" else .4)
+                child.set_property("multipathPolicy", "Interactive")
+                await interrupt_quic_send(pool, child, observed)
+                await child.send(b"probe-child")
+                assert (await child.receive(timeout=2)).data == b"probe-child"
+            finally:
+                await pool.close_group()
+        assert not observed and not pool._send_calls and not pool._pool._members
+
+
+@pytest.mark.skipif(SCENARIO not in {"clear", "loss"}, reason="requires linux_quic_handover.sh clear or loss")
 @PROTOCOLS
 @pytest.mark.parametrize("version,addresses", [
     (4, ("192.0.2.2", "198.51.100.2")), (6, ("2001:db8:1::2", "2001:db8:2::2")),
@@ -195,16 +312,23 @@ async def test_two_links(protocol, version, addresses, caplog):
                         assert len(deliveries) < count
                 if SCENARIO == "clear":
                     assert goodput > 12
+                if SCENARIO == "clear" or protocol == "quic":
                     await check_shared_limits(pool, probes, addresses)
                     child = await pool.clone()
                     await child.wait_ready(timeout=5)
                     assert paths(child) == {"alpha", "beta"}
+                    if protocol == "quic":
+                        associations = {m.quic_association for m in pool._pool._live}
+                        assert len(associations) == 2
+                        assert associations == {m.quic_association for m in child._pool._live}
                     for msg in (b"probe-child-1", b"probe-child-2"):
                         await child.send(msg)
                         assert (await child.receive(timeout=2)).data == msg
                     assert set(probes[-2:]) == set(addresses)
                     child.set_property("multipathPolicy", "Interactive")
                     assert pool.get_property("multipathPolicy") == "Interactive"
+                    if protocol == "quic":
+                        await interrupt_quic_send(pool, child, deliveries)
                     # The link stays up and the IP is unchanged. Withdrawing
                     # the VPN identity alone must stop traffic on beta.
                     update(pre, addresses, network="unrelated")
@@ -227,8 +351,12 @@ async def test_two_links(protocol, version, addresses, caplog):
                     link_state(True)
                     update(pre, addresses)
                     await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in (pool, child)))
+                    if protocol == "quic":
+                        assert len(deliveries) == count
+                        print(f"Pool wire: IPv{version} quic {SCENARIO} shared clones, VPN withdrawal, "
+                              "link restoration and interrupted Send without replay passed", flush=True)
             finally:
-                if SCENARIO == "clear":
+                if SCENARIO == "clear" or protocol == "quic":
                     link_state(True)
                 await pool.close_group()
             assert not pool._pool._readers and not pool._pool._reapers and not pool._pool._members

@@ -3,7 +3,7 @@ import asyncio
 import socket
 
 import pytest
-from test_listener_views import HOSTS, V4
+from test_listener_views import HOSTS, PROTOCOLS as ALL_PROTOCOLS, V4
 from test_pool import LengthPrefixFramer, service
 from test_pool_clone import clone_pool, identify, open_pool
 from test_pool_handover import configure, echo, policy
@@ -177,7 +177,7 @@ async def test_assigned_send_fails_once_and_held_send_survives(host, protocol):
 
 
 @HOSTS
-@PROTOCOLS
+@ALL_PROTOCOLS
 async def test_backup_cannot_cross_view_or_identity(host, protocol):
     async with (service(protocol, host) as (pre, accept, stack),
                 service(protocol, host) as (other, _, _)):
@@ -261,7 +261,7 @@ async def test_refused_backup_does_not_hide_next(host, protocol):
 
 
 @HOSTS
-@PROTOCOLS
+@ALL_PROTOCOLS
 async def test_concurrent_remotes_and_clones(host, protocol):
     async with (service(protocol, host) as (pre, accept, stack),
                 service(protocol, host) as (other, backup, _)):
@@ -373,16 +373,39 @@ async def test_unavailable_concurrent_backup_does_not_evict_or_starve(host, prot
 
 
 @HOSTS
-async def test_quic_loss_cannot_redirect_streams(host):
+async def test_quic_stream_resets_do_not_trigger_remote_failover(host):
     async with (service("quic", host) as (pre, _, stack),
                 service("quic", host) as (other, _, _)):
         configure(pre, host)
         pool = await open_pool(pre, stack)
         pool.add_remote([other.remote_endpoint])
-        assert not list(pool._pool._alternatives())
+        assert any(pool._pool._alternatives())
         association = pool._pool._members[0].quic_association
         for member in list(pool._pool._members):
-            member.abort("lost")
+            member.abort("reset")
         await pool.wait_closed(timeout=3)
         assert pool.remote_endpoint.port == pre.remote_endpoint.port
         assert not association._client_transports and not pool._pool._held
+
+
+@HOSTS
+async def test_quic_loss_replaces_association_on_explicit_backup(host):
+    async with (service("quic", host) as (pre, accept, stack),
+                service("quic", host) as (other, backup, _)):
+        configure(pre, host)
+        pool = await open_pool(pre, stack)
+        pool.add_remote([other.remote_endpoint])
+        child = await clone_pool(pool, stack)
+        peers = await identify(pool, accept, b"old")
+        await identify(child, accept, b"sibling")
+        association = pool._pool._members[0].quic_association
+        await peers[0].quic_association.abort_association("lost")
+        await _wait_until(lambda: all(c.get_property("poolSize") == 2 and ports(c) == {other.remote_endpoint.port}
+                                      for c in (pool, child)))
+        replacements = {m.quic_association for c in (pool, child) for m in c._pool._live}
+        assert len(replacements) == 1 and association not in replacements
+        for index, conn in enumerate((pool, child)):
+            await identify(conn, backup, bytes([index]))
+        await pool.close_group()
+        assert not association._client_transports and not pool._pool._held
+        assert not replacements.pop()._client_transports

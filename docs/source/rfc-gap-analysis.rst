@@ -328,7 +328,7 @@ RFC 9621 audit
        QUIC can validate and hand over a live association to a new local path.
        Hard interface/PvD constraints reject unproven paths, including
        hostname lookups without an eligible scoped resolver. Active unordered
-       TCP, TLS/TCP and UDP pools can use several interfaces concurrently.
+       TCP, TLS/TCP, UDP and QUIC stream pools can use several interfaces concurrently.
    * - Property-driven stack selection
      - ``partial``
      - Candidate filtering and ordering use final RFC names, defaults, and
@@ -393,7 +393,8 @@ RFC 9621 audit
        association-wide datagrams in one group. QUIC ``Handover`` validates a
        new local path, rolls back failures, and propagates PathChange across
        the group. Concurrent path scheduling is available for unordered
-       socket pools, not for individual QUIC associations.
+       pools, including QUIC streams on independent associations, not for
+       individual QUIC associations.
 
 RFC 9622 audit
 --------------
@@ -1081,7 +1082,7 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - ``partial``
      - An explicit ``pool_size`` distributes unordered, complete Messages
        over private TCP, TLS/TCP or UDP sockets or bidirectional QUIC streams
-       on one association. The application sees one Connection. Stream
+       on one or more associations. The application sees one Connection. Stream
        members require a Framer. ``tests/test_pool.py`` checks IPv4 and IPv6,
        reversed replies, PvD and peer authentication isolation, surviving
        member failover without replay, cancellation and cleanup. Automatic
@@ -1096,7 +1097,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        ``tests/interop/linux_quic_handover.sh`` drops and restores a virtual
        link and checks the peer-observed IPv4 and IPv6 sources.
        ``Aggregate`` and ``Interactive`` schedule complete Messages over
-       independent TCP, TLS/TCP or UDP sockets. ``tests/test_pool_multipath.py``
+       independent TCP, TLS/TCP or UDP sockets or QUIC associations.
+       ``tests/test_pool_multipath.py``
        checks live switches, byte weighting, path cost, isolation, property
        rollback, cancellation and shared budgets. ``tests/test_pool_links.py``
        measures delivery over 4 and 12 Mbit/s links with unequal delays and
@@ -1117,8 +1119,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        windows and teardown. The Linux relay fixture checks two distinct
        destination addresses on the same port for each family. UDP socket
        loss is signaled locally, not inferred from missing replies.
-       QUIC retains the authenticated association and supports
-       only local handover, not arbitrary remote redirection.
+       QUIC can migrate a live association locally. A backup peer needs its
+       own authenticated association, the same service identity and ALPN,
+       and an authorized network path. Clones share a matching association
+       per path, not streams or reply queues. Loss during migration can
+       recover on a separately authorized path, never via a withdrawn VPN.
        Section 4.5 limits multiplexing to one Connection Group. Independent
        Initiates normally create separate associations even when TLS resumes.
        Only the nonstandard ``_pytaps.quicReuseAssociation`` extension permits
@@ -1132,7 +1137,7 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        after association loss, including shared recovery among cloned pools,
        same-interface network changes, VPN withdrawal, cancellation, rate
        budget preservation and no replay after an acknowledged wire prefix.
-       This is a new association to the original peer, not remote redirection
+       This is a new association, not redirection of an existing stream
        or a promise to recover arbitrary application protocol state.
        Pools are bounded to 16 members each and cannot detect silent UDP loss.
    * - Path changes and migration
@@ -1303,8 +1308,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        Receive history uses unique inbound STREAM offsets and received
        DATAGRAM bytes on the validated path, independent of application
        reads. It is not a measurement of spare bandwidth.
-       Unordered stream pools share one association; concurrent multipath
-       and pooled DATAGRAMs are not implemented.
+       Unordered stream pools support concurrent scheduling across
+       associations. Native Multipath QUIC and pooled DATAGRAMs are not implemented.
    * - Multicast receive and send
      - ``partial``
      - Optional native bindings provide useful runtime support through final

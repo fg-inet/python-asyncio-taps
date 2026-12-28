@@ -1215,9 +1215,7 @@ class Connection:
         if self._pool is not None:
             support["message"]["msgOrdered"] = "unsupported"
             if self._pool.handover_enabled:
-                support["connection"]["multipathPolicy"] = (
-                    "handover-only" if self.protocol == "quic" else "pool-scheduler"
-                )
+                support["connection"]["multipathPolicy"] = "pool-scheduler"
         multicast_sender = self._is_multicast_sender()
         if multicast_sender and self._backend_property_effects.get("connCapacityProfile") == "unsupported":
             support["message"]["msgCapacityProfile"] = "unsupported"
@@ -1358,7 +1356,7 @@ class Connection:
             and properties.get("multipath") != "Disabled"
             and value != "Handover"
             and not (self._pool is not None and properties.get("multipath") == "Active"
-                     and selected_protocol in {None, "tcp", "tls-tcp", "udp"})
+                     and selected_protocol in {None, "tcp", "tls-tcp", "udp", "quic"})
         ):
             raise NotImplementedError(
                 "This implementation supports only the Handover "

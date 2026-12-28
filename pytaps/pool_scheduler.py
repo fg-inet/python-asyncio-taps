@@ -32,6 +32,10 @@ class PoolScheduler:
 
     def _backlog(self, member):
         queued = self._pending.get(member, 0)
+        if member.protocol == "quic":
+            # A Sent event can precede packetization. Include the provider
+            # queue once, without charging the current write twice.
+            return max(queued, member.quic_association.queued_stream_bytes())
         if member.protocol in {"tcp", "tls-tcp"}:
             transport = member.transports[0]
             if transport._write_paused:

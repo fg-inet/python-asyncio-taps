@@ -2,11 +2,11 @@
 import asyncio
 
 import pytest
-from test_listener_views import HOSTS, LO, V4
+from test_listener_views import HOSTS, LO, PROTOCOLS as ALL_PROTOCOLS, V4
 from test_pool import LengthPrefixFramer, service
 from test_quic_integration import _wait_until
 
-from pytaps import UnsatisfiableTransportProperties, network_views
+from pytaps import network_views
 
 pytestmark = pytest.mark.asyncio
 PROTOCOLS = pytest.mark.parametrize("protocol", ["tcp", "tls-tcp", "udp"])
@@ -55,7 +55,7 @@ def loopback(monkeypatch):
 
 
 @HOSTS
-@PROTOCOLS
+@ALL_PROTOCOLS
 @pytest.mark.parametrize("initial", ["Handover", "Aggregate", "Interactive"])
 async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol, initial):
     async with service(protocol, host) as (pre, _, stack):
@@ -73,12 +73,20 @@ async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol
             assert paths(child) == {"alpha", "beta"}
         assert parent.get_property("multipathPolicy") == "Aggregate"
         await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in pools))
+        if protocol == "quic":
+            def associations(pool):
+                return {m.local_endpoint.interface: m.quic_association for m in pool._pool._live}
+
+            assert len(set(associations(parent).values())) == 2
+            assert associations(parent) == associations(child)
         parent.set_property("multipathPolicy", "Interactive")
         assert child.get_property("propertyEffects")["multipathPolicy"] == "enforced-interactive"
         update(pre, (host, host), network="unrelated")
         await _wait_until(lambda: all(paths(p) == {"alpha"} and p.get_property("poolSize") == 2 for p in pools))
         update(pre, (host, host))
         await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in pools))
+        if protocol == "quic":
+            assert associations(parent) == associations(child)
         assert all(m.get_property("connPriority") == 9 for m in child._pool._members)
         assert all(m.get_property("connPriority") == 50 for m in parent._pool._members)
         child.default_property("multipathPolicy")
@@ -88,7 +96,7 @@ async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol
 
 
 @HOSTS
-@PROTOCOLS
+@ALL_PROTOCOLS
 async def test_live_pool_policies_loss_recovery_and_vpn(loopback, host, protocol):
     async with service(protocol, host) as (pre, accept, stack):
         configure(pre)
@@ -161,7 +169,7 @@ async def test_weighted_bytes_latency_and_cost(loopback, host):
         assert (await fast.receive(timeout=1)).data == b"cheap"
 
 
-@PROTOCOLS
+@ALL_PROTOCOLS
 async def test_path_group_caps_and_rollback(loopback, protocol, monkeypatch):
     async with service(protocol) as (pre, accept, stack):
         configure(pre)
@@ -203,19 +211,17 @@ async def test_path_group_caps_and_rollback(loopback, protocol, monkeypatch):
         assert now() - start >= .99
 
 
-async def test_concurrent_modes_cannot_use_single_quic_association(loopback):
-    async with service("quic") as (pre, accept, stack):
+@HOSTS
+async def test_concurrent_modes_require_a_pool_for_quic(loopback, host):
+    async with service("quic", host) as (pre, accept, stack):
         configure(pre, "Handover")
-        update(pre, (V4, V4))
-        pool = await pre.initiate(pool_size=2, timeout=4)
-        stack.push_async_callback(pool.close)
+        update(pre, (host, host))
+        stream = await pre.initiate(timeout=4)
+        stack.push_async_callback(stream.close)
         for mode in ("Aggregate", "Interactive"):
             with pytest.raises(NotImplementedError):
-                pool.set_property("multipathPolicy", mode)
-            assert pool.get_property("multipathPolicy") == "Handover"
-            pre.set_property("multipathPolicy", mode)
-            with pytest.raises(UnsatisfiableTransportProperties):
-                await pre.initiate(pool_size=2, timeout=2)
+                stream.set_property("multipathPolicy", mode)
+            assert stream.get_property("multipathPolicy") == "Handover"
 
 
 @pytest.mark.parametrize("stop", ["abort", "finish"])
@@ -258,7 +264,8 @@ async def test_live_handover_keeps_assigned_work_abortable(loopback, stop):
 
 
 @pytest.mark.parametrize("stop", ["close", "abort", "network", "policy"])
-async def test_pending_secondary_open_is_cancelled(loopback, stop):
+@pytest.mark.parametrize("protocol", ["tls-tcp", "quic"])
+async def test_pending_secondary_open_is_cancelled(loopback, stop, protocol):
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
     class Gate(LengthPrefixFramer):
@@ -270,7 +277,7 @@ async def test_pending_secondary_open_is_cancelled(loopback, stop):
                 finally:
                     cancelled.set()
 
-    async with service("tls-tcp") as (pre, _, stack):
+    async with service(protocol) as (pre, _, stack):
         configure(pre)
         update(pre, (V4, V4), devices=("alpha",))
         pre.framers = [Gate()]

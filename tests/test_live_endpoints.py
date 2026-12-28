@@ -66,7 +66,7 @@ async def test_single_socket_never_reports_an_unconnected_peer(host, protocol):
 
 
 @HOSTS
-@SOCKETS
+@PROTOCOLS
 @pytest.mark.parametrize("policy", ["Handover", "Aggregate", "Interactive"])
 async def test_remote_replacement_preserves_view_and_sibling(host, protocol, policy):
     async with (service(protocol, host) as (pre, accept, stack),
@@ -120,8 +120,6 @@ async def test_incompatible_replacements_are_not_usable(host, protocol):
         pool.add_remote([target.clone().with_network_view("outside"),
                          target.clone().with_hostname("other.invalid"),
                          target.clone().with_protocol("udp" if protocol != "udp" else "tcp")])
-        if protocol == "quic":
-            pool.add_remote([target])
         pool.remove_remote([pool.remote_endpoint])
         assert pool._is_terminal()
         await pool.wait_closed(timeout=2)
@@ -311,7 +309,7 @@ async def test_withdraw_auto_discovered_secondary_without_prior_add(host, protoc
 
 
 @HOSTS
-@pytest.mark.parametrize("protocol", ["tcp", "tls-tcp"])
+@pytest.mark.parametrize("protocol", ["tcp", "tls-tcp", "quic"])
 async def test_assigned_send_is_not_replayed_on_remote_switch(host, protocol):
     attempts, events = [], []
     started = asyncio.Event()
