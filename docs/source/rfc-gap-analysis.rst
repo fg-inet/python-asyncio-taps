@@ -419,7 +419,12 @@ Endpoint and pre-establishment objects
        operations append distinct cloned Endpoints. Empty Remote Endpoint
        arrays and wildcard Local Endpoints are supported where the action
        permits them. Section 7.5 additions to existing Connections ignore
-       already-known Endpoints (finding 5).
+       already-known Endpoints (finding 5). Live AddLocal, RemoveLocal,
+       AddRemote and RemoveRemote affect pool scheduling and handover.
+       ``tests/test_live_endpoints.py`` checks IPv4 and IPv6, inactive
+       and last-usable withdrawals, clone isolation, VPN scope, in-flight
+       Sends, cancellation and cleanup across TCP, TLS/TCP, UDP and QUIC.
+       A transport unable to switch aborts on active withdrawal.
    * - Configuration snapshot
      - ``verified``
      - Constructor inputs use call-by-value semantics, and Initiate, Listen,
@@ -1102,6 +1107,11 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        public Connection Group. Tests cover partial setup, rollback,
        cancellation, recovery and last-owner cleanup. The Linux fixture
        checks both pools across link loss and a shared QUIC migration.
+       It also checks peer-observed source changes on explicit Local
+       Endpoint withdrawal with both links still available. Active socket
+       pools can replace a withdrawn peer with a compatible numeric
+       Endpoint. QUIC retains the authenticated association and supports
+       only local handover, not arbitrary remote redirection.
        Pools are bounded to 16 members each, do not span Initiates and cannot recover a
        lost QUIC association or detect silent UDP loss.
    * - Path changes and migration

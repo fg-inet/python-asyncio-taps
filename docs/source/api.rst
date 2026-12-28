@@ -341,6 +341,48 @@ rate budgets survive a successful switch. Observe ``on_path_change`` or
 the Connection reports a connection error. This is handover, not concurrent
 use of several paths or detection of silent UDP packet loss.
 
+Live Endpoint changes
+~~~~~~~~~~~~~~~~~~~~~
+
+On an established Connection, ``add_local``, ``remove_local``,
+``add_remote`` and ``remove_remote`` take a sequence of Endpoints and
+return the remaining known Endpoints on that side. Additions are copied;
+duplicates do not open sockets or signal a path change. For example, on an
+active Handover pool, with both interfaces available in the same VPN:
+
+.. code-block:: python
+
+    from pytaps import LocalEndpoint
+
+    backup = (LocalEndpoint().with_interface("beta")
+              .with_network_view("work").with_address("198.51.100.2"))
+    conn.add_local([backup])
+    conn.remove_local([conn.local_endpoint])
+
+Removal stops assignment to the withdrawn path immediately. The selected
+Endpoints describe the last committed path, not an unvalidated replacement.
+Use ``on_path_change`` to observe a successful switch. An explicit withdrawal
+persists across pool repairs and interface refreshes until the path is added
+again. Removing the active local source of a pool withdraws the path, not
+just one private socket's ephemeral port. Aggregate and Interactive pools
+can also recruit an added interface without losing the primary.
+
+An active TCP, TLS/TCP or UDP pool can switch to a different Remote Endpoint
+after withdrawal. Supply a unicast IP and port in the same address family,
+with the same protocol and hostname. TLS keeps the original authentication
+identity. The original interface, VPN, routing and security requirements
+still apply. No new DNS lookup is performed to find a replacement. For UDP,
+opening the socket does not prove that the peer is reachable.
+
+Cloned pools inherit the choices at Clone. Independent sockets can then
+switch separately. QUIC streams share a validated local path; adding a
+server address does not authorize redirecting the association. An ordinary
+connected TCP, TLS/TCP or UDP socket cannot switch peers. If an active
+Endpoint is withdrawn without a usable alternative or permission to move,
+the affected Connection aborts. Await ``wait_closed()`` for pool cleanup.
+As with automatic handover, a pool holds new Sends but does not replay
+Messages already assigned to failed sockets.
+
 Concurrent pool paths
 ~~~~~~~~~~~~~~~~~~~~~
 

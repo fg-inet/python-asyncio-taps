@@ -5,7 +5,7 @@ import errno
 import ipaddress
 import time
 from collections import deque
-from copy import copy
+from copy import copy, deepcopy
 
 from . import network_views
 from .pool_scheduler import PoolScheduler
@@ -57,6 +57,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._handover = None
         self._migration_lock = asyncio.Lock()
         self._path_update = asyncio.Event()
+        self._peer_constraint = None
         self._scheduler = PoolScheduler(connection)
         self._held = {}
         self._credits = deque()
@@ -78,6 +79,9 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     def paths(self):
         return [{"interface": m.local_endpoint.interface, "address": m.local_endpoint.address,
                  "port": m.local_endpoint.port} for m in self._members if m in self._live]
+
+    def local_sources(self):
+        return [member.local_endpoint for member in self._live]
 
     def _template(self):
         owner = self.connection
@@ -102,6 +106,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         pool._send_window = self._send_window
         pool._recv_window = self._recv_window
         pool._migration_lock = self._migration_lock
+        pool._peer_constraint = self._peer_constraint
         connection.race_task = self.loop.create_task(pool.open(parent=self, framer=framer))
 
     async def _clone_primary(self, framer, priority):
@@ -198,6 +203,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     def _validate_path(self, member, ctx):
         local = member.local_endpoint
         remote = member.remote_endpoint
+        if self.connection._local_changes.excludes(local):
+            raise ConnectionError("Local Endpoint withdrawn")
         if (ctx.protocol_policy.get(member.protocol, {}).get("available") is False
                 or not path_satisfies_constraints(local, member.transport_properties, ctx)):
             raise ConnectionError("Pool path no longer satisfies System Policy")
@@ -244,15 +251,42 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         return (local.interface, local.address, local._attachment) == (
             primary.interface, primary.address, primary._attachment)
 
+    def endpoints_changed(self):
+        """Stop scheduling withdrawn paths before returning to the application."""
+        owner = self.connection
+        if self._stopping or owner._close_requested:
+            return
+        if self._policy_context is not None:
+            owner.connection_context._copy_policy_from(self._policy_context)
+        if owner._remote_withdrawn or owner._local_changes.excludes(owner.local_endpoint):
+            survivor = not owner._remote_withdrawn and any(
+                not owner._local_changes.excludes(m.local_endpoint) for m in self._live)
+            if not survivor:
+                if not self.handover_enabled or not any(self._alternatives()):
+                    owner.abort(ConnectionError("No usable Endpoint after withdrawal"))
+                    return
+                if self._handover is None and not self._start_handover():
+                    owner.abort(ConnectionError("Active Endpoint withdrawn"))
+                    return
+                if owner.protocol == "quic":
+                    # The socket is shared. Pause sibling pools as well;
+                    # the migration lock permits only one validation.
+                    for sibling in owner.grouped_connections():
+                        other = sibling._pool
+                        if other and other is not self and other._live and other._handover is None:
+                            sibling._local_changes = deepcopy(owner._local_changes)
+                            other._start_handover()
+        self.policy_changed()
+
     def policy_changed(self):
         if self._stopping or self.connection._is_terminal():
             return
         if self._policy_context is not None:
             self.connection.connection_context._copy_policy_from(self._policy_context)
         if self._joining is not None:
-            endpoint, candidate = self._joining
-            if not any((path.interface, path.address, path._attachment) ==
-                       (endpoint.interface, endpoint.address, endpoint._attachment) for path in self._paths()):
+            endpoint, candidate, peer = self._joining
+            if not any(path._identifiers() == endpoint._identifiers() and target._identifiers() == peer._identifiers()
+                       for path, target in self._alternatives()):
                 candidate.abort(ConnectionError("Pool path withdrawn during establishment"))
         if self._handover is not None:
             # QUIC checks the attachment again after the validation RTT.
@@ -297,7 +331,9 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 owner.abort(ConnectionError(f"All pool members failed: {error}"))
             return
         if self._primary(member) and owner.local_endpoint.port == member.local_endpoint.port:
-            self._select_path(self._live[0])
+            survivor = next((m for m in self._live if not owner._local_changes.excludes(m.local_endpoint)), None)
+            if survivor is not None:
+                self._select_path(survivor)
         self._schedule_repair()
 
     def _schedule_repair(self):
@@ -404,20 +440,49 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 self._retire(member, ConnectionError("Pool path lost"))
         return True
 
-    def _paths(self):
+    def _alternatives(self):
+        owner = self.connection
+        if not owner._remote_withdrawn:
+            for path in self._paths():
+                yield path, owner.remote_endpoint
+            return
+        # A QUIC migration validates a local path, not a new server. DNS
+        # service discovery and address synthesis need a fresh Initiate.
+        old = owner.remote_endpoint
+        if owner.protocol == "quic" or old.discovered_service or old._nat64:
+            return
+        family = ipaddress.ip_address(old.address).version
+        for peer in owner.remote_endpoints:
+            if (not peer.address or not peer.port or peer.protocol not in (None, owner.protocol)
+                    or peer.has_multicast_address or peer.discovered_service or peer._nat64
+                    or ipaddress.ip_address(peer.address).version != family
+                    or ipaddress.ip_address(peer.address).is_unspecified
+                    or (peer.address, peer.port) == (old.address, old.port)
+                    or peer.host_name != old.host_name):
+                continue
+            if (owner.protocol == "tls-tcp" and old.address != peer.address
+                    and not old.host_name and not owner.security_parameters.server_name):
+                continue
+            for path in self._paths(peer):
+                yield path, peer
+
+    def _paths(self, replacement=None):
         owner = self.connection
         ctx = owner.connection_context
         old = owner.local_endpoint
-        peer = owner.remote_endpoint
+        peer = replacement or owner.remote_endpoint
         remote = ipaddress.ip_address(peer.address)
         if (peer.discovered_service or peer._nat64 or
                 ctx.protocol_policy.get(owner.protocol, {}).get("available") is False):
             return
-        for endpoint in ctx.get_system_local_endpoints():
+        candidates = owner._local_changes.candidates(ctx)
+        if replacement and not ctx.interface_policy:
+            candidates = [old.clone(), *candidates]
+        for endpoint in candidates:
             ip = ipaddress.ip_address(endpoint.address)
             if ip.version != remote.version or (ip.is_loopback and not remote.is_loopback):
                 continue
-            if (endpoint.interface == old.interface and owner._system_addresses_equal(ip, old.address)
+            if (not replacement and endpoint.interface == old.interface and owner._system_addresses_equal(ip, old.address)
                     and endpoint._attachment == old._attachment):
                 continue
             constraint = owner._system_policy_endpoint_constraint(endpoint)
@@ -436,14 +501,17 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 if peer.host_name and not network_views.accepts(ctx, endpoint, peer.host_name):
                     continue
             else:
-                policy = ctx.interface_policy[endpoint.interface]
+                policy = ctx.interface_policy.get(endpoint.interface, {})
                 if ctx.pvd_policy.get(policy.get("pvdId"), {}).get("available") is False:
                     continue
             if any(not network_views.matches(ep, endpoint) for ep in owner._originating_preconnection.remote_endpoints):
                 continue
+            constraint = replacement or self._peer_constraint
+            if constraint and not network_views.matches(constraint, endpoint):
+                continue
             yield endpoint
 
-    async def _open_path(self, endpoint):
+    async def _open_path(self, endpoint, peer):
         owner = self.connection
         if owner.protocol == "quic":
             # All cloned pools on the association receive the policy
@@ -452,25 +520,32 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 anchor = self._live[0]
                 if self._primary(anchor):
                     anchor.connection_context._copy_policy_from(owner.connection_context)
+                    anchor._local_changes = owner._local_changes
                     await anchor.migrate_path(endpoint, timeout=self.PATH_TIMEOUT)
                 self._validate_member(anchor)
                 return anchor
 
-        member = await self._connect_path(endpoint)
+        member = await self._connect_path(endpoint, peer)
+        if owner._remote_withdrawn:
+            self._peer_constraint = peer.clone()
+            owner._remote_withdrawn = False
         self._members.append(member)
         self._admit(member)
         return member
 
-    async def _connect_path(self, endpoint):
+    async def _connect_path(self, endpoint, target=None):
         owner = self.connection
         template = self._template()
-        peer = owner.remote_endpoint.clone().with_protocol(owner.protocol)
+        target = target or owner.remote_endpoint
+        peer = target.clone().with_protocol(owner.protocol)
         template.remote_endpoints = [network_views.pin(peer, endpoint)]
         template.local_endpoints = [endpoint]
         member = await template.initiate()
-        self._joining = endpoint, member
+        self._joining = endpoint, member, target
         try:
             await member.wait_ready()
+            if member._is_terminal() or owner._is_terminal():
+                raise ConnectionError("Pool path withdrawn during establishment")
             local = member.local_endpoint
             remote = member.remote_endpoint
             if (member.protocol != owner.protocol
@@ -505,10 +580,10 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 while True:
                     self._path_update.clear()
                     retry = False
-                    for endpoint in self._paths():
+                    for endpoint, peer in self._alternatives():
                         try:
                             async with asyncio.timeout(self.PATH_TIMEOUT):
-                                member = await self._open_path(endpoint)
+                                member = await self._open_path(endpoint, peer)
                         except (OSError, ValueError, RuntimeError) as error:
                             owner._record_event("pool_path_failed", error=repr(error), interface=endpoint.interface)
                             # A carrier-up notification may precede address,

@@ -472,6 +472,23 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
                     assert (await child.receive(timeout=3)).data == b"also"
                     assert now() - start >= .98
                     assert sources[-1] == ips[0]
+                if independent:
+                    # Both links are healthy and advertised. Only the live
+                    # Endpoint actions should move packets to beta and back.
+                    pool.default_property("maxRecvRate")
+                    update(0, 1)
+                    for index in (1, 0):
+                        target = (taps.LocalEndpoint().with_address(ips[index])
+                                  .with_interface(("alpha", "beta")[index]).with_network_view("work"))
+                        pool.add_local([target])
+                        pool.remove_local([pool.local_endpoint])
+                        await pool.send(b"move")
+                        assert (await pool.receive(timeout=5)).data == b"move"
+                        assert sources[-1] == pool.local_endpoint.address == ips[index]
+                        await _wait_until(lambda: pool.get_property("poolSize") == 2)
+                        if child is not None:
+                            await _wait_until(lambda: child.local_endpoint.address == ips[index])
+                            assert original[0].quic_association.path_validation_successes == 4 - index
             finally:
                 if independent:
                     link_state(True)

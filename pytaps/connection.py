@@ -16,6 +16,7 @@ from .racing import CandidateRace, MAX_BRANCHES
 from .resolver import lookup, resolver_view
 from .datagram_send import DatagramSends, PartialSeries
 from .endpoint import LocalEndpoint, RemoteEndpoint
+from .live_endpoints import LocalChanges, local_matches, remote_matches
 from .tls_sessions import client_key as tls_client_key, offer_session
 from .message import (
     MESSAGE_PROPERTY_DEFAULTS,
@@ -142,6 +143,8 @@ class Connection:
             endpoint.clone() for endpoint in preconnection.local_endpoints
         ]
         self._temporary_source = False
+        self._local_changes = LocalChanges()
+        self._remote_withdrawn = False
         self.remote_endpoints = [
             endpoint.clone() for endpoint in preconnection.remote_endpoints
         ]
@@ -1620,40 +1623,38 @@ class Connection:
     def _add_endpoints(known, endpoints, endpoint_type):
         # Identifiers can include STUN credentials that are not hashable.
         identifiers = [endpoint._identifiers() for endpoint in known]
+        added = []
         for endpoint in endpoints:
             if not isinstance(endpoint, endpoint_type):
                 raise TypeError(f"Expected a {endpoint_type.__name__} object")
             key = endpoint._identifiers()
             if key not in identifiers:
-                known.append(endpoint.clone())
+                added.append(endpoint.clone())
                 identifiers.append(key)
+        known.extend(added)
+        return added
 
     def add_remote(self, remote_endpoints):
-        self._add_endpoints(self.remote_endpoints, remote_endpoints, RemoteEndpoint)
+        added = self._add_endpoints(self.remote_endpoints, remote_endpoints, RemoteEndpoint)
         if self.remote_endpoint is None and self.remote_endpoints:
             self.remote_endpoint = self.remote_endpoints[0]
+        if added and self._pool and self.state is ConnectionState.ESTABLISHED:
+            self._pool.endpoints_changed()
         return list(self.remote_endpoints)
 
     def remove_remote(self, remote_endpoints):
-        remove_values = [endpoint._identifiers() for endpoint in remote_endpoints]
-        self.remote_endpoints = [
-            endpoint
-            for endpoint in self.remote_endpoints
-            if endpoint._identifiers() not in remove_values
-        ]
-        if (
-            self.remote_endpoint is not None
-            and self.remote_endpoint._identifiers() in remove_values
-        ):
-            self.remote_endpoint = (
-                self.remote_endpoints[0] if self.remote_endpoints else None
-            )
-        return list(self.remote_endpoints)
+        return self._remove_endpoints(remote_endpoints, local=False)
 
     def add_local(self, local_endpoints):
-        self._add_endpoints(self.local_endpoints, local_endpoints, LocalEndpoint)
+        added = self._add_endpoints(self.local_endpoints, local_endpoints, LocalEndpoint)
         if self.local_endpoint is None and self.local_endpoints:
             self.local_endpoint = self.local_endpoints[0]
+        if added and self.state is ConnectionState.ESTABLISHED:
+            for endpoint in added:
+                if endpoint.protocol in (None, self.protocol):
+                    self._local_changes.add(endpoint)
+            if self._pool:
+                self._pool.endpoints_changed()
         return list(self.local_endpoints)
 
     async def migrate_path(self, local_endpoint=None, *, timeout=5):
@@ -1692,6 +1693,8 @@ class Connection:
         )
 
     def _check_migration_path(self, endpoint):
+        if self._local_changes.excludes(endpoint):
+            raise ValueError("Migration to a withdrawn Local Endpoint")
         context = self.connection_context
         old = self.local_endpoint._attachment if self.local_endpoint else None
         new = endpoint._attachment
@@ -1722,20 +1725,51 @@ class Connection:
             raise ValueError("Migration path does not satisfy the required path constraints")
 
     def remove_local(self, local_endpoints):
-        remove_values = [endpoint._identifiers() for endpoint in local_endpoints]
-        self.local_endpoints = [
-            endpoint
-            for endpoint in self.local_endpoints
-            if endpoint._identifiers() not in remove_values
-        ]
-        if (
-            self.local_endpoint is not None
-            and self.local_endpoint._identifiers() in remove_values
-        ):
-            self.local_endpoint = (
-                self.local_endpoints[0] if self.local_endpoints else None
-            )
-        return list(self.local_endpoints)
+        return self._remove_endpoints(local_endpoints, local=True)
+
+    def _remove_endpoints(self, endpoints, *, local):
+        known = self.local_endpoints if local else self.remote_endpoints
+        selected = self.local_endpoint if local else self.remote_endpoint
+        removed = []
+        self._add_endpoints(removed, endpoints, LocalEndpoint if local else RemoteEndpoint)
+        keys = [ep._identifiers() for ep in removed]
+        if self.state is not ConnectionState.ESTABLISHED:
+            known[:] = [ep for ep in known if ep._identifiers() not in keys]
+            if selected and selected._identifiers() in keys:
+                if local:
+                    self.local_endpoint = known[0] if known else None
+                else:
+                    self.remote_endpoint = known[0] if known else None
+            return list(known)
+
+        # A configured Endpoint can also appear with a selected port,
+        # address or network attachment. Retire both representations.
+        def matches(ep):
+            if not local:
+                return remote_matches(ep, selected, self.protocol)
+            return (ep.protocol in (None, self.protocol) and ep.port in (None, 0, selected.port)
+                    and local_matches(ep, selected))
+
+        if local:
+            sources = self._pool.local_sources() if self._pool else []
+            if selected:
+                sources.append(selected)
+            self._local_changes.remove(removed, known, sources, self.protocol)
+            active = selected is not None and self._local_changes.excludes(selected)
+        else:
+            active = selected is not None and any(matches(ep) for ep in removed)
+            if active:
+                self._remote_withdrawn = True
+        known[:] = [ep for ep in known if ep._identifiers() not in keys
+                    and not (active and matches(ep))]
+        self._recommended_candidates = []
+        # Keep the last real path until a transport commits a new one.
+        # Switching the pointer here would relabel a still-connected socket.
+        if self._pool:
+            self._pool.endpoints_changed()
+        elif active and not (local and self._maybe_schedule_system_policy_adaptation()):
+            self.abort(ConnectionError("Active Endpoint withdrawn"))
+        return list(known)
 
     async def clone(self, framer=None, connection_properties=None):
         """Create another Connection entangled with this Connection.
@@ -1814,6 +1848,12 @@ class Connection:
                 self._pool.validate(template, self._pool.target)
                 cloned_connection = Connection(template)
                 cloned_connection.protocol = self.protocol
+                cloned_connection._local_changes = deepcopy(self._local_changes)
+                cloned_connection.local_endpoints = [
+                    ep for ep in cloned_connection.local_endpoints if not self._local_changes.excludes(ep)
+                ]
+                self._add_endpoints(cloned_connection.local_endpoints, self._local_changes.added, LocalEndpoint)
+                cloned_connection.remote_endpoints = [ep.clone() for ep in self.remote_endpoints]
                 self.connection_group.add_connection(cloned_connection)
                 cloned_connection._pending_clone_properties = shared_overrides
                 self._pool.start_clone(cloned_connection, framer)
@@ -2054,6 +2094,21 @@ class Connection:
         return entry
 
     def _dispatch_send(self, entry):
+        if (self._pool is None and self.protocol == "quic" and self.local_endpoint
+                and self._local_changes.excludes(self.local_endpoint)):
+            # Do not submit a new write to the old socket while validation
+            # is pending. Abort already settles all outstanding Send calls.
+            migration = self._system_policy_adaptation_task
+            if migration and not migration.done():
+                def resume(_):
+                    if entry["send_call_id"] in self._send_calls and not self._is_terminal():
+                        self._dispatch_send(entry)
+
+                migration.add_done_callback(resume)
+            else:
+                self._queue_send_event("send_error", entry["context"], ConnectionError("Local Endpoint withdrawn"),
+                                       send_call_id=entry["send_call_id"])
+            return
         context = self._apply_message_defaults(entry["context"])
         if entry.get("series") is not None and self._uses_datagrams():
             context._pytaps_partial_datagram = True
@@ -3069,9 +3124,9 @@ class Connection:
             return current_path
         self._current_path = current_path.copy()
         if self.local_endpoint is not None:
-            self.add_local([self.local_endpoint])
+            self._add_endpoints(self.local_endpoints, [self.local_endpoint], LocalEndpoint)
         if self.remote_endpoint is not None:
-            self.add_remote([self.remote_endpoint])
+            self._add_endpoints(self.remote_endpoints, [self.remote_endpoint], RemoteEndpoint)
         if _update_group and self.connection_group is not None:
             self.connection_group.note_path_change(
                 previous_path,
@@ -3238,7 +3293,7 @@ class Connection:
         except ValueError:
             remote_is_loopback = False
 
-        for endpoint in self.connection_context.get_system_local_endpoints():
+        for endpoint in self._local_changes.candidates(self.connection_context):
             constraint = self._system_policy_endpoint_constraint(endpoint)
             if constraint is False:
                 continue
@@ -3287,6 +3342,11 @@ class Connection:
         return None
 
     def _system_policy_endpoint_constraint(self, candidate):
+        if self._local_changes.excludes(candidate):
+            return False
+        for endpoint in self._local_changes.added:
+            if local_matches(endpoint, candidate) and network_views.matches(endpoint, candidate):
+                return endpoint
         configured = getattr(self.quic_association, "_migration_locals", None)
         if configured is None:
             configured = self._originating_preconnection.local_endpoints
@@ -3372,6 +3432,9 @@ class Connection:
             raise
         except Exception as error:
             if not self._is_terminal():
+                if self._local_changes.excludes(self.local_endpoint):
+                    self.abort(ConnectionError(f"Local Endpoint handover failed: {error}"))
+                    return None
                 self._record_event(
                     "path_adaptation_failed",
                     interface=local_endpoint.interface,
@@ -3474,7 +3537,7 @@ class Connection:
         return new_connection
 
     def get_reestablishment_candidates(self):
-        if self.remote_endpoint is None:
+        if self.remote_endpoint is None or self._remote_withdrawn:
             return []
         address = self.remote_endpoint.effective_address()
         if address is None:
@@ -3491,6 +3554,10 @@ class Connection:
                 self.connection_context.get_system_local_endpoints()
                 or local_endpoints
             )
+        if self._local_changes.removed:
+            local_endpoints = [ep for ep in local_endpoints if not self._local_changes.excludes(ep)]
+            if not local_endpoints:
+                return []
         return order_candidates_for_racing(
             self,
             create_candidates(
