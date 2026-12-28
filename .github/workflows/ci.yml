@@ -221,15 +221,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          log="`RUNNER_TEMP/tls-listener.log"
+          log="$RUNNER_TEMP/tls-listener.log"
           status=0
           python -m pytest -q -W error --timeout=25 --tb=short --show-capture=no \
-            tests/test_tls_listener_sessions.py 2>&1 | tee "`log" || status=`?
-          if [[ "`status" != 0 ]]; then
-            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=TLS listener::\2@p' "`log"
-            sed -n -E 's/^E +/::warning title=TLS listener assertion::/p' "`log" | sed -n '1,5p'
+            tests/test_tls_listener_sessions.py 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=TLS listener::\2@p' "$log"
+            sed -n -E 's/^E +/::warning title=TLS listener assertion::/p' "$log" | sed -n '1,5p'
           fi
-          exit "`status"
+          exit "$status"
 
       - name: Verify GnuTLS client and server signing on both address families
         shell: bash
