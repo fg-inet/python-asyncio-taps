@@ -67,6 +67,23 @@ async def receiver(sock, protocol, record):
                 writer.transport.abort()
 
 
+async def check_shared_limits(pool, probes, addresses):
+    # Charge one full window on each socket in turn. Measure each
+    # direction separately so one cap cannot hide a missing second cap.
+    now = asyncio.get_running_loop().time
+    for prop in ("maxSendRate", "maxRecvRate"):
+        pool.set_property("multipathPolicy", "Interactive")
+        pool.set_property("multipathPolicy", "Aggregate")
+        pool.set_property(prop, 8 * len(b"probe-1"))
+        start = now()
+        for data in (b"probe-1", b"probe-2"):
+            await pool.send(data)
+            assert (await pool.receive(timeout=3)).data == data
+        assert set(probes[-2:]) == set(addresses)
+        assert now() - start >= .99
+        pool.default_property(prop)
+
+
 @PROTOCOLS
 @pytest.mark.parametrize("version,addresses", [
     (4, ("192.0.2.2", "198.51.100.2")), (6, ("2001:db8:1::2", "2001:db8:2::2")),
@@ -165,6 +182,17 @@ async def test_two_links(protocol, version, addresses):
                         assert len(deliveries) < count
                 if SCENARIO == "clear":
                     assert goodput > 12
+                    await check_shared_limits(pool, probes, addresses)
+                    # The link stays up and the IP is unchanged. Withdrawing
+                    # the VPN identity alone must stop traffic on beta.
+                    update(pre, addresses, network="unrelated")
+                    await _wait_until(lambda: paths(pool) == {"alpha"} and pool.get_property("poolSize") == 2)
+                    for _ in range(2):
+                        await pool.send(b"probe-private")
+                        assert (await pool.receive(timeout=2)).data == b"probe-private"
+                    assert probes[-2:] == [addresses[0], addresses[0]]
+                    update(pre, addresses)
+                    await _wait_until(lambda: paths(pool) == {"alpha", "beta"})
                     link_state(False)
                     update(pre, addresses, devices=("beta",))
                     await _wait_until(lambda: paths(pool) == {"beta"})
