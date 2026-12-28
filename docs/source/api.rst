@@ -256,9 +256,8 @@ at a time until the requested size is restored. Each attempt has a ten-second
 timeout. Retries back off from 100 ms to five seconds. A replacement must
 match the original peer, protocol, security configuration and network view.
 With ``isolateSession``, withdrawing the originating view still stops use
-of that view. Loss of the last member fails the Connection; it never
-silently switches to another peer or association. Close and Abort cancel
-pending repairs.
+of that view. By default, loss of the last member fails the Connection.
+Close and Abort cancel pending repairs.
 
 ``maxSendRate`` and ``maxRecvRate`` each apply to the entire pool, in
 application bits per rolling second. For example, at 8000 bit/s the pool
@@ -270,6 +269,41 @@ changing a finite cap preserves recent charges. To remove a cap use
 
 This mode does not support ordered Messages, partial Sends, Clone, multicast,
 Rendezvous or QUIC DATAGRAMs.
+
+Automatic pool handover
+~~~~~~~~~~~~~~~~~~~~~~~
+
+To allow automatic handover, configure the initiating Preconnection before
+opening the pool. The Connection Context must have live interface policy
+with usable local addresses. For example, with the framed client above:
+
+.. code-block:: python
+
+    preconnection.set_property("multipath", "Active")
+    preconnection.set_property("multipathPolicy", "Handover")
+    conn = await preconnection.initiate(pool_size=2, timeout=5)
+
+If policy withdraws the active path, the same public Connection can move
+to another eligible address or interface. TCP, TLS/TCP and UDP open a new
+socket to the selected peer, then replenish the pool. For these transports
+loss of every member can also trigger a switch. QUIC validates a new path
+on the existing association and keeps its streams; it cannot recover a dead
+association. A healthy path is not preempted when an old interface returns.
+Neither ``Disabled`` (the Initiate default) nor ``Passive`` starts handover.
+
+The destination, protocol, address family, security settings and configured
+Endpoint constraints remain fixed. A named view must retain its name, PvD,
+network identity and DNS routing permissions. There is no public fallback
+for a withdrawn VPN. Peers that require new DNS-SD discovery or NAT64
+translation need a new Initiate.
+
+There is a five-second recovery window, with at most two seconds per path
+attempt. New Sends wait during the switch and can expire. Data already
+assigned to failed sockets is not replayed. Pending Receives and rolling
+rate budgets survive a successful switch. Observe ``on_path_change`` or
+``get_property("systemPolicyAdaptationInProgress")``. If recovery fails,
+the Connection reports a connection error. This is handover, not concurrent
+use of several paths or detection of silent UDP packet loss.
 
 Listening for a Connection
 --------------------------

@@ -1082,8 +1082,15 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        replacement clones a surviving member with bounded backoff. Tests
        cover authentication failure, loss of a required PvD during repair,
        stalled opens, aggregate rolling send and delivery limits, buffered
-       replies and live cap changes. Pools are bounded to 16 members and
-       do not span Initiates or acquire new paths after total loss.
+       replies and live cap changes. With ``multipath=Active`` and
+       ``Handover``, a policy withdrawal triggers same-scope socket
+       replacement or validated migration of the existing QUIC association.
+       ``tests/test_pool_handover.py`` checks pending work, recovery, VPN
+       withdrawal, rate budgets and cleanup. The Linux namespace fixture
+       ``tests/interop/linux_quic_handover.sh`` drops and restores a virtual
+       link and checks the peer-observed IPv4 and IPv6 sources. Pools are
+       bounded to 16 members, do not span Initiates and cannot recover a
+       lost QUIC association or detect silent UDP loss.
    * - Path changes and migration
      - ``partial``
      - Advisories, path snapshots, and re-establishment suggestions exist.

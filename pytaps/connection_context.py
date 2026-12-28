@@ -1997,13 +1997,17 @@ class ConnectionContext:
     def isolated(self):
         """Keep administrative and interface policy, never peer or session history."""
         isolated = ConnectionContext()
+        isolated._copy_policy_from(self)
+        return isolated
+
+    def _copy_policy_from(self, source):
+        """Refresh a private transport's network policy without joining caches."""
         for name in (
             "protocol_policy", "interface_policy", "pvd_policy", "address_family_policy",
             "system_policy_source", "system_policy_generation", "system_policy_updated_at",
             "_dns_epochs", "_link_dns",
         ):
-            setattr(isolated, name, deepcopy(getattr(self, name)))
-        return isolated
+            setattr(self, name, deepcopy(getattr(source, name)))
 
     def clone(self):
         cloned = self.isolated()

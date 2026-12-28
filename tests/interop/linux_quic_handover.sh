@@ -38,25 +38,43 @@ done
 sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip addr add 192.0.2.3/24 dev alpha
 ip -6 addr add 2001:db8:1::3/64 dev alpha nodad
-# Pass the two relay sockets back to the client namespace before dropping privileges.
+# Keep the relay's static IPv6 address when exercising a carrier loss.
+ip netns exec relay sysctl -qw net.ipv6.conf.palpha.keep_addr_on_down=1 net.ipv6.conf.palpha.accept_dad=0
+# Pass the peer sockets back to the client namespace before dropping privileges.
 ip netns exec relay /usr/bin/python3 -I -S - "$@" <<'RELAY'
 import os
 import socket
+import subprocess
 import sys
 
 python, uid, gid, path, libs = sys.argv[1:]
+client, controller = socket.socketpair()
+if os.fork() == 0:
+    # Remain in the isolated relay namespace. Only fixed link transitions
+    # are available to the unprivileged client, never arbitrary commands.
+    client.close()
+    while action := controller.recv(1):
+        state = {b"D": "down", b"U": "up"}[action]
+        subprocess.run(["ip", "link", "set", "palpha", state], check=True)
+        controller.sendall(b"K")
+    os._exit(0)
+controller.close()
+client.set_inheritable(True)
 sockets = []
-env = []
+env = [f"PYTAPS_POOL_LINK={client.fileno()}"]
 for family, host, version in [(socket.AF_INET, "203.0.113.1", 4), (socket.AF_INET6, "2001:db8:3::1", 6)]:
-    sock = socket.socket(family, socket.SOCK_DGRAM)
-    sock.bind((host, 0))
-    sock.set_inheritable(True)
-    sockets.append(sock)
-    env.append(f"PYTAPS_HANDOVER_{version}={sock.fileno()}")
+    for purpose in ("HANDOVER", "POOL_tcp", "POOL_tls-tcp", "POOL_udp", "POOL_quic"):
+        kind = socket.SOCK_STREAM if purpose.endswith("tcp") else socket.SOCK_DGRAM
+        sock = socket.socket(family, kind)
+        sock.bind((host, 0))
+        sock.set_inheritable(True)
+        sockets.append(sock)
+        env.append(f"PYTAPS_{purpose}_{version}={sock.fileno()}")
 os.execvp("nsenter", ["nsenter", "--net=/run/netns/clients", "--", "setpriv",
                       "--reuid=" + uid, "--regid=" + gid, "--clear-groups", "--no-new-privs",
                       "env", "PYTHONPATH=" + path, "LD_LIBRARY_PATH=" + libs, *env,
                       python, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
-                      "-W", "error", "--tb=short", "--show-capture=no", "tests/test_quic_handover.py"])
+                      "-W", "error", "--tb=short", "--show-capture=no", "tests/test_quic_handover.py",
+                      "tests/test_pool_handover.py"])
 RELAY
 NAMESPACE

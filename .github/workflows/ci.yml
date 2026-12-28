@@ -106,7 +106,7 @@ jobs:
       - name: Verify incremental dual-stack DNS and bounded candidate racing
         run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
       - name: Verify IPv4 and IPv6 listeners and unordered pools across PvDs
-        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py
+        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py tests/test_pool_handover.py
       - name: Verify strict DoT and DoH and plaintext fallback isolation
         run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver
@@ -221,9 +221,19 @@ jobs:
         if: matrix.python-version == '3.14'
         run: timeout 60s sh tests/interop/linux_listener_views.sh "$(command -v python)"
 
-      - name: Verify QUIC address replacement and same-PvD handover across private links
+      - name: Verify QUIC and pooled handover across independent IPv4 and IPv6 links
         if: matrix.python-version == '3.14'
-        run: timeout 60s sh tests/interop/linux_quic_handover.sh "$(command -v python)"
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/handover.log"
+          status=0
+          timeout 100s sh tests/interop/linux_quic_handover.sh "$(command -v python)" 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=Handover \1::\2@p' "$log"
+            tail -25 "$log" | tr '\n' '|' | sed 's/^/::error title=Handover diagnostics::/'
+          fi
+          exit "$status"
 
       - name: Verify native temporary IPv6 sources on a private link
         if: matrix.python-version == '3.14'

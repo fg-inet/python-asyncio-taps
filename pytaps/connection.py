@@ -1211,6 +1211,8 @@ class Connection:
         )
         if self._pool is not None:
             support["message"]["msgOrdered"] = "unsupported"
+            if self._pool.handover_enabled:
+                support["connection"]["multipathPolicy"] = "handover-only"
         multicast_sender = self._is_multicast_sender()
         if multicast_sender and self._backend_property_effects.get("connCapacityProfile") == "unsupported":
             support["message"]["msgCapacityProfile"] = "unsupported"
@@ -2964,6 +2966,8 @@ class Connection:
         if self.state is ConnectionState.ESTABLISHING:
             self.abort("Close requested before establishment completed")
             return self._close_task or self._closed_waiter
+        if self._pool is not None:
+            self._pool.cancel_handover()
         self._set_state(ConnectionState.CLOSING)
         self._close_task = self.loop.create_task(self._graceful_close())
         return self._close_task
@@ -3094,7 +3098,7 @@ class Connection:
 
     def _handle_system_policy_update(self, changes):
         if self._pool is not None:
-            self._pool.check_policy()
+            self._pool.policy_changed()
             return
         if self._is_terminal() or self.local_endpoint is None:
             return
