@@ -30,7 +30,7 @@ def key_for(scheme):
     return ec.generate_private_key(ec.SECP256R1())
 
 
-def issue(name, key, *, issuer=None, purpose=None):
+def issue(name, key, *, issuer=None, purpose=None, rsa_padding=None):
     now = datetime.now(timezone.utc)
     subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
     parent, signing_key = issuer if issuer else (None, key)
@@ -48,27 +48,31 @@ def issue(name, key, *, issuer=None, purpose=None):
     if purpose:
         builder = (builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
                    .add_extension(x509.ExtendedKeyUsage([purpose]), critical=False))
-    return builder.sign(signing_key, hashes.SHA256())
+    return builder.sign(signing_key, hashes.SHA256(), rsa_padding=rsa_padding)
 
 
 @pytest.fixture(scope="module")
 def pki(tmp_path_factory):
+    return make_pki(tmp_path_factory)
+
+
+def make_pki(tmp_path_factory, schemes=(RSA, EC), rsa_padding=None):
     result = {}
-    for scheme in (RSA, EC):
+    for scheme in schemes:
         directory = tmp_path_factory.mktemp(scheme)
         root_key = key_for(scheme)
-        root = issue("Root " + scheme, root_key)
+        root = issue("Root " + scheme, root_key, rsa_padding=rsa_padding)
         root_file = directory / "root.pem"
         root_file.write_bytes(root.public_bytes(PEM))
         intermediate_key = key_for(scheme)
-        intermediate = issue("Issuer " + scheme, intermediate_key, issuer=(root, root_key))
+        intermediate = issue("Issuer " + scheme, intermediate_key, issuer=(root, root_key), rsa_padding=rsa_padding)
         result[scheme] = {"root": str(root_file)}
         for role in ("server", "rotated", "client"):
             key = key_for(scheme)
             client = role == "client"
             usage = x509.ExtendedKeyUsageOID.CLIENT_AUTH if client else x509.ExtendedKeyUsageOID.SERVER_AUTH
             cert = issue("client.test" if client else "localhost", key,
-                         issuer=(intermediate, intermediate_key), purpose=usage)
+                         issuer=(intermediate, intermediate_key), purpose=usage, rsa_padding=rsa_padding)
             chain = cert.public_bytes(PEM) + intermediate.public_bytes(PEM)
             cert_file = directory / (role + ".crt")
             cert_file.write_bytes(chain)

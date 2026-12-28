@@ -9,7 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
 from test_certificate_bundles import (
-    EC, HOSTS, RSA, SCHEMES, STACKS, exchange, listen, observed, parameters,
+    EC, HOSTS, RSA, SCHEMES, STACKS, exchange, listen, make_pki, observed, parameters,
     pki as pki, rejected, resumed, wait_ticket,
 )
 
@@ -52,6 +52,35 @@ def provider(version):
         pytest.importorskip("aioquic")
     else:
         pytest.importorskip("pytaps.tls_external", exc_type=ImportError)
+
+
+@pytest.fixture(scope="module")
+def pss_chain(tmp_path_factory):
+    pss = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+    return make_pki(tmp_path_factory, schemes=(RSA,), rsa_padding=pss)
+
+
+@pytest.mark.asyncio
+@HOSTS
+@pytest.mark.parametrize("version", ["TLS1.3"])
+@pytest.mark.parametrize("strict", [False, True], ids=["default-pkcs1-chain", "strict-pss-chain"])
+async def test_external_rsa_chain_policy(host, version, strict, pki, pss_chain, provider):
+    credentials = (pss_chain if strict else pki)[RSA]
+    root = credentials["root"]
+    server_key = Token(credentials["server"])
+    client_key = Token(credentials["client"])
+    scheme = RSA if strict else None
+    server = parameters(host, version, server=True, identities=[server_key.bundle()], roots=[root], scheme=scheme)
+    async with AsyncExitStack() as stack:
+        listener, port = await listen(stack, server)
+        pre = parameters(host, version, server=False, port=port, identities=[client_key.bundle()],
+                         roots=[root], scheme=scheme)
+        conn, peer = await exchange(stack, pre, listener)
+        assert observed(conn) == credentials["server_der"]
+        assert observed(peer) == credentials["client_der"]
+        for token in (client_key, server_key):
+            (selected, _), = token.calls
+            assert selected == RSA if strict else selected.startswith("rsa_pss_rsae_")
 
 
 @pytest.mark.asyncio

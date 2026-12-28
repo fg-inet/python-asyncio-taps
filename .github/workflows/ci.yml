@@ -216,6 +216,21 @@ jobs:
         run: |
           python -m ruff check .
 
+      - name: Verify GnuTLS client and server signing on both address families
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/external-signing.log"
+          python -c 'from pytaps._gnutls import ffi, lib; print("::notice title=GnuTLS::" + ffi.string(lib.gnutls_check_version(ffi.NULL)).decode())'
+          status=0
+          python -m pytest -q -W error --timeout=20 --tb=short --log-level=INFO \
+            tests/test_external_signing.py -k 'external_rsa_chain_policy or external_mutual' 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=External signing::\2@p' "$log"
+            sed -n -E 's@^.*(GnuTLS handshake failed .*)@::warning title=GnuTLS::\1@p' "$log" | head -10
+          fi
+          exit "$status"
+
       - name: Verify external PSK authentication, racing and ticket isolation
         if: matrix.python-version == '3.14'
         shell: bash

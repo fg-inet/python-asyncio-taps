@@ -1,6 +1,7 @@
 """GnuTLS memory BIO provider used only for external TLS/TCP identities."""
 import errno
 import ipaddress
+import logging
 import os
 import ssl
 
@@ -208,7 +209,11 @@ class ExternalTLSObject:
             lib.gnutls_session_set_verify_cert2(self._tls, self._criteria, len(criteria), 0)
 
     def do_handshake(self):
-        _check(lib.gnutls_handshake(self._tls))
+        status = lib.gnutls_handshake(self._tls)
+        if status < 0 and status not in (_AGAIN, _INTERRUPTED):
+            logging.getLogger(__name__).info("GnuTLS handshake failed (%d): %s", status,
+                                             ffi.string(lib.gnutls_strerror(status)).decode())
+        _check(status)
 
     def read(self, size, buf=None):
         dest = ffi.new("unsigned char[]", size) if buf is None else ffi.from_buffer(buf)
