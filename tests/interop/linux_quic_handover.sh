@@ -2,6 +2,7 @@
 # A single relay IP reached over two independent links. No host routing changes.
 set -eu
 python=${1:?expected Python executable}
+scenario=${2:-handover}
 uid=$(id -u)
 gid=$(id -g)
 if [ "$uid" -eq 0 ]; then
@@ -12,7 +13,7 @@ else
     set -- sudo
 fi
 "$@" unshare --net --mount --propagation private --pid --fork --mount-proc sh -eu -s -- \
-    "$python" "$uid" "$gid" "${PYTHONPATH:-}" "${LD_LIBRARY_PATH:-}" <<'NAMESPACE'
+    "$python" "$uid" "$gid" "${PYTHONPATH:-}" "${LD_LIBRARY_PATH:-}" "$scenario" <<'NAMESPACE'
 mount -t tmpfs -o mode=0755 tmpfs /run
 ip netns attach clients "$$"
 ip netns add relay
@@ -40,6 +41,22 @@ ip addr add 192.0.2.3/24 dev alpha
 ip -6 addr add 2001:db8:1::3/64 dev alpha nodad
 # Keep the relay's static IPv6 address when exercising a carrier loss.
 ip netns exec relay sysctl -qw net.ipv6.conf.palpha.keep_addr_on_down=1 net.ipv6.conf.palpha.accept_dad=0
+if [ "$6" != handover ]; then
+    for side in alpha beta; do
+        if [ "$side" = alpha ]; then rate=4; delay=3
+        else rate=12; delay=22
+        fi
+        tc qdisc add dev "$side" root handle 1: tbf rate "${rate}mbit" burst 6000 latency 200ms
+        tc qdisc add dev "$side" parent 1:1 handle 10: netem delay "${delay}ms" limit 200
+    done
+    if [ "$6" = loss ]; then
+        ip netns exec relay tc qdisc add dev pbeta handle ffff: ingress
+        for protocol in ip ipv6; do
+            ip netns exec relay tc filter add dev pbeta parent ffff: protocol "$protocol" u32 \
+                match u32 0 0 action pass random determ drop 67
+        done
+    fi
+fi
 # Pass the peer sockets back to the client namespace before dropping privileges.
 ip netns exec relay /usr/bin/python3 -I -S - "$@" <<'RELAY'
 import os
@@ -47,7 +64,7 @@ import socket
 import subprocess
 import sys
 
-python, uid, gid, path, libs = sys.argv[1:]
+python, uid, gid, path, libs, scenario = sys.argv[1:]
 client, controller = socket.socketpair()
 if os.fork() == 0:
     # Remain in the isolated relay namespace. Only fixed link transitions
@@ -61,7 +78,7 @@ if os.fork() == 0:
 controller.close()
 client.set_inheritable(True)
 sockets = []
-env = [f"PYTAPS_POOL_LINK={client.fileno()}"]
+env = [f"PYTAPS_POOL_LINK={client.fileno()}", f"PYTAPS_POOL_SCENARIO={scenario}"]
 for family, host, version in [(socket.AF_INET, "203.0.113.1", 4), (socket.AF_INET6, "2001:db8:3::1", 6)]:
     for purpose in ("HANDOVER", "POOL_tcp", "POOL_tls-tcp", "POOL_udp", "POOL_quic"):
         kind = socket.SOCK_STREAM if purpose.endswith("tcp") else socket.SOCK_DGRAM
@@ -70,11 +87,22 @@ for family, host, version in [(socket.AF_INET, "203.0.113.1", 4), (socket.AF_INE
         sock.set_inheritable(True)
         sockets.append(sock)
         env.append(f"PYTAPS_{purpose}_{version}={sock.fileno()}")
+tests = (["tests/test_quic_handover.py", "tests/test_pool_handover.py"]
+         if scenario == "handover" else ["tests/test_pool_links.py", "-s"])
 os.execvp("nsenter", ["nsenter", "--net=/run/netns/clients", "--", "setpriv",
                       "--reuid=" + uid, "--regid=" + gid, "--clear-groups", "--no-new-privs",
                       "env", "PYTHONPATH=" + path, "LD_LIBRARY_PATH=" + libs, *env,
                       python, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
-                      "-W", "error", "--tb=short", "--show-capture=no", "tests/test_quic_handover.py",
-                      "tests/test_pool_handover.py"])
+                      "-W", "error", "--tb=short", "--show-capture=no", *tests])
 RELAY
+if [ "$6" != handover ]; then
+    for side in alpha beta; do
+        tc -s qdisc show dev "$side" | grep -A1 '^qdisc tbf 1:' | grep -Eq 'overlimits [1-9][0-9]*'
+    done
+    if [ "$6" = loss ]; then
+        for protocol in ip ipv6; do
+            ip netns exec relay tc -s filter show dev pbeta parent ffff: protocol "$protocol" | grep -Eq 'dropped [1-9][0-9]*'
+        done
+    fi
+fi
 NAMESPACE

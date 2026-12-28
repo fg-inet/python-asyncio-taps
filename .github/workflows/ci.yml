@@ -106,7 +106,7 @@ jobs:
       - name: Verify incremental dual-stack DNS and bounded candidate racing
         run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
       - name: Verify IPv4 and IPv6 listeners and unordered pools across PvDs
-        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py tests/test_pool_handover.py
+        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py tests/test_pool_handover.py tests/test_pool_multipath.py
       - name: Verify strict DoT and DoH and plaintext fallback isolation
         run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver
@@ -234,6 +234,22 @@ jobs:
             tail -25 "$log" | tr '\n' '|' | sed 's/^/::error title=Handover diagnostics::/'
           fi
           exit "$status"
+
+      - name: Measure concurrent pools on independent 4 and 12 Mbit/s links
+        if: matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          set -o pipefail
+          for scenario in clear loss; do
+            log="$RUNNER_TEMP/pool-$scenario.log"
+            status=0
+            timeout 120s sh tests/interop/linux_quic_handover.sh "$(command -v python)" "$scenario" 2>&1 | tee "$log" || status=$?
+            sed -n 's/^.*Pool wire: /::notice title=Pool wire::/p' "$log"
+            if [[ "$status" != 0 ]]; then
+              tail -35 "$log" | tr '\n' '|' | sed 's/^/::error title=Pool diagnostics::/'
+              exit "$status"
+            fi
+          done
 
       - name: Verify native temporary IPv6 sources on a private link
         if: matrix.python-version == '3.14'

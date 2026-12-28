@@ -8,6 +8,7 @@ from collections import deque
 from copy import copy
 
 from . import network_views
+from .pool_scheduler import PoolScheduler
 from .transportProperties import PreferenceLevel
 from .transports import FramedPayloadReceiver, StreamTransport
 from .utility import ConnectionState, path_satisfies_constraints
@@ -54,6 +55,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._reapers = set()
         self._handover = None
         self._path_update = asyncio.Event()
+        self._scheduler = PoolScheduler(connection)
         self._held = {}
         self._credits = deque()
         self._stopping = False
@@ -65,8 +67,15 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
 
     @property
     def handover_enabled(self):
-        props = self.connection.transport_properties
-        return props.get("multipath") == "Active" and props.get("multipathPolicy") == "Handover"
+        return self.connection.transport_properties.get("multipath") == "Active"
+
+    @property
+    def concurrent(self):
+        return self.handover_enabled and self.connection.transport_properties.get("multipathPolicy") != "Handover"
+
+    def paths(self):
+        return [{"interface": m.local_endpoint.interface, "address": m.local_endpoint.address,
+                 "port": m.local_endpoint.port} for m in self._live]
 
     def _template(self):
         owner = self.connection
@@ -76,6 +85,11 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         # public Receive budget. Only application delivery consumes it.
         template.transport_properties.default_property("maxRecvRate")
         template.connection_context = owner.connection_context.isolated()
+        if self.concurrent:
+            # Only the public pool schedules parallel paths. Never let a
+            # single-path QUIC association win this particular race.
+            template.transport_properties.default_property("multipathPolicy")
+            template.connection_context.protocol_policy["quic"] = {"available": False}
         template._reuse_isolated_context = True
         template.ready = template.initiate_error = template.establishment_error = None
         return template
@@ -88,33 +102,45 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             first = await self._template().initiate()
             self._members.append(first)
             await first.wait_ready()
+            owner.protocol = first.protocol
+            owner.active = True
+            self._select_path(first)
             # Clone pins the racing winner, its security parameters and view.
             # On QUIC this opens streams on the same authenticated association.
             for _ in range(self.target - 1):
                 self._validate_member(first)
+                endpoint = self._missing_path()
+                if endpoint is not None:
+                    try:
+                        async with asyncio.timeout(self.PATH_TIMEOUT):
+                            candidate = await self._connect_path(endpoint)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        owner._record_event("pool_path_failed", error=repr(error), interface=endpoint.interface)
+                    else:
+                        self._members.append(candidate)
+                        continue
                 member = await first.clone()
                 self._members.append(member)
                 await member.wait_ready()
             for member in self._members:
                 self._validate_member(member)
 
-            owner.protocol = first.protocol
-            owner.active = True
             owner._protocol_capabilities = dict(first._selected_protocol_details(),
                                                preserveOrder=False, preserveMsgBoundaries=True)
             if self.handover_enabled:
                 owner._protocol_capabilities["multipath"] = True
             # Properties can change between Initiate and Ready.
             rate = owner.transport_properties.get("maxSendRate")
-            if first.transport_properties.get("maxSendRate") != rate:
-                first.connection_group.set_property("maxSendRate", rate)
+            for member in self._members:
+                if member.transport_properties.get("maxSendRate") != rate:
+                    member.connection_group.set_property("maxSendRate", rate)
             self._send_window.configure(rate)
             self._configure_receive_rate()
-            self._select_path(first)
             for member in self._members:
                 self._admit(member)
             self._update_effects()
             owner._mark_ready()
+            self._schedule_repair()
         except BaseException as error:
             await self._shutdown(abort=True)
             if not isinstance(error, Exception):
@@ -140,9 +166,9 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         local = member.local_endpoint
         remote = member.remote_endpoint
         peer = first.remote_endpoint
-        if (member.protocol != first.protocol or member._performance_network_id() != first._performance_network_id()
+        if (member.protocol != first.protocol
                 or (remote.address, remote.port, remote.host_name) != (peer.address, peer.port, peer.host_name)
-                or local._attachment != first.local_endpoint._attachment
+                or not self._same_scope(local)
                 or member.quic_association is not first.quic_association):
             raise ConnectionError("Pool member changed protocol, peer or network")
         self._validate_path(member, self.connection.connection_context)
@@ -184,6 +210,19 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         owner.note_path_change(local_address=owner.local_endpoint.address, local_port=owner.local_endpoint.port,
                                remote_address=owner.remote_endpoint.address, remote_port=owner.remote_endpoint.port)
 
+    def _same_scope(self, endpoint):
+        old = self.connection.local_endpoint
+        a, b = old._attachment, endpoint._attachment
+        if a or b:
+            return bool(a and b and (a.name, a.pvd, a.network) == (b.name, b.pvd, b.network))
+        policy = self.connection.connection_context.interface_policy.get(endpoint.interface, {})
+        return (policy.get("pvdId"), policy.get("networkId")) == self._network
+
+    def _primary(self, member):
+        local, primary = member.local_endpoint, self.connection.local_endpoint
+        return (local.interface, local.address, local._attachment) == (
+            primary.interface, primary.address, primary._attachment)
+
     def policy_changed(self):
         if self._stopping or self.connection._is_terminal():
             return
@@ -195,6 +234,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 self._live[0].connection_context._copy_policy_from(self.connection.connection_context)
             self._path_update.set()
         self.check_policy()
+        self._schedule_repair()
 
     def check_policy(self):
         if self._handover is not None or self._stopping:
@@ -203,18 +243,24 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             try:
                 self._validate_member(member)
             except OSError as error:
-                if not member._is_terminal() and self._start_handover():
+                if not self.concurrent and not member._is_terminal() and self._start_handover():
                     return
                 self._retire(member, error)
 
-    def _retire(self, member, error):
+    def _retire(self, member, error=None):
         if self._stopping or member not in self._live:
             return
         self._live.remove(member)
         self._members.remove(member)
-        self._discard(member, error)
+        self._scheduler.remove(member)
         owner = self.connection
-        owner._record_event("pool_member_lost", remaining=self.size, error=str(error))
+        if error is None:
+            member.close()
+            self._reap(member)
+            owner._record_event("pool_member_retired", remaining=self.size)
+        else:
+            self._discard(member, error)
+            owner._record_event("pool_member_lost", remaining=self.size, error=str(error))
         if self._handover is not None:
             if owner.protocol == "quic" and not self._live:
                 owner.abort(ConnectionError(f"QUIC association lost during pool handover: {error}"))
@@ -223,14 +269,37 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             if not self._start_handover():
                 owner.abort(ConnectionError(f"All pool members failed: {error}"))
             return
-        if owner.local_endpoint.port == member.local_endpoint.port:
+        if self._primary(member) and owner.local_endpoint.port == member.local_endpoint.port:
             self._select_path(self._live[0])
+        self._schedule_repair()
+
+    def _schedule_repair(self):
         if self._needs_repair() and (self._repair is None or self._repair.done()):
             self._repair = self.loop.create_task(self._replenish())
 
+    def _missing_path(self):
+        if not self.concurrent:
+            return None
+        used = {m.local_endpoint.interface for m in self._members}
+        if len(used) >= self.target:
+            return None
+        return next((ep for ep in self._paths() if ep.interface not in used), None)
+
+    def _spare(self):
+        # Never evict the public primary or interrupt a pending Send just
+        # to redistribute sockets across newly available interfaces.
+        used = {self.connection.local_endpoint.interface}
+        for member in self._members:
+            device = member.local_endpoint.interface
+            if (device in used and not member._send_calls
+                    and not (self._primary(member) and member.local_endpoint.port == self.connection.local_endpoint.port)):
+                return member
+            used.add(device)
+
     def _needs_repair(self):
         return (not self._stopping and self._handover is None and not self.connection._close_requested
-                and self.connection.state is ConnectionState.ESTABLISHED and 0 < self.size < self.target)
+                and self.connection.state is ConnectionState.ESTABLISHED and self.size > 0
+                and (self.size < self.target or self._missing_path() is not None and self._spare() is not None))
 
     async def _replenish(self):
         # One outstanding open per pool. Never race fresh endpoints or
@@ -243,15 +312,27 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 return
             candidate = None
             try:
+                endpoint = self._missing_path()
                 async with asyncio.timeout(self.REPAIR_TIMEOUT):
-                    candidate = await self._live[0].clone()
-                    await candidate.wait_ready()
+                    if endpoint is not None:
+                        candidate = await self._connect_path(endpoint)
+                    else:
+                        candidate = await self._live[0].clone()
+                        await candidate.wait_ready()
                 # The attachment may have changed during DNS, handshake or
                 # Framer startup. A pending member never receives a Send.
                 self.check_policy()
                 if not self._needs_repair():
                     return
+                if endpoint is not None and (not self.concurrent or any(
+                        m.local_endpoint.interface == endpoint.interface for m in self._live)):
+                    continue
                 self._validate_member(candidate)
+                if self.size >= self.target:
+                    spare = self._spare()
+                    if spare is None:
+                        return
+                    self._retire(spare)
                 self._members.append(candidate)
                 self._admit(candidate)
                 candidate = None
@@ -267,6 +348,9 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     def _discard(self, member, reason):
         if not member._is_terminal():
             member.abort(reason)
+        self._reap(member)
+
+    def _reap(self, member):
         task = self.loop.create_task(self._release(member))
         self._reapers.add(task)
         task.add_done_callback(self._reapers.discard)
@@ -315,18 +399,16 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 continue
             # A different interface is permissible, never a different VPN,
             # DNS view or network identity even if both use the same address.
-            a, b = old._attachment, endpoint._attachment
-            if a or b:
-                if not a or not b or (a.name, a.pvd, a.network) != (b.name, b.pvd, b.network):
-                    continue
+            if not self._same_scope(endpoint):
+                continue
+            if endpoint._attachment:
                 if not network_views.permits_destination(ctx, endpoint, peer.address):
                     continue
                 if peer.host_name and not network_views.accepts(ctx, endpoint, peer.host_name):
                     continue
             else:
                 policy = ctx.interface_policy[endpoint.interface]
-                if ((policy.get("pvdId"), policy.get("networkId")) != self._network
-                        or ctx.pvd_policy.get(policy.get("pvdId"), {}).get("available") is False):
+                if ctx.pvd_policy.get(policy.get("pvdId"), {}).get("available") is False:
                     continue
             if any(not network_views.matches(ep, endpoint) for ep in owner._originating_preconnection.remote_endpoints):
                 continue
@@ -341,6 +423,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             self._validate_member(anchor)
             return anchor
 
+        member = await self._connect_path(endpoint)
+        self._members.append(member)
+        self._admit(member)
+        return member
+
+    async def _connect_path(self, endpoint):
+        owner = self.connection
         template = self._template()
         peer = owner.remote_endpoint.clone().with_protocol(owner.protocol)
         template.remote_endpoints = [network_views.pin(peer, endpoint)]
@@ -360,10 +449,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 self._validate_path(member, self._policy_context)
             # A live cap or profile may have changed during the handshake.
             for prop, value in owner.transport_properties.get_connection_properties().items():
-                if member.transport_properties.get(prop) != value and prop != "maxRecvRate":
+                if member.transport_properties.get(prop) != value and prop not in {"maxRecvRate", "multipathPolicy"}:
                     member.set_property(prop, value)
-            self._members.append(member)
-            self._admit(member)
             return member
         except BaseException:
             self._discard(member, "Pool handover interrupted")
@@ -450,29 +537,35 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             return
         if not self._live:
             raise ConnectionError("No eligible pool member")
-        member = self._live[0]
+        size = max(1, len(data)) if isinstance(data, (bytes, bytearray, memoryview)) else 1
+        member = (self._scheduler.choose(self._live, size, self.connection.transport_properties.get("multipathPolicy"))
+                  if self.concurrent else self._live[0])
+        self._live.rotate(-self._live.index(member))
         self._live.rotate(-1)
         # Once handed to a transport, a failed Send may already have reached
         # the peer. Fail over subsequent Sends, never replay the failed one.
         member.transports[0]._coerce_message_context(message_context, end_of_message=end_of_message)
         context = copy(message_context)
         context._pool_call = send_call_id
+        context._pool_size = size
         member._enqueue_send_action(data, context, end_of_message)
+        self._scheduler.assigned(member, size)
 
-    def _complete(self, kind, context, reason=None):
+    def _complete(self, member, kind, context, reason=None):
+        self._scheduler.completed(member, context._pool_size)
         call_id = context._pool_call
         call = self.connection._send_calls.get(call_id)
         if call is not None:
             self.connection._queue_send_event(kind, call["context"], reason, send_call_id=call_id)
 
     async def _sent(self, context, member):
-        self._complete("sent", context)
+        self._complete(member, "sent", context)
 
     async def _expired(self, context, member):
-        self._complete("expired", context)
+        self._complete(member, "expired", context)
 
     async def _error(self, context, reason, member):
-        self._complete("send_error", context, reason)
+        self._complete(member, "send_error", context, reason)
 
     async def _pump(self, member):
         try:
@@ -530,7 +623,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     def _update_effects(self):
         self.connection._backend_property_effects = self._live[0]._backend_property_effects.copy()
         if self.handover_enabled:
-            self._record_property_effect("multipathPolicy", "enforced-handover")
+            policy = self.connection.transport_properties.get("multipathPolicy")
+            self._record_property_effect("multipathPolicy", f"enforced-{policy.lower()}")
         for name, window in (("maxSendRate", self._send_window), ("maxRecvRate", self._recv_window)):
             self._record_property_effect(name, "disabled" if window.byte_limit is None else "applied:pool-window")
 
@@ -548,13 +642,17 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         properties = self.connection.transport_properties
         explicit = strict_property in properties.explicit_connection_properties
         value = properties.get(strict_property)
-        if strict_property == "maxRecvRate":
+        if strict_property == "multipathPolicy":
+            self._scheduler.reset()
+            if not self.concurrent:
+                for member in tuple(self._live):
+                    if not self._primary(member):
+                        self._retire(member)
+            self._schedule_repair()
+        elif strict_property == "maxRecvRate":
             self._configure_receive_rate()
-        elif strict_property == "connPriority":
-            for member in self._live:
-                member._set_local_connection_property(strict_property, value, explicit=explicit)
         else:
-            self._live[0].connection_group.set_property(strict_property, value, explicit=explicit)
+            self._set_member_property(strict_property, value, explicit)
             if strict_property == "maxSendRate":
                 # Only the first configure() on a shared window sees a
                 # change. Wake blocked writers on every other member too.
@@ -565,6 +663,25 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                     else:
                         transport._wake_next_writer()
         self._update_effects()
+
+    def _set_member_property(self, prop, value, explicit):
+        # Clones already commit atomically within one group. New paths
+        # have their own groups, so roll those back together as well.
+        applied = {}
+        try:
+            for member in self._live:
+                target = member if prop == "connPriority" else member.connection_group
+                if target in applied:
+                    continue
+                setter = member._set_local_connection_property if target is member else target.set_property
+                props = member.transport_properties
+                previous = props.get(prop), prop in props.explicit_connection_properties
+                setter(prop, value, explicit=explicit)
+                applied[target] = setter, previous
+        except Exception:
+            for setter, (old, was_explicit) in reversed(applied.values()):
+                setter(prop, old, explicit=was_explicit)
+            raise
 
     async def _shutdown(self, *, abort):
         # A cancelled opening race and Abort can both request teardown.
@@ -600,6 +717,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                              return_exceptions=True)
         self._live.clear()
         self._members.clear()
+        self._scheduler = PoolScheduler(self.connection)
         self._credits.clear()
         self.framer_buffer.clear()
         self._decoded_bytes = 0
