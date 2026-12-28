@@ -291,6 +291,14 @@ Latest correctness fixes
    and cancellation, invalid signatures, rotation and session isolation.
    The signer is a software test device, not a physical HSM. See
    `RFC 9622 Section 6.3.8 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.8>`__.
+9. **TLS/TCP Listener session management.** OpenSSL 3 ticket callbacks
+   enforce explicit capacity and lifetime limits on the server. Native
+   keys are isolated by binding and can be rotated together without
+   interrupting accepted Connections. ``tests/test_tls_listener_sessions.py``
+   checks IPv4 and IPv6 with TLS 1.2 and 1.3, both endpoints' resumption
+   flags, concurrent clients, cross-view isolation, rollback, timer cleanup
+   and a stock client's attempt to resume mutual authentication.
+   See `RFC 9622 Section 6.3.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.6>`__.
 
 Previously fixed findings
 -------------------------
@@ -393,6 +401,7 @@ RFC 9621 audit
        future ordering. QUIC client and server session tickets use bounded,
        expiring, policy-bound, single-use caches. Authenticated TLS/TCP
        clients likewise cache sessions by endpoint, identity and trust policy.
+       Bounded TLS/TCP Listeners share capacity, not ticket keys, across bindings.
        A bounded performance cache
        averages and separately expires per-network/path/endpoint/protocol RTT,
        establishment latency, and success history; live QUIC feeds all three
@@ -815,8 +824,8 @@ Security and transport-specific behavior
        signing callback delegates digest signing without loading a PEM
        private key. Opaque handles and untyped algorithm lists are rejected.
        Async signers and interruption during a device call are unsupported.
-       Session-cache capacity and lifetime constrain both the TLS/TCP client
-       cache and the QUIC ticket caches.
+       Session-cache capacity and lifetime constrain TLS/TCP clients,
+       managed TLS/TCP Listeners and QUIC ticket caches.
    * - Multicast
      - ``partial``
      - Optional mcrx/mctx bindings provide real sender and receiver paths.
@@ -1287,8 +1296,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        reuse. Dynamic trust callbacks and client certificates require full
        handshakes. External PSKs authenticate independently of cached
        tickets. GnuTLS external signing excludes explicit ciphersuite lists
-       and mixed local/external TLS identities. TLS early data and
-       application-managed server ticket keys are not implemented.
+       and mixed local/external TLS identities. Listener ticket keys can
+       rotate live, but cannot be imported, exported or shared between
+       processes. TLS/TCP early data remains unsupported.
    * - QUIC
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
@@ -1427,7 +1437,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    Neither marking nor a capacity profile guarantees priority at a router.
 2. **Advanced security and implementation breadth.** QUIC external PSKs
    need provider-backed handshake tests before enabling them. Managed DNS views,
-   TLS/TCP server ticket-key management, cross-Initiate socket pooling and
+   cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
 

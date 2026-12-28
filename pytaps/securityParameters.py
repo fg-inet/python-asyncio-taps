@@ -1,4 +1,5 @@
 import hashlib
+import math
 import inspect
 import os
 import re
@@ -486,6 +487,7 @@ class SecurityParameters:
         if (
             not isinstance(lifetime, (int, float))
             or isinstance(lifetime, bool)
+            or (isinstance(lifetime, float) and not math.isfinite(lifetime))
             or lifetime < 0
         ):
             raise ValueError(

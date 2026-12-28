@@ -149,7 +149,16 @@ async def test_split_peer_dns_isolation(protocol, host, monkeypatch):
         assert public.queries == vpn.queries == [(ORIGIN, family)]
         bound = endpoints(listener)
         await exchange(stack, listener, protocol, bound["work"])
-        await open_peer(stack, protocol, bound["outside"])
+        if protocol == "tls-tcp":
+            # Admission is decided on connect. A denied TLS stream can already
+            # be closed before initiate() returns; don't race a first Send.
+            outside_endpoint = bound["outside"]
+            denied = template(protocol, server=False, host=outside_endpoint.address, port=outside_endpoint.port)
+            connection = await denied.initiate(timeout=3)
+            stack.push_async_callback(connection.close)
+            await connection.wait_closed(timeout=3)
+        else:
+            await open_peer(stack, protocol, bound["outside"])
         with pytest.raises(TimeoutError):
             await listener.accept(timeout=0.15)
         vpn.refuse.add(ORIGIN)

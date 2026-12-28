@@ -1866,6 +1866,45 @@ also requires fresh authentication. Set the session cache capacity or
 lifetime to zero to disable reuse. The server may decline a ticket;
 the Connection then establishes with a full handshake under the same policy.
 
+**TLS/TCP Listener sessions.** With no explicit limits, ordinary PEM
+listeners use the TLS provider's default ticket policy. For bounded
+resumption install ``python -m pip install -e '.[tls-sessions]'`` and
+the OpenSSL 3 shared library (on macOS, ``brew install openssl@3``).
+Configure the limits before Listen::
+
+    security = taps.SecurityParameters()
+    security.add_identity("server.pem")
+    security.set_session_cache_capacity(16)
+    security.set_session_cache_lifetime(3600)
+    pre = taps.Preconnection(local_endpoint=local, security_parameters=security)
+    listener = await pre.listen(timeout=5)
+    count = listener.get_property("tlsSessionCacheSize")
+    generation = listener.rotate_tls_ticket_keys()
+
+These settings correspond to ``maxCachedSessions`` and
+``cachedSessionLifetimeSeconds`` in
+`RFC 9622 Section 6.3.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.6>`__.
+Setting either limit enables managed tickets. The other limit defaults to
+32 sessions or 86,400 seconds. Zero disables resumption. A positive lifetime
+may include fractional seconds. Provider limits may shorten it further.
+When the provider is unavailable, the managed TLS/TCP candidate is excluded.
+
+The Listener shares one least-recently-used budget across its bindings,
+but each binding has independent ticket keys. OpenSSL protects the tickets;
+PyTAPS stores opaque IDs and monotonic deadlines, not session secrets.
+TLS 1.3 tickets are single-use. The ``tlsSessionCacheSize`` property reports
+the managed entry count, or ``None`` for a provider-managed cache. Mutual
+authentication, external signers and external PSKs require fresh handshakes.
+
+``rotate_tls_ticket_keys()`` is a synchronous PyTAPS extension. Call it on
+the Listener's event loop. It prepares new TLS contexts for all bindings
+before switching any of them, increments ``tlsTicketGeneration`` and
+returns the new generation number. There is no overlap period. A failed
+rotation leaves all previous contexts in place. Old tickets no longer
+resume after a successful rotation, restart or replacement of their
+binding. Established Connections remain usable. Rotation does not change
+the Listener's security policy or affect QUIC.
+
 By default, independent QUIC Initiates use separate associations, even in
 one ``ConnectionContext``. A resumed handshake still creates a new association.
 Use ``Clone`` to multiplex streams within a Connection Group

@@ -87,6 +87,7 @@ setup(
         ],
         "tls-policy": ["pyOpenSSL>=25.3.0", "cryptography>=43"],
         "external-signing": ["cffi>=1.16", "cryptography>=43"],
+        "tls-sessions": ["cffi>=1.16"],
         "system-policy": [
             "pyobjc-framework-Network>=12.2.1; sys_platform == 'darwin'",
             "pyobjc-framework-SystemConfiguration>=12.2.1; sys_platform == 'darwin'",

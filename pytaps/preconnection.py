@@ -221,7 +221,7 @@ class Preconnection:
             if prop not in self.transport_properties.get_explicit_selection_properties():
                 self.transport_properties.require(prop)
 
-    def _build_security_context(self, *, is_listener=None, alpn_protocols=None):
+    def _build_security_context(self, *, is_listener=None, alpn_protocols=None, ticket_cache=None):
         if "tls-tcp" not in self.security_parameters.eligible_protocols(quic_available=False):
             return None
 
@@ -259,7 +259,7 @@ class Preconnection:
         # RFC 9622 Section 6.3.8: a protected local identity needs a private key
         # operation, which is where the identity challenge callback is invoked.
         check_tls_slots(identities)
-        if not restricted and not external:
+        if not restricted and not external and ticket_cache is None:
             for identity in identities:
                 security_context.load_cert_chain(
                     identity.certificate, keyfile=identity.private_key,
@@ -311,7 +311,10 @@ class Preconnection:
         security_context._pytaps_session_cache_lifetime = (
             self.security_parameters.session_cache_lifetime
         )
-        if external or restricted:
+        if ticket_cache is not None:
+            from .tls_server_openssl import configure
+            configure(security_context, self.security_parameters, ticket_cache)
+        elif external or restricted:
             if external:
                 from .tls_external import configure
             else:
@@ -484,6 +487,11 @@ class Preconnection:
         backend = transport_impl.aioquic_serve if listener else transport_impl.aioquic_connect
         security = self.security_parameters
         available = security.eligible_protocols(quic_available=backend is not None)
+        if listener and "tls-tcp" in available:
+            from . import tls_listener
+            if (tls_listener.managed(security, self.transport_properties.get("isolateSession"))
+                    and not tls_listener.available()):
+                available.discard("tls-tcp")
         if "quic" in available:
             from .quic_certificates import supported
             if not supported(security, is_client=not listener):

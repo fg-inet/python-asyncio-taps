@@ -22,6 +22,7 @@ from .multicast import (
     leave_subscription,
 )
 from .transports import QuicAssociationManager, TcpTransport, UdpTransport
+from .tls_listener import TicketCache, TLSBinding
 from .transportProperties import PreferenceLevel, get_protocol_capabilities
 from .udp import checksum_mode, open_udp_endpoint, peer_dscp_effect, send_with_controls, set_udp_reading, start_udp_metadata_reader
 from .utility import (
@@ -141,6 +142,8 @@ class Listener:
         self.security_context = self.preconnection.security_context
         self.connection_context = self.preconnection.connection_context
         self.loop = self.preconnection.loop
+        self._tls_tickets = TicketCache(self.security_parameters, self.loop,
+                                        isolated=self.transport_properties.get("isolateSession"))
         self.framers = tuple(self.preconnection.framers)
         self._multicast_sources = {}
         self._draining_multicast = []
@@ -478,6 +481,8 @@ class Listener:
                 "localEndpoint": self.local_endpoint,
                 "remoteEndpoint": self.remote_endpoint,
                 "securityAvailable": self.security_context is not None,
+                "tlsSessionCacheSize": len(self._tls_tickets.entries) if self._tls_tickets.managed else None,
+                "tlsTicketGeneration": self._tls_tickets.generation,
                 "pendingConnections": len(self._accepted_connections),
                 "pendingAccepts": len(self._connection_waiters),
                 "newConnectionLimit": (
@@ -557,6 +562,17 @@ class Listener:
 
     def get_connection_context(self):
         return self.connection_context
+
+    def rotate_tls_ticket_keys(self):
+        """Replace admission contexts atomically; established connections keep their keys."""
+        bindings = [r["tls_binding"] for r in self._binding_records if "tls_binding" in r]
+        if not bindings or self.state is not ConnectionState.ESTABLISHED:
+            raise RuntimeError("No active TLS/TCP listener")
+        replacements = [(binding, binding.prepare()) for binding in bindings]
+        for binding, context in replacements:
+            binding.replace(context)
+        self._tls_tickets.generation += 1
+        return self._tls_tickets.generation
 
     def subscribe_monitoring(self, callback):
         self.connection_context.subscribe(callback, self.loop)
@@ -1330,6 +1346,8 @@ class Listener:
         resource = record["resource"]
         kind = record["kind"]
         if kind == "server":
+            if "tls_binding" in record:
+                record["tls_binding"].replace(None)
             resource.close()
             await self._wait_for_server_close(resource)
             if resource in self._servers:
@@ -1573,11 +1591,13 @@ class Listener:
             )
             fast_open = (protocol == "tcp" and not self.framers
                          and get_protocol_capabilities("tcp", self.transport_properties)["zeroRttMsg"])
-            ssl_context = self.security_context if protocol == "tls-tcp" else None
+            ssl_context = None
+            if protocol == "tls-tcp":
+                binding = TLSBinding(self._tls_tickets, self.preconnection)
+                binding_metadata["tls_binding"] = binding
+                ssl_context = binding.dispatcher()
             sock = None
             if local_endpoint._attachment:
-                if ssl_context is not None:
-                    ssl_context = self.preconnection._build_security_context(is_listener=True)
                 sock = network_views.listener_socket(local_endpoint, socket.SOCK_STREAM)
             try:
                 addr = () if sock else (local_endpoint.socket_address(), local_endpoint.port)
@@ -2033,7 +2053,12 @@ class StreamHandler(asyncio.Protocol):
             from .handshake_policy import tcp_provider_applied
 
             params = self.listener.security_parameters
-            if not tcp_provider_applied(params, transport):
+            if self.listener._tls_tickets.managed:
+                from .tls_server_openssl import ManagedTLSObject
+                applied = isinstance(transport.get_extra_info("ssl_object"), ManagedTLSObject)
+            else:
+                applied = tcp_provider_applied(params, transport)
+            if not applied:
                 transport.abort()
                 return
             if params.pre_shared_key is not None:

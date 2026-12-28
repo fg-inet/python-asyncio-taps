@@ -78,10 +78,11 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -m pip install -e '.[test,quic,system-policy]'
-      - name: Require the external signing provider
+      - name: Require the external signing and listener ticket providers
         run: |
           brew list --versions gnutls || brew install gnutls
-          python -c "import pytaps.tls_external"
+          brew list --versions openssl@3 || brew install openssl@3
+          python -c "import pytaps.tls_external, pytaps.tls_server_openssl"
       - name: Verify native provisioning domain discovery
         run: python -m pytest -q -W error tests/test_pvd.py tests/test_router_advertisement.py tests/test_dhcp.py tests/test_pvd_https.py
       - name: Verify Router Advertisements on a disposable Darwin tunnel
@@ -105,7 +106,7 @@ jobs:
         run: python -m pytest -q -W error tests/test_tcp_fragmentation.py -k 'not capture'
       - name: Verify TLS/TCP and QUIC negotiation, resumption and trust boundaries
         run: >-
-          python -m pytest -q -W error tests/test_tls_sessions.py tests/test_handshake_policy.py
+          python -m pytest -q -W error tests/test_tls_sessions.py tests/test_tls_listener_sessions.py tests/test_handshake_policy.py
           tests/test_external_psk.py tests/test_certificate_bundles.py tests/test_external_signing.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
@@ -210,11 +211,25 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[test,dev,quic]'
-          python -c "import pytaps.tls_external"
+          python -c "import pytaps.tls_external, pytaps.tls_server_openssl"
 
       - name: Lint
         run: |
           python -m ruff check .
+
+      - name: Verify TLS listener ticket limits and rotation on both address families
+        shell: bash
+        run: |
+          set -o pipefail
+          log="`RUNNER_TEMP/tls-listener.log"
+          status=0
+          python -m pytest -q -W error --timeout=25 --tb=short --show-capture=no \
+            tests/test_tls_listener_sessions.py 2>&1 | tee "`log" || status=`?
+          if [[ "`status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=TLS listener::\2@p' "`log"
+            sed -n -E 's/^E +/::warning title=TLS listener assertion::/p' "`log" | sed -n '1,5p'
+          fi
+          exit "`status"
 
       - name: Verify GnuTLS client and server signing on both address families
         shell: bash
