@@ -212,6 +212,31 @@ async def test_quic_vpn_withdrawn_during_validation_does_not_commit(monkeypatch)
         assert sum(e["name"] == "sent" for e in pool.get_event_history()) == 2
 
 
+@HOSTS
+async def test_quic_validation_timeout_retries_without_another_policy_event(host, monkeypatch):
+    async with service("quic", host) as (pre, accept, stack):
+        configure(pre, host)
+        pool, peers = await connected(pre, accept, stack)
+        association = pool._pool._members[0].quic_association
+        validate = association._await_migration_validation
+        pool._pool.PATH_TIMEOUT = .25
+
+        async def stall(timeout):
+            monkeypatch.setattr(association, "_await_migration_validation", validate)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(association, "_await_migration_validation", stall)
+        policy(pre, host, available=False)
+        await _wait_until(lambda: pool._pool._handover is not None)
+        await pool.send(b"once")
+        policy(pre, host)
+        assert (await peers[0].receive(timeout=2)).data == b"once"
+        assert association.path_validation_failures == association.path_validation_successes == 1
+        assert len(association._client_transports) == 1
+        assert pool.connection_group.path_change_count == 1
+        assert not pool._send_calls
+
+
 @asynccontextmanager
 async def echo(sock, protocol, sources):
     """Run on a socket in the peer namespace and observe actual sources."""
@@ -364,7 +389,12 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
                 await _wait_until(lambda: pool._pool._handover is not None)
                 update(0)
                 await pool.send(b"back")
-                assert (await pool.receive(timeout=4)).data == b"back"
+                try:
+                    reply = await pool.receive(timeout=6)
+                except (TimeoutError, ConnectionError) as error:
+                    events = [e for e in pool.get_event_history() if e["name"].startswith("pool_")]
+                    pytest.fail(f"Return path failed: {error!r}; sources={sources}; events={events}")
+                assert reply.data == b"back"
                 assert sources[-1] == pool.local_endpoint.address == ips[0]
                 assert pool.connection_group.path_change_count == 2
                 if protocol == "quic":

@@ -1,6 +1,7 @@
 """RFC 9623 section 7.1: one unordered Message Connection, private transports."""
 
 import asyncio
+import errno
 import ipaddress
 import time
 from collections import deque
@@ -373,14 +374,23 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             async with asyncio.timeout(self.HANDOVER_TIMEOUT):
                 if self._repair is not None:
                     await asyncio.gather(self._repair, return_exceptions=True)
+                retry_delay = self.REPAIR_DELAY
                 while True:
                     self._path_update.clear()
+                    retry = False
                     for endpoint in self._paths():
                         try:
                             async with asyncio.timeout(self.PATH_TIMEOUT):
                                 member = await self._open_path(endpoint)
                         except (OSError, ValueError, RuntimeError) as error:
-                            owner._record_event("pool_path_failed", error=str(error))
+                            owner._record_event("pool_path_failed", error=repr(error), interface=endpoint.interface)
+                            # A carrier-up notification may precede address,
+                            # route or neighbor readiness. Retry the path,
+                            # never a failed Send or a rejected security policy.
+                            if isinstance(error, TimeoutError) or getattr(error, "errno", None) in {
+                                errno.EADDRNOTAVAIL, errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                            }:
+                                retry = True
                             if self._path_update.is_set():
                                 break
                             continue
@@ -392,7 +402,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                         self._release_held()
                         return owner._current_path.copy()
                     # Permit a brief gap between link-down and link-up events.
-                    await self._path_update.wait()
+                    if retry:
+                        try:
+                            await asyncio.wait_for(self._path_update.wait(), retry_delay)
+                        except asyncio.TimeoutError:
+                            retry_delay = min(1, retry_delay * 2)
+                    else:
+                        await self._path_update.wait()
         except Exception as error:
             owner.abort(ConnectionError(f"No usable pool handover path: {error or 'timeout'}"))
 
