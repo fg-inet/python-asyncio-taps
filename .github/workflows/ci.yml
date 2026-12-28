@@ -104,9 +104,27 @@ jobs:
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
       - name: Verify incremental dual-stack DNS and bounded candidate racing
-        run: python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -W error tests/test_happy_eyeballs.py tests/test_racing_limits.py \
+            tests/test_nat64.py tests/test_network_views.py tests/test_path_types.py tests/test_temporary_ipv6.py \
+            2>&1 | tee "$RUNNER_TEMP/endpoint-tests.log"
       - name: Verify IPv4 and IPv6 listeners and unordered pools across PvDs
-        run: python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py tests/test_pool.py tests/test_pool_handover.py tests/test_pool_multipath.py tests/test_pool_clone.py tests/test_live_endpoints.py tests/test_pool_remotes.py
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py \
+            tests/test_pool.py tests/test_pool_handover.py tests/test_pool_multipath.py tests/test_pool_clone.py \
+            tests/test_live_endpoints.py tests/test_pool_remotes.py 2>&1 | tee "$RUNNER_TEMP/endpoint-tests.log"
+      - name: Report Darwin endpoint test failures
+        if: failure()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/endpoint-tests.log"
+          if [[ -f "$log" ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$log"
+          fi
       - name: Verify strict DoT and DoH and plaintext fallback isolation
         run: python -m pytest -q -W error tests/test_dns_tls.py tests/test_dns_https.py tests/test_resolved.py tests/test_dns_sd.py
       - name: Verify native Darwin DNS with a measured default resolver
