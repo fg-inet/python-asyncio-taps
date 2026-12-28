@@ -52,6 +52,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._live = deque()
         self._readers = set()
         self._repair = None
+        self._joining = None
         self._reapers = set()
         self._handover = None
         self._path_update = asyncio.Event()
@@ -75,7 +76,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
 
     def paths(self):
         return [{"interface": m.local_endpoint.interface, "address": m.local_endpoint.address,
-                 "port": m.local_endpoint.port} for m in self._live]
+                 "port": m.local_endpoint.port} for m in self._members if m in self._live]
 
     def _template(self):
         owner = self.connection
@@ -228,6 +229,11 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             return
         if self._policy_context is not None:
             self.connection.connection_context._copy_policy_from(self._policy_context)
+        if self._joining is not None:
+            endpoint, candidate = self._joining
+            if not any((path.interface, path.address, path._attachment) ==
+                       (endpoint.interface, endpoint.address, endpoint._attachment) for path in self._paths()):
+                candidate.abort(ConnectionError("Pool path withdrawn during establishment"))
         if self._handover is not None:
             # QUIC checks the attachment again after the validation RTT.
             if self.connection.protocol == "quic" and self._live:
@@ -243,7 +249,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             try:
                 self._validate_member(member)
             except OSError as error:
-                if not self.concurrent and not member._is_terminal() and self._start_handover():
+                if (not self.concurrent and self._primary(member) and not member._is_terminal()
+                        and self._start_handover()):
                     return
                 self._retire(member, error)
 
@@ -274,7 +281,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._schedule_repair()
 
     def _schedule_repair(self):
-        if self._needs_repair() and (self._repair is None or self._repair.done()):
+        if (self._repair is None or self._repair.done()) and self._needs_repair():
             self._repair = self.loop.create_task(self._replenish())
 
     def _missing_path(self):
@@ -299,7 +306,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     def _needs_repair(self):
         return (not self._stopping and self._handover is None and not self.connection._close_requested
                 and self.connection.state is ConnectionState.ESTABLISHED and self.size > 0
-                and (self.size < self.target or self._missing_path() is not None and self._spare() is not None))
+                and (self.size < self.target or self._missing_path() is not None))
 
     async def _replenish(self):
         # One outstanding open per pool. Never race fresh endpoints or
@@ -310,6 +317,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             self.check_policy()
             if not self._needs_repair():
                 return
+            if self.size == self.target and self._spare() is None:
+                continue
             candidate = None
             try:
                 endpoint = self._missing_path()
@@ -331,7 +340,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                 if self.size >= self.target:
                     spare = self._spare()
                     if spare is None:
-                        return
+                        continue
                     self._retire(spare)
                 self._members.append(candidate)
                 self._admit(candidate)
@@ -435,6 +444,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         template.remote_endpoints = [network_views.pin(peer, endpoint)]
         template.local_endpoints = [endpoint]
         member = await template.initiate()
+        self._joining = endpoint, member
         try:
             await member.wait_ready()
             local = member.local_endpoint
@@ -455,6 +465,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         except BaseException:
             self._discard(member, "Pool handover interrupted")
             raise
+        finally:
+            self._joining = None
 
     async def _switch_path(self):
         owner = self.connection
@@ -538,10 +550,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         if not self._live:
             raise ConnectionError("No eligible pool member")
         size = max(1, len(data)) if isinstance(data, (bytes, bytearray, memoryview)) else 1
-        member = (self._scheduler.choose(self._live, size, self.connection.transport_properties.get("multipathPolicy"))
-                  if self.concurrent else self._live[0])
-        self._live.rotate(-self._live.index(member))
-        self._live.rotate(-1)
+        if self.concurrent:
+            member = self._scheduler.choose(self._live, size, self.connection.transport_properties.get("multipathPolicy"))
+        elif self.handover_enabled and self.connection.protocol != "quic":
+            member = next(m for m in self._live if self._primary(m))
+        else:
+            member = self._live[0]
+        self._live.rotate(-self._live.index(member) - 1)
         # Once handed to a transport, a failed Send may already have reached
         # the peer. Fail over subsequent Sends, never replay the failed one.
         member.transports[0]._coerce_message_context(message_context, end_of_message=end_of_message)
@@ -557,6 +572,12 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         call = self.connection._send_calls.get(call_id)
         if call is not None:
             self.connection._queue_send_event(kind, call["context"], reason, send_call_id=call_id)
+        # A live switch to Handover stops assigning work to secondary
+        # sockets immediately. Keep them abortable until their Sends drain.
+        if (self.handover_enabled and not self.concurrent and member.protocol != "quic"
+                and member in self._live and not self._primary(member)
+                and not member._send_calls and self._handover is None):
+            self._retire(member)
 
     async def _sent(self, context, member):
         self._complete(member, "sent", context)
@@ -645,8 +666,10 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         if strict_property == "multipathPolicy":
             self._scheduler.reset()
             if not self.concurrent:
+                if self._joining is not None and self._handover is None:
+                    self._joining[1].abort(ConnectionError("Concurrent pool policy disabled"))
                 for member in tuple(self._live):
-                    if not self._primary(member):
+                    if not self._primary(member) and not member._send_calls:
                         self._retire(member)
             self._schedule_repair()
         elif strict_property == "maxRecvRate":

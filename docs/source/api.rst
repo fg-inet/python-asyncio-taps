@@ -247,7 +247,7 @@ listener accepts each member separately. No pool is shared between Initiates.
 Ready and any initial Send wait for every member; failed or cancelled setup
 tears down the whole pool.
 
-Complete Sends rotate across live members. Receive returns available Messages
+By default, complete Sends rotate across live members. Receive returns available Messages
 without waiting for slower members. A partial Receive continues the same
 Message. If a member fails, later Sends use survivors; an interrupted Send
 is never automatically replayed. ``get_property("poolSize")`` reports the
@@ -304,6 +304,53 @@ rate budgets survive a successful switch. Observe ``on_path_change`` or
 ``get_property("systemPolicyAdaptationInProgress")``. If recovery fails,
 the Connection reports a connection error. This is handover, not concurrent
 use of several paths or detection of silent UDP packet loss.
+
+Concurrent pool paths
+~~~~~~~~~~~~~~~~~~~~~
+
+Unordered TCP, TLS/TCP and unicast UDP pools also support the two concurrent
+policies in RFC 9622 Section 8.1.7. Supply eligible interfaces through System
+Policy and enable active multipath before Initiate. For example, using the
+framed Preconnection above:
+
+.. code-block:: python
+
+    preconnection.set_property("multipath", "Active")
+    preconnection.set_property("multipathPolicy", "Aggregate")
+    conn = await preconnection.initiate(pool_size=2, timeout=5)
+    try:
+        print(conn.get_property("poolPaths"))
+        await conn.send(b"bulk")
+        conn.set_property("multipathPolicy", "Interactive")
+        await conn.send(b"query")
+        conn.default_property("multipathPolicy")  # Handover
+    finally:
+        await conn.close()
+
+* ``Aggregate`` distributes whole Messages by byte count, weighted by
+  recent send throughput. A blocked or backlogged TCP writer can yield to
+  a less busy path. Without throughput evidence, paths start equally weighted.
+* ``Interactive`` estimates completion time from smoothed RTT, queued
+  bytes, Message size and throughput. It adds a local penalty for expensive
+  or metered interfaces. Unknown RTT is not treated as faster than a measured
+  path. UDP has no native RTT or delivery feedback; applications can supply
+  scoped observations with ``ConnectionContext.record_performance_observation``.
+  Scheduling estimates are not written back as measurements.
+
+The pool prefers distinct eligible interfaces within the same network
+scope, up to ``pool_size``. With only one interface it can use multiple
+sockets there. An eligible new link can replace a redundant socket. A lost
+member does not force healthy paths to close. Switching to ``Handover``
+routes new Sends to the primary while already assigned Sends finish. The
+shared rate windows and the public Connection survive live policy changes.
+``currentPath`` describes the primary; ``poolPaths`` lists live sockets,
+including multiple members on the same interface.
+
+These are local scheduling choices, not bandwidth guarantees. The peer
+must tolerate separate transport connections and unordered Messages.
+PyTAPS does not stripe an individual Message or combine different peers,
+VPNs or address families. A single QUIC association still supports only
+``Handover`` and is not a candidate for either concurrent policy.
 
 Listening for a Connection
 --------------------------
@@ -2042,9 +2089,8 @@ Changing an unsupported property on an established Connection raises
 partially changing an entangled Connection Group. This includes
 a receive cap on a multicast publisher,
 a send cap on a multicast receiver, RFC 5482 TCP User
-Timeout advertisement, and concurrent
-multipath policies. Handover is the currently supported active multipath
-policy.
+Timeout advertisement, and concurrent multipath policies outside active
+unordered TCP, TLS/TCP and unicast UDP pools.
 
 Group scheduling orders queued Messages at a group flush. For competing
 QUIC stream Sends, Fair Capacity and Weighted Fair Queueing also divide

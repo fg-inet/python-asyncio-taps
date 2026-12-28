@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 from test_listener_views import HOSTS, LO, V4
-from test_pool import service
+from test_pool import LengthPrefixFramer, service
 from test_quic_integration import _wait_until
 
 from pytaps import UnsatisfiableTransportProperties, network_views
@@ -110,12 +110,13 @@ async def test_weighted_bytes_latency_and_cost(loopback, host):
         observe(alpha, 4_000_000, .004)
         observe(beta, 12_000_000, .025)
         peers = {}
-        for index in range(40):
-            await pool.send(bytes([index]) * 100)
+        for batch in range(5):
+            for index in range(8):
+                await pool.send(bytes([8 * batch + index]) * 100)
             await _wait_until(lambda: not pool._send_calls)
-            if index < 2:
-                peer = await accept()
-                peers[peer.remote_endpoint.port] = peer
+        for _ in range(2):
+            peer = await accept()
+            peers[peer.remote_endpoint.port] = peer
         slow, fast = (peers[m.local_endpoint.port] for m in (alpha, beta))
         payloads = [(await peer.receive(timeout=1)).data for peer, n in [(slow, 10), (fast, 30)] for _ in range(n)]
         assert sorted(data[0] for data in payloads) == list(range(40))
@@ -182,3 +183,79 @@ async def test_concurrent_modes_cannot_use_single_quic_association(loopback):
             pre.set_property("multipathPolicy", mode)
             with pytest.raises(UnsatisfiableTransportProperties):
                 await pre.initiate(pool_size=2, timeout=2)
+
+
+@pytest.mark.parametrize("stop", ["abort", "finish"])
+async def test_live_handover_keeps_assigned_work_abortable(loopback, stop):
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    class Gate(LengthPrefixFramer):
+        async def new_sent_message(self, connection, data, context, end_of_message):
+            attempts.append((connection.local_endpoint.interface, data))
+            if data == b"pending":
+                entered.set()
+                await release.wait()
+            return await super().new_sent_message(connection, data, context, end_of_message)
+
+    async with service("tcp") as (pre, accept, stack):
+        configure(pre)
+        update(pre, (V4, V4))
+        pre.framers = [Gate()]
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        a, b = await accept(), await accept()
+        await pool.send(b"one")
+        await pool.send(b"pending")
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (await a.receive(timeout=1)).data == b"one"
+        pool.set_property("multipathPolicy", "Handover")
+        await pool.send(b"primary")
+        assert (await a.receive(timeout=1)).data == b"primary"
+        if stop == "abort":
+            pool.abort()
+        else:
+            release.set()
+            assert (await b.receive(timeout=2)).data == b"pending"
+            await _wait_until(lambda: paths(pool) == {"alpha"})
+            await pool.close()
+        await pool.wait_closed(timeout=2)
+        assert attempts == [("alpha", b"one"), ("beta", b"pending"), ("alpha", b"primary")]
+        assert not pool._send_calls and not pool._pool._reapers
+
+
+@pytest.mark.parametrize("stop", ["close", "abort", "network", "policy"])
+async def test_pending_secondary_open_is_cancelled(loopback, stop):
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Gate(LengthPrefixFramer):
+        async def start(self, connection):
+            if connection.local_endpoint.interface == "beta":
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+    async with service("tls-tcp") as (pre, _, stack):
+        configure(pre)
+        update(pre, (V4, V4), devices=("alpha",))
+        pre.framers = [Gate()]
+        pool = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(pool.close)
+        update(pre, (V4, V4))
+        await asyncio.wait_for(entered.wait(), 2)
+        if stop == "network":
+            update(pre, (V4, V4), network="unrelated")
+        elif stop == "policy":
+            pool.set_property("multipathPolicy", "Handover")
+        elif stop == "abort":
+            pool.abort()
+        else:
+            await pool.close()
+        await asyncio.wait_for(cancelled.wait(), 2)
+        if stop in {"network", "policy"}:
+            assert paths(pool) == {"alpha"} and pool.get_property("poolSize") == 2
+            await pool.close()
+        await pool.wait_closed(timeout=2)
+        assert not pool._pool._joining and not pool._pool._reapers and not pool._pool._repair

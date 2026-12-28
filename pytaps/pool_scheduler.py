@@ -81,9 +81,11 @@ class PoolScheduler:
                 rtt = metrics[key][1]
                 latency = unknown_rtt if rtt is None else rtt
                 return latency + self._cost(key) + 8 * (backlog + size) / rates[key]
-            # Balance byte service, not Message counts. Prefer a shorter
-            # queue when a sender builds more than one Message of backlog.
-            return (max(0, backlog - size) / rates[key], self._service.get(key, 0))
+            # UDP has no transport backpressure: its pending application
+            # bytes were already charged to virtual service at dispatch.
+            # Counting them again biases every short burst toward 50:50.
+            pressure = 0 if best[key].protocol == "udp" else max(0, backlog - size)
+            return (pressure / rates[key], self._service.get(key, 0))
 
         chosen = min(paths, key=score)
         if policy == "Aggregate":

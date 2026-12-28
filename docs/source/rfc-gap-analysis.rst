@@ -155,7 +155,7 @@ Cross-RFC status
        constrain source-address selection. Unsupported explicit security
        parameters fail before racing; UDP receive-checksum selection is
        constrained by address family and provider. Broader
-       policy feeds and concurrent multipath are separate engineering work.
+       policy feeds and native multipath transports are separate engineering work.
    * - RFC 9622
      - ``partial``
      - The core object model and lifecycle now closely follow the final API:
@@ -182,7 +182,7 @@ Cross-RFC status
        DNS views support interface-bound plain DNS, strict DNS over TLS
        and strict DNS over HTTPS on Linux and macOS. Linux also discovers plain and named strict TLS
        resolvers from systemd-resolved and Darwin reads configd's
-       interface-scoped unicast resolver table. Cross-Initiate reuse of pools, concurrent multipath,
+       interface-scoped unicast resolver table. Cross-Initiate reuse of pools, native multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -326,8 +326,8 @@ RFC 9621 audit
        dynamic policy providers can supply current interface addresses, and
        QUIC can validate and hand over a live association to a new local path.
        Hard interface/PvD constraints reject unproven paths, including
-       hostname lookups without an eligible scoped resolver. Concurrent
-       multipath is not implemented.
+       hostname lookups without an eligible scoped resolver. Active unordered
+       TCP, TLS/TCP and UDP pools can use several interfaces concurrently.
    * - Property-driven stack selection
      - ``partial``
      - Candidate filtering and ordering use final RFC names, defaults, and
@@ -391,8 +391,8 @@ RFC 9621 audit
      - QUIC clones support bidirectional and unidirectional streams plus
        association-wide datagrams in one group. QUIC ``Handover`` validates a
        new local path, rolls back failures, and propagates PathChange across
-       the group. Concurrent multipath scheduling and transport-independent
-       adaptation are not implemented.
+       the group. Concurrent path scheduling is available for unordered
+       socket pools, not for individual QUIC associations.
 
 RFC 9622 audit
 --------------
@@ -589,7 +589,7 @@ Properties and groups
        stream delivery despite acknowledged PINGs. Tests also check
        timer ownership across handover and teardown.
        Unsupported requests for RFC 5482 TCP User Timeout advertisement
-       and concurrent multipath policies are rejected
+       and concurrent policies outside supported active pools are rejected
        explicitly without closing an established Connection. UDP receive
        checksum minima are enforced or the candidate is excluded;
        Section 8.1.8 minimum rates guide candidate selection across all
@@ -1088,7 +1088,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        ``tests/test_pool_handover.py`` checks pending work, recovery, VPN
        withdrawal, rate budgets and cleanup. The Linux namespace fixture
        ``tests/interop/linux_quic_handover.sh`` drops and restores a virtual
-       link and checks the peer-observed IPv4 and IPv6 sources. Pools are
+       link and checks the peer-observed IPv4 and IPv6 sources.
+       ``Aggregate`` and ``Interactive`` schedule complete Messages over
+       independent TCP, TLS/TCP or UDP sockets. ``tests/test_pool_multipath.py``
+       checks live switches, byte weighting, path cost, isolation, property
+       rollback, cancellation and shared budgets. ``tests/test_pool_links.py``
+       measures delivery over 4 and 12 Mbit/s links with unequal delays and
+       optional loss. UDP throughput and delay inputs in this test are
+       application observations, not inferred transport feedback. Pools are
        bounded to 16 members, do not span Initiates and cannot recover a
        lost QUIC association or detect silent UDP loss.
    * - Path changes and migration
@@ -1109,7 +1116,7 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        connection ID. This is a hint, not proof of NAT. A deliberate client
        migration rotating the ID is classified separately. Migration remains
        disabled when the Selection Property says so. Other migration-capable
-       transport mappings and concurrent multipath scheduling remain absent.
+       transport mappings and native multipath scheduling remain absent.
    * - TCP
      - ``partial``
      - Establishment, listening, transfer, partial delivery, EOF, and
@@ -1342,7 +1349,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, cross-Initiate pooling and
-   concurrent multipath are separate projects. Missing MPTCP,
+   native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
 
 **Evidence still needed before deployment claims:**
