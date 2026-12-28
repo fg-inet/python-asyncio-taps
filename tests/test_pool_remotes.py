@@ -27,6 +27,28 @@ def refused(host):
     return sock
 
 
+async def collect(primary, secondary, count):
+    """Read the actual split instead of blocking on an assumed next destination."""
+    deliveries = [[], []]
+    readers = {asyncio.create_task(peer.receive()): i for i, peer in enumerate((primary, secondary))}
+    try:
+        async with asyncio.timeout(3):
+            while sum(map(len, deliveries)) < count:
+                ready, _ = await asyncio.wait(readers, return_when=asyncio.FIRST_COMPLETED)
+                for task in ready:
+                    side = readers.pop(task)
+                    deliveries[side].append(bytes(task.result().data))
+                    peer = (primary, secondary)[side]
+                    readers[asyncio.create_task(peer.receive())] = side
+    except TimeoutError:
+        pytest.fail(f"Timed out after deliveries {deliveries!r}")
+    finally:
+        for task in readers:
+            task.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+    return deliveries
+
+
 @HOSTS
 @PROTOCOLS
 async def test_loss_without_remove_remote(host, protocol):
@@ -258,19 +280,25 @@ async def test_concurrent_remotes_and_clones(host, protocol):
             observe(a, 4_000_000, .09)
             observe(b, 12_000_000, .001)
             for i in range(8):
+                # Sent does not mean TLS or the kernel has drained. Aggregate
+                # intentionally favors the less busy path over its rate weight.
+                await _wait_until(lambda: not any(conn._pool._scheduler._backlog(m) for m in (a, b)))
                 await conn.send(bytes([index, i]))
-                # Exercise the capacity weights without stream backpressure.
                 await _wait_until(lambda: not conn._send_calls)
             primary = original[0] if not index else await accept()
             secondary = await backup()
-            data = [bytes((await p.receive(timeout=2)).data) for p in [primary] * 2 + [secondary] * 6]
-            assert sorted(data) == [bytes([index, i]) for i in range(8)]
+            slow, fast = await collect(primary, secondary, 8)
+            assert (len(slow), len(fast)) == (2, 6), (slow, fast)
+            assert sorted(slow + fast) == [bytes([index, i]) for i in range(8)]
             await secondary.send(b"response")
             reply = await conn.receive(timeout=2)
             assert reply.data == b"response" and reply.context.remote_port == remote.port
         pool.set_property("multipathPolicy", "Interactive")
+        # Refresh the latency inputs after the stream ACKs and reply.
+        observe(a, 4_000_000, .4)
+        observe(b, 12_000_000, .001)
         await child.send(b"fast")
-        assert (await secondary.receive(timeout=2)).data == b"fast"
+        assert await collect(primary, secondary, 1) == [[], [b"fast"]]
         pool.remove_remote([remote])
         assert ports(pool) == {pre.remote_endpoint.port}
         assert len(ports(child)) == 2
