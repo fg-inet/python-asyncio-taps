@@ -264,6 +264,27 @@ async def test_two_external_server_keys_and_peer_selection(host, version, pki, p
 
 @pytest.mark.asyncio
 @HOSTS
+@pytest.mark.parametrize("version", ["TLS1.2", "TLS1.3"])
+@SCHEMES
+async def test_external_client_selection_respects_requested_ca(host, version, scheme, pki, provider):
+    server_key = Token(pki[RSA]["server"])
+    server = parameters(host, version, server=True, identities=[server_key.bundle()], roots=[pki[scheme]["root"]])
+    matching = Token(pki[scheme]["client"])
+    other = Token(pki[EC if scheme == RSA else RSA]["client"])
+    async with AsyncExitStack() as stack:
+        listener, port = await listen(stack, server)
+        pre = parameters(host, version, server=False, port=port, identities=[other.bundle()],
+                         roots=[pki[RSA]["root"]])
+        await rejected(stack, pre, listener)
+        pre.security_parameters.add_identity(matching.bundle())
+        _, peer = await exchange(stack, pre, listener)
+        assert observed(peer) == pki[scheme]["client_der"]
+        assert len(matching.calls) == 1
+        assert not other.calls
+
+
+@pytest.mark.asyncio
+@HOSTS
 @STACKS
 async def test_invalid_server_identity_never_authorizes_client_signing(host, version, pki, provider):
     server = parameters(host, version, server=True, identities=[pki[RSA]["server"]], roots=[pki[EC]["root"]])

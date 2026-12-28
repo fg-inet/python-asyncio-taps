@@ -15,6 +15,8 @@ ffi.cdef("""
     typedef int (*decrypt_fn)(void *, void *, const datum *, datum *);
     typedef void (*deinit_fn)(void *, void *);
     typedef int (*info_fn)(void *, unsigned, void *);
+    typedef int (*retrieve_fn)(void *, const datum *, int, const int *, int,
+                               pcert **, unsigned *, void **);
     typedef ssize_t (*pull_fn)(void *, void *, size_t);
     typedef ssize_t (*push_fn)(void *, const void *, size_t);
 
@@ -27,6 +29,8 @@ ffi.cdef("""
     int gnutls_certificate_set_x509_trust_file(void *, const char *, int);
     void gnutls_certificate_set_flags(void *, unsigned);
     int gnutls_certificate_set_key(void *, const char **, int, pcert *, int, void *);
+    void gnutls_certificate_set_retrieve_function2(void *, retrieve_fn);
+    int gnutls_sign_algorithm_get_requested(void *, size_t, int *);
     int gnutls_pcert_import_x509_raw(pcert *, const datum *, int, unsigned);
     void gnutls_pcert_deinit(pcert *);
     int gnutls_privkey_init(void **);

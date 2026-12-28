@@ -98,9 +98,10 @@ def _sign(key, scheme, handle, flags, digest, output):
     return 0
 
 
-def _install(cred, bundle):
+def _install(cred, bundle, *, server):
     chain = public_chain(bundle)
-    handle = ffi.new_handle(SigningKey(chain[0], bundle.signer))
+    signer = SigningKey(chain[0], bundle.signer)
+    handle = ffi.new_handle(signer)
     certs = ffi.new("pcert[]", len(chain))
     key = ffi.new("void **")
     _check(lib.gnutls_privkey_init(key))
@@ -112,14 +113,55 @@ def _install(cred, bundle):
             der, backing = _data([cert.public_bytes(Encoding.DER)])
             _check(lib.gnutls_pcert_import_x509_raw(certs + imported, der, _DER, 0))
             imported += 1
-        _check(lib.gnutls_certificate_set_key(cred, ffi.NULL, 0, certs, len(chain), key[0]))
+        if server:
+            _check(lib.gnutls_certificate_set_key(cred, ffi.NULL, 0, certs, len(chain), key[0]))
     except BaseException:
         for i in range(imported):
             lib.gnutls_pcert_deinit(certs + i)
         lib.gnutls_privkey_deinit(key[0])
         raise
-    # The credentials now own both native objects, but not the Python handle.
-    return handle
+    if server:
+        # Server credentials own both native objects, but not the Python handle.
+        return handle
+
+    # GnuTLS borrows the objects returned by a retrieval callback.
+    def free_chain(array):
+        for i in range(imported):
+            lib.gnutls_pcert_deinit(array + i)
+
+    certs = ffi.gc(certs, free_chain)
+    private = ffi.gc(key[0], lib.gnutls_privkey_deinit)
+    issuers = {cert.issuer.public_bytes() for cert in chain}
+    # ffi.gc does not preserve the length of a variable-size C array.
+    return handle, issuers, certs, imported, private
+
+
+def _client_selector(keys, allowed):
+    # GnuTLS 3.8.12 can omit an RSAE client certificate on a PSS-only
+    # CertificateRequest. Match the actual signature schemes, not just
+    # the provider's inferred PK type. Never force a mismatched issuer.
+    @ffi.callback("retrieve_fn", error=-1)
+    def select(session, names, n_names, pk_types, n_types, output, length, key):
+        issuers = {_bytes(names[i]) for i in range(n_names)}
+        algorithm = ffi.new("int *")
+        requested = set()
+        index = 0
+        while lib.gnutls_sign_algorithm_get_requested(session, index, algorithm) == 0:
+            requested.add(_SIGNATURES.get(algorithm[0]))
+            index += 1
+        if allowed:
+            requested.intersection_update(allowed)
+        for handle, chain_issuers, certs, count, private in keys:
+            if issuers and issuers.isdisjoint(chain_issuers):
+                continue
+            if requested.isdisjoint(ffi.from_handle(handle).schemes):
+                continue
+            output[0], length[0], key[0] = certs, count, private
+            return 0
+        output[0], length[0], key[0] = ffi.NULL, 0, ffi.NULL
+        return 0
+
+    return select
 
 
 def configure(context, params, is_listener, protocols, identities):
@@ -130,10 +172,14 @@ def configure(context, params, is_listener, protocols, identities):
         _check(lib.gnutls_certificate_set_x509_system_trust(cred))
     for path in params.trustedCA or params.pinned_server_certificates:
         _check(lib.gnutls_certificate_set_x509_trust_file(cred, os.fsencode(path), _PEM))
-    # Avoid a synthetic test signature at configuration time. SigningKey
-    # checks every actual handshake signature against the supplied leaf.
-    lib.gnutls_certificate_set_flags(cred, 1)  # GNUTLS_CERTIFICATE_SKIP_KEY_CERT_MATCH
-    handles = [_install(cred, bundle) for bundle in identities]
+    if is_listener:
+        # Avoid a synthetic test signature at configuration time. SigningKey
+        # checks every actual handshake signature against the supplied leaf.
+        lib.gnutls_certificate_set_flags(cred, 1)  # GNUTLS_CERTIFICATE_SKIP_KEY_CERT_MATCH
+    handles = [_install(cred, bundle, server=is_listener) for bundle in identities]
+    if not is_listener:
+        handles = _client_selector(handles, params.signature_algorithms)
+        lib.gnutls_certificate_set_retrieve_function2(cred, handles)
     context._pytaps_external = cred, handles, _priority(params), tuple(protocols)
     context.sslobject_class = ExternalTLSObject
 
