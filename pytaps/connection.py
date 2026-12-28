@@ -1639,7 +1639,7 @@ class Connection:
         if self.remote_endpoint is None and self.remote_endpoints:
             self.remote_endpoint = self.remote_endpoints[0]
         if added and self._pool and self.state is ConnectionState.ESTABLISHED:
-            self._pool.endpoints_changed()
+            self._pool.endpoints_changed(added_remotes=added)
         return list(self.remote_endpoints)
 
     def remove_remote(self, remote_endpoints):
@@ -1760,6 +1760,12 @@ class Connection:
             active = selected is not None and any(matches(ep) for ep in removed)
             if active:
                 self._remote_withdrawn = True
+            if self._pool:
+                # The observed secondary may have acquired a network binding
+                # which was not present on its configured Remote Endpoint.
+                for peer in self._pool.remote_destinations():
+                    if any(remote_matches(ep, peer, self.protocol) for ep in removed):
+                        keys.extend(ep._identifiers() for ep in known if remote_matches(ep, peer, self.protocol))
         known[:] = [ep for ep in known if ep._identifiers() not in keys
                     and not (active and matches(ep))]
         self._recommended_candidates = []

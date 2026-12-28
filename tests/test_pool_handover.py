@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import pytest
 from test_listener_views import HOSTS, KEYS, LO, PROTOCOLS, V4, attach, template
 from test_pool import service
+from test_pool_multipath import PROTOCOLS as SOCKETS, update as update_paths
 from test_quic_integration import _wait_until
 
 import pytaps as taps
@@ -375,6 +376,47 @@ def link_state(up):
         control.settimeout(3)
         control.sendall(b"U" if up else b"D")
         assert control.recv(1) == b"K"
+
+
+@pytest.mark.skipif("PYTAPS_PAIR_tcp_4_0" not in os.environ, reason="requires independent relay addresses")
+@SOCKETS
+@pytest.mark.parametrize("version,addresses", [
+    (4, ("192.0.2.2", "198.51.100.2")), (6, ("2001:db8:1::2", "2001:db8:2::2")),
+])
+async def test_wire_remote_pair(protocol, version, addresses):
+    key = f"PYTAPS_PAIR_{protocol}_{version}"
+    first, second = [], []
+    with (socket.socket(fileno=int(os.environ[key + "_0"])) as a,
+          socket.socket(fileno=int(os.environ[key + "_1"])) as b):
+        primary, port = a.getsockname()[:2]
+        alternate = b.getsockname()[0]
+        pre = template(protocol, server=False, host=primary, port=port)
+        pre.transport_properties.ignore("preserveOrder")
+        if protocol != "udp":
+            pre.add_framer(LengthPrefixFramer())
+        pre.transport_properties.add_pvd_preference("vpn", "require")
+        pre.set_property("multipath", "Active")
+        pre.set_property("multipathPolicy", "Aggregate")
+        update_paths(pre, addresses, devices=("alpha",))
+        async with echo(a, protocol, first), echo(b, protocol, second):
+            pool = await pre.initiate(pool_size=2, timeout=4)
+            try:
+                pool.add_remote([pre.remote_endpoint.clone().with_address(alternate).with_interface("beta")])
+                update_paths(pre, addresses)
+                await _wait_until(lambda: {p["remoteAddress"] for p in pool.get_property("poolPaths")}
+                                  == {primary, alternate})
+                for data in (b"one", b"two"):
+                    await pool.send(data)
+                    assert (await pool.receive(timeout=2)).data == data
+                assert first == [addresses[0]] and second == [addresses[1]]
+                pool.remove_remote([pool.remote_endpoint])
+                assert pool.remote_endpoint.address == alternate
+                await pool.send(b"survivor")
+                assert (await pool.receive(timeout=2)).data == b"survivor"
+                assert first == [addresses[0]] and second == [addresses[1]] * 2
+            finally:
+                await pool.close_group()
+            assert not pool._pool._members and not pool._pool._readers and not pool._pool._reapers
 
 
 @PROTOCOLS

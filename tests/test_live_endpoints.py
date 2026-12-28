@@ -82,14 +82,16 @@ async def test_remote_replacement_preserves_view_and_sibling(host, protocol, pol
             changes.append((old, new, connection))
 
         pool.on_path_change(changed)
+        # Clone before adding a new destination: concurrent policies can
+        # now recruit it immediately on any pool that knows about it.
+        child = await clone_pool(pool, stack)
+        peers = await identify(child, accept, b"sibling")
+        waiting = asyncio.create_task(pool.receive(timeout=4))
+        await _wait_until(lambda: bool(pool._receive_waiters))
         target = other.remote_endpoint.clone()
         pool.add_remote([target.clone().with_network_view("outside"), target, target])
         target.with_port(1)
-        child = await clone_pool(pool, stack)
-        peers = await identify(child, accept, b"sibling")
         old = list(pool._pool._members)
-        waiting = asyncio.create_task(pool.receive(timeout=4))
-        await _wait_until(lambda: bool(pool._receive_waiters))
         pool.remove_remote([pre.remote_endpoint])
         assert all(m._is_terminal() for m in old)
         assert pool.get_property("currentPath") == previous and not changes

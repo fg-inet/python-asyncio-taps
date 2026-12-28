@@ -254,7 +254,7 @@ is never automatically replayed. ``get_property("poolSize")`` reports the
 live count, excluding replacements still opening. PyTAPS clones one survivor
 at a time until the requested size is restored. Each attempt has a ten-second
 timeout. Retries back off from 100 ms to five seconds. A replacement must
-match the original peer, protocol, security configuration and network view.
+use an authorized destination, protocol, security configuration and network view.
 With ``isolateSession``, withdrawing the originating view still stops use
 of that view. By default, loss of the last member fails the Connection.
 Close and Abort cancel pending repairs.
@@ -310,8 +310,8 @@ Automatic pool handover
 ~~~~~~~~~~~~~~~~~~~~~~~
 
 To allow automatic handover, configure the initiating Preconnection before
-opening the pool. The Connection Context must have live interface policy
-with usable local addresses. For example, with the framed client above:
+opening the pool. To discover additional local interfaces, supply live
+interface policy with usable addresses. For example, with the framed client above:
 
 .. code-block:: python
 
@@ -319,15 +319,17 @@ with usable local addresses. For example, with the framed client above:
     preconnection.set_property("multipathPolicy", "Handover")
     conn = await preconnection.initiate(pool_size=2, timeout=5)
 
-If policy withdraws the active path, the same public Connection can move
-to another eligible address or interface. TCP, TLS/TCP and UDP open a new
-socket to the selected peer, then replenish the pool. For these transports
-loss of every member can also trigger a switch. QUIC validates a new path
+If policy withdraws the active path or every member fails, the same public
+Connection can move to another eligible address or interface. TCP, TLS/TCP
+and UDP try other local paths to the current peer, then compatible numeric
+Remote Endpoints supplied by the application. An explicit ``remove_remote``
+skips the withdrawn peer. A successful open becomes the primary and the pool
+replenishes around it. QUIC validates a new path
 on the existing association and keeps its streams; it cannot recover a dead
 association. A healthy path is not preempted when an old interface returns.
 Neither ``Disabled`` (the Initiate default) nor ``Passive`` starts handover.
 
-The destination, protocol, address family, security settings and configured
+The protocol, address family, security settings and configured
 Endpoint constraints remain fixed. A named view must retain its name, PvD,
 network identity and DNS routing permissions. There is no public fallback
 for a withdrawn VPN. Peers that require new DNS-SD discovery or NAT64
@@ -367,12 +369,21 @@ again. Removing the active local source of a pool withdraws the path, not
 just one private socket's ephemeral port. Aggregate and Interactive pools
 can also recruit an added interface without losing the primary.
 
-An active TCP, TLS/TCP or UDP pool can switch to a different Remote Endpoint
-after withdrawal. Supply a unicast IP and port in the same address family,
+Register a second address of the same service as a backup without forcing
+a switch. For example, with an IPv4 primary and the Handover policy above:
+
+.. code-block:: python
+
+    backup = conn.remote_endpoint.clone().with_address("192.0.2.42")
+    conn.add_remote([backup])
+
+Supply a unicast IP and port in the same address family,
 with the same protocol and hostname. TLS keeps the original authentication
 identity. The original interface, VPN, routing and security requirements
 still apply. No new DNS lookup is performed to find a replacement. For UDP,
-opening the socket does not prove that the peer is reachable.
+opening the socket does not prove that the peer is reachable. Silence alone
+does not trigger failover. If the application detects a silent outage, it
+can withdraw the failed Endpoint explicitly.
 
 Cloned pools inherit the choices at Clone. Independent sockets can then
 switch separately. QUIC streams share a validated local path; adding a
@@ -415,19 +426,23 @@ framed Preconnection above:
   scoped observations with ``ConnectionContext.record_performance_observation``.
   Scheduling estimates are not written back as measurements.
 
-The pool prefers distinct eligible interfaces within the same network
-scope, up to ``pool_size``. With only one interface it can use multiple
-sockets there. An eligible new link can replace a redundant socket. A lost
-member does not force healthy paths to close. Switching to ``Handover``
+The pool prefers distinct local/remote paths within the same network scope,
+up to ``pool_size``. Two destinations on one interface can receive traffic
+concurrently. Multiple sockets for the same path do not multiply its
+scheduling weight. New paths must open successfully before replacing a
+redundant idle socket. A lost member does not force healthy paths to close.
+When the primary fails, the pool can promote an already open secondary.
+Switching to ``Handover``
 routes new Sends to the primary while already assigned Sends finish. The
 shared rate windows and the public Connection survive live policy changes.
-``currentPath`` describes the primary; ``poolPaths`` lists live sockets,
-including multiple members on the same interface.
+``currentPath`` describes the primary; ``poolPaths`` lists each live socket's
+``interface``, local ``address`` and ``port``, ``remoteAddress`` and ``remotePort``.
 
 These are local scheduling choices, not bandwidth guarantees. The peer
 must tolerate separate transport connections and unordered Messages.
-PyTAPS does not stripe an individual Message or combine different peers,
-VPNs or address families. A single QUIC association still supports only
+Only supply destinations that can handle the same application's Messages.
+PyTAPS does not stripe an individual Message or combine different VPNs,
+authenticated identities or address families. A single QUIC association still supports only
 ``Handover`` and is not a candidate for either concurrent policy.
 
 Listening for a Connection

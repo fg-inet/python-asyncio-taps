@@ -87,6 +87,18 @@ for family, host, version in [(socket.AF_INET, "203.0.113.1", 4), (socket.AF_INE
         sock.set_inheritable(True)
         sockets.append(sock)
         env.append(f"PYTAPS_{purpose}_{version}={sock.fileno()}")
+    if scenario == "handover":
+        # Two listeners on different relay addresses, on the same port.
+        pair = ("192.0.2.1", "198.51.100.1") if version == 4 else ("2001:db8:1::1", "2001:db8:2::1")
+        for protocol in ("tcp", "tls-tcp", "udp"):
+            port = 0
+            for index, address in enumerate(pair):
+                sock = socket.socket(family, socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM)
+                sock.bind((address, port))
+                port = sock.getsockname()[1]
+                sock.set_inheritable(True)
+                sockets.append(sock)
+                env.append(f"PYTAPS_PAIR_{protocol}_{version}_{index}={sock.fileno()}")
 tests = (["tests/test_quic_handover.py", "tests/test_pool_handover.py"]
          if scenario == "handover" else ["tests/test_pool_links.py", "-s"])
 os.execvp("nsenter", ["nsenter", "--net=/run/netns/clients", "--", "setpriv",

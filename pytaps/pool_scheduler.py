@@ -1,8 +1,13 @@
-"""Local, per-Message scheduling for unordered, multi-interface pools."""
+"""Per-Message scheduling for unordered pools of local and remote paths."""
 
 from collections import defaultdict
 
 from .tcp_metrics import read_delivery_counters
+
+
+def path_key(local, remote):
+    # Private sockets can have different ephemeral ports on the same path.
+    return local.interface, local.address, local._attachment, remote.address, remote.port
 
 
 class PoolScheduler:
@@ -13,7 +18,7 @@ class PoolScheduler:
 
     def remove(self, member):
         self._pending.pop(member, None)
-        self._service.pop(member.local_endpoint.interface, None)
+        self._service.pop(path_key(member.local_endpoint, member.remote_endpoint), None)
 
     def reset(self):
         self._service.clear()
@@ -60,11 +65,11 @@ class PoolScheduler:
     def choose(self, live, size, policy):
         paths = defaultdict(list)
         for member in live:
-            paths[member.local_endpoint.interface].append(member)
+            paths[path_key(member.local_endpoint, member.remote_endpoint)].append(member)
         if len(paths) == 1:
             return live[0]
 
-        # Weight an interface once even if it has several private sockets.
+        # Weight a path once even if it has several private sockets.
         queued = {member: self._backlog(member) for member in live}
         best = {key: min(group, key=queued.get) for key, group in paths.items()}
         metrics = {key: self._metrics(member) for key, member in best.items()}
@@ -80,7 +85,7 @@ class PoolScheduler:
             if policy == "Interactive":
                 rtt = metrics[key][1]
                 latency = unknown_rtt if rtt is None else rtt
-                return latency + self._cost(key) + 8 * (backlog + size) / rates[key]
+                return latency + self._cost(best[key].local_endpoint.interface) + 8 * (backlog + size) / rates[key]
             # UDP has no transport backpressure: its pending application
             # bytes were already charged to virtual service at dispatch.
             # Counting them again biases every short burst toward 50:50.

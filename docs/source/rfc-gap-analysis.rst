@@ -1109,8 +1109,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        checks both pools across link loss and a shared QUIC migration.
        It also checks peer-observed source changes on explicit Local
        Endpoint withdrawal with both links still available. Active socket
-       pools can replace a withdrawn peer with a compatible numeric
-       Endpoint. QUIC retains the authenticated association and supports
+       pools can replace a withdrawn or failed peer with a compatible numeric
+       Endpoint. ``tests/test_pool_remotes.py`` checks automatic failover,
+       refusal and recovery, concurrent remote scheduling on one interface,
+       promotion, cloned pools, VPN isolation, interrupted Sends, rate
+       windows and teardown. The Linux relay fixture checks two distinct
+       destination addresses on the same port for each family. UDP socket
+       loss is signaled locally, not inferred from missing replies.
+       QUIC retains the authenticated association and supports
        only local handover, not arbitrary remote redirection.
        Pools are bounded to 16 members each, do not span Initiates and cannot recover a
        lost QUIC association or detect silent UDP loss.
