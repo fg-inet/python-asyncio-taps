@@ -311,11 +311,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                     owner.abort(ConnectionError("Active Endpoint withdrawn"))
                     return
                 if owner.protocol == "quic" and not owner._remote_withdrawn and not self.concurrent:
-                    # The socket is shared. Pause sibling pools as well;
-                    # the migration lock permits only one validation.
+                    # A clone can now have an independent Remote Endpoint.
+                    # Pause only siblings using the socket being migrated.
+                    moving = {m.quic_association for m in self._live if self._primary(m)}
                     for sibling in owner.grouped_connections():
                         other = sibling._pool
-                        if other and other is not self and other._live and other._handover is None:
+                        if (other and other is not self and other._handover is None
+                                and any(m.quic_association in moving for m in other._live)):
                             sibling._local_changes = deepcopy(owner._local_changes)
                             other._start_handover()
         self.policy_changed()

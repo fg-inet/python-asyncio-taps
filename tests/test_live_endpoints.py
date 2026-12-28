@@ -171,7 +171,7 @@ async def test_explicit_local_handover_with_both_links_up(host, protocol):
 
 
 @HOSTS
-@SOCKETS
+@PROTOCOLS
 @pytest.mark.parametrize("mode", ["Aggregate", "Interactive"])
 @pytest.mark.usefixtures("loopback")
 async def test_concurrent_remove_readd_and_repair(host, protocol, mode):
@@ -202,6 +202,33 @@ async def test_concurrent_remove_readd_and_repair(host, protocol, mode):
         pool.remove_local([b])
         await pool.wait_closed(timeout=2)
         assert not pool._pool._members and not pool._pool._repair
+
+
+@HOSTS
+@pytest.mark.usefixtures("loopback")
+async def test_quic_local_handover_does_not_move_a_clone_on_another_peer(host):
+    async with (service("quic", host) as (pre, accept, stack),
+                service("quic", host) as (other, backup, _)):
+        configure(pre, "Handover")
+        update(pre, (host, host))
+        pool = await open_pool(pre, stack)
+        child = await clone_pool(pool, stack)
+        peers = await identify(child, accept, b"sibling")
+        old = child._pool._members[0].quic_association
+        writers = [m.transports[0].writer for m in pool._pool._live]
+        pool.add_remote([other.remote_endpoint])
+        pool.remove_remote([pre.remote_endpoint])
+        await _wait_until(lambda: pool.remote_endpoint.port == other.remote_endpoint.port and
+                          pool.get_property("poolSize") == 2)
+        await identify(pool, backup, b"backup")
+        assert all(w.is_closing() for w in writers)
+        pool.remove_local([local(host, "alpha")])
+        await _wait_until(lambda: paths(pool) == {"beta"})
+        assert paths(child) == {"alpha"} and child._pool._handover is None
+        assert not old.path_validation_successes
+        await child.send(b"original")
+        assert (await peers[0].receive(timeout=2)).data == b"original"
+        await pool.close_group()
 
 
 @HOSTS
@@ -292,7 +319,7 @@ async def test_unused_local_port_and_unknown_removals_do_not_disrupt_delivery(ho
 
 
 @HOSTS
-@SOCKETS
+@PROTOCOLS
 @pytest.mark.usefixtures("loopback")
 async def test_withdraw_auto_discovered_secondary_without_prior_add(host, protocol):
     async with service(protocol, host) as (pre, _, stack):

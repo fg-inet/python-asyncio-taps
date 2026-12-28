@@ -5396,6 +5396,15 @@ class QuicTransport(FramedStreamTransport):
         )
         if hasattr(stream_adapter, "_closing"):
             stream_adapter._closing = True
+        # Newer aioquic tracks send closure with a Future instead. Our
+        # low-level RESET_STREAM preserves the TAPS error code but bypasses
+        # the adapter. Do not let StreamWriter.__del__ send a second FIN.
+        closed = getattr(stream_adapter, "_closed", None)
+        discard = getattr(stream_adapter, "_discard_if_finished", None)
+        if isinstance(closed, asyncio.Future) and not closed.done() and callable(discard):
+            stream_adapter._eof = True
+            closed.set_result(None)
+            discard()
 
     def _signal_stream_shutdown(
         self,
