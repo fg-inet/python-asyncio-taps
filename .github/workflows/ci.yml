@@ -296,57 +296,22 @@ jobs:
           set -o pipefail
           sh tests/interop/tcp_throughput.sh "$(command -v python)" | tee "$RUNNER_TEMP/throughput.log"
 
-      # The TCP measurements alone can exhaust a step's annotation budget.
-      - name: Report TCP measurements
+      # Per-measurement notices can exhaust the job's annotation budget
+      # before pytest gets to report a failure. Keep the evidence together.
+      - name: Report shaped-link measurements and throughput controls
         if: always() && matrix.python-version == '3.14'
         shell: bash
         run: |
           log="$RUNNER_TEMP/throughput.log"
           if [[ -f "$log" ]]; then
-            sed -n -e 's/^TCP send: /::notice title=TCP sender qualification::/p' \
-                   -e 's/^TCP receive: /::notice title=TCP receiver goodput::/p' "$log"
-          fi
-
-      - name: Report minimum-rate races
-        if: always() && matrix.python-version == '3.14'
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/throughput.log"
-          if [[ -f "$log" ]]; then
-            sed -n 's/^Minimum rate: /::notice title=Minimum rate selection::/p' "$log"
-          fi
-
-      - name: Report QUIC measurements and throughput controls
-        if: always() && matrix.python-version == '3.14'
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/throughput.log"
-          if [[ -f "$log" ]]; then
-            sed -n -e 's/^QUIC receive: /::notice title=QUIC receiver goodput::/p' \
-                   -e 's/^FAILED tests\//::error title=Throughput regression::tests\//p' \
+            {
+              printf '### Shaped-link measurements\n\n~~~text\n'
+              sed -n -E '/^(TCP send|TCP receive|Minimum rate|QUIC receive|Mixed QUIC|UDP receive|Control): /p' "$log"
+              printf '~~~\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+            sed -n -e 's/^FAILED tests\//::error title=Throughput regression::tests\//p' \
                    -e 's/^E  *\(.*\)/::warning title=Throughput assertion::\1/p' \
-                   -e 's|^\(tests/test_group_bandwidth.py:[0-9][0-9]*:.*\)|::warning title=Throughput failure location::\1|p' \
-                   -e 's/^Control: /::notice title=Kernel control::/p' "$log"
-          fi
-
-      - name: Report mixed QUIC scheduling
-        if: always() && matrix.python-version == '3.14'
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/throughput.log"
-          if [[ -f "$log" ]]; then
-            sed -n -e 's/^Mixed QUIC: /::notice title=Mixed QUIC::/p' \
-                   -e 's/^Control: mixed loss filter deltas: /::notice title=Mixed QUIC drops::/p' "$log"
-          fi
-
-      - name: Report unicast UDP measurements
-        if: always() && matrix.python-version == '3.14'
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/throughput.log"
-          if [[ -f "$log" ]]; then
-            sed -n -e 's/^UDP receive: /::notice title=UDP receiver goodput::/p' \
-                   -e 's/^Control: udp loss filter deltas: /::notice title=UDP kernel drop counters::/p' "$log"
+                   -e 's|^\(tests/test_group_bandwidth.py:[0-9][0-9]*:.*\)|::warning title=Throughput failure location::\1|p' "$log"
           fi
 
       - name: Test
@@ -354,11 +319,14 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          timeout 10m python -m pytest -v -W error | tee "$RUNNER_TEMP/pytest.log" || status=$?
+          timeout 10m python -m pytest -v -W error 2>&1 | tee "$RUNNER_TEMP/pytest.log" || status=$?
           if [[ "$status" == 124 ]]; then
             tail -5 "$RUNNER_TEMP/pytest.log" | tr '\n' '|' | sed 's/^/::error title=Test timeout::/'
           fi
-          sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
+          if [[ "$status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
+            sed -n -E 's/^E +/::warning title=pytest assertion::/p' "$RUNNER_TEMP/pytest.log" | sed -n '1,5p'
+          fi
           exit "$status"
 
       - name: Verify dual-stack DSCP, UDP DF, TCP/TLS keep-alive and TCP/TLS and QUIC at MTU 1500 and 1280
