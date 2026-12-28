@@ -1,7 +1,9 @@
 """Incremental RFC 8305 resolution with live TCP, TLS and QUIC peers."""
 import asyncio
+import errno
 import socket
 import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import dns.asyncresolver
 import dns.message
@@ -57,6 +59,50 @@ def server(host, protocol, port=0, kind=None):
     if protocol == "tcp":
         return tcp_peer(host, port=port)
     return peer(host, protocol, [alpn(protocol, kind)], port=port)
+
+
+@asynccontextmanager
+async def paired_servers(protocol, first=V6, second=V4):
+    # Port zero only selects a free port for one address family. Release
+    # both listeners before retrying; never retry the test body itself.
+    for attempt in range(8):
+        async with AsyncExitStack() as stack:
+            port, left = await stack.enter_async_context(server(first, protocol))
+            try:
+                _, right = await stack.enter_async_context(server(second, protocol, port))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE and attempt < 7:
+                    continue
+                raise
+            yield port, left, right
+            return
+
+
+async def test_paired_servers_release_first_listener_on_ipv4_collision(monkeypatch):
+    original = server
+    attempts, closed = [], []
+
+    @asynccontextmanager
+    async def collide_once(host, protocol, port=0):
+        if host == V4 and len(attempts) == 1:
+            with socket.socket() as busy:
+                busy.bind((V4, port))
+                busy.listen()
+                async with original(host, protocol, port) as endpoint:
+                    yield endpoint
+            return
+        async with original(host, protocol, port) as endpoint:
+            if host == V6:
+                assert closed == attempts
+                attempts.append(endpoint[0])
+            yield endpoint
+        if host == V6:
+            closed.append(endpoint[0])
+
+    monkeypatch.setattr(sys.modules[__name__], "server", collide_once)
+    async with paired_servers("tls-tcp") as (port, _, _):
+        assert len(attempts) >= 2 and port == attempts[-1]
+    assert closed == attempts
 
 
 def attach(pre, ns, network="tunnel"):
@@ -144,8 +190,7 @@ async def test_live_rejection_releases_waiting_sibling(monkeypatch, protocol):
             if connection.remote_endpoint.address == V6:
                 raise ConnectionRefusedError("rejected IPv6 peer during setup")
 
-    async with (authority(factory=DelayedDNS) as ns, server(V6, protocol) as (port, _),
-                server(V4, protocol, port) as (_, received)):
+    async with authority(factory=DelayedDNS) as ns, paired_servers(protocol) as (port, _, received):
         monkeypatch.setattr(taps.Connection, "_candidate_racing_delay", lambda *_: 30)
         pre = client(protocol, port, ns)
         pre.add_framer(RejectFirst())
@@ -352,8 +397,8 @@ async def test_late_family_joins_live_attempt_and_reaps_loser(protocol, first, s
             if connection.remote_endpoint.address == first:
                 stopped.set()
 
-    async with (authority(factory=DelayedDNS) as ns, server(first, protocol) as (port, loser),
-                server(second, protocol, port) as (_, received)):
+    async with (authority(factory=DelayedDNS) as ns,
+                paired_servers(protocol, first, second) as (port, loser, received)):
         ns.delay = ORIGIN, "A" if second == V4 else "AAAA"
         pre = client(protocol, port, ns)
         pre.add_framer(Gate())

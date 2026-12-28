@@ -8,7 +8,7 @@ import dns.message
 import dns.nameserver
 import pytest
 from test_dns_tls import NAME, ORIGIN, V4, V6, encrypted_authority, vpn
-from test_happy_eyeballs import PROTOCOLS, check_winner, client, server
+from test_happy_eyeballs import PROTOCOLS, check_winner, client, paired_servers
 from test_scoped_dns import HOST, LO, attachment, authority, leaves, local, template
 
 import pytaps as taps
@@ -225,8 +225,7 @@ async def test_large_answer_and_late_family_share_one_attempt_slot(monkeypatch, 
                 await reject.wait()
                 raise ConnectionRefusedError("release the IPv6 slot")
 
-    async with (encrypted_authority(alpn=alpn) as ns, server(V6, protocol) as (port, _),
-                server(V4, protocol, port) as (_, received)):
+    async with encrypted_authority(alpn=alpn) as ns, paired_servers(protocol) as (port, _, received):
         ns.records[ORIGIN, "AAAA"] = 60, [f"::{i+1:x}" for i in range(100)]
         ns.hold = ORIGIN, "A"
         ns.release = asyncio.Event()
