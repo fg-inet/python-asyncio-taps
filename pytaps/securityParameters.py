@@ -6,6 +6,7 @@ import ssl
 from functools import cache
 
 from . import handshake_policy, tls_psk
+from .certificates import CertificateBundle, bundles
 from .utility import setup_logger
 
 logger = setup_logger(__name__, "magenta")
@@ -93,7 +94,7 @@ class SecurityParameters:
         if mode not in {"required", "disabled", "opportunistic"}:
             raise ValueError(f"Unknown security mode: {mode}")
         self._mode = mode
-        self.identity = None
+        self._identities = ()
         self.trustedCA = []
         self.allowed_security_protocols = []
         self.pinned_server_certificates = []
@@ -157,7 +158,10 @@ class SecurityParameters:
                 and (self.cipher_suites is None or self.quic_cipher_names())
                 and (not restricted or handshake_policy.quic_policy(*self.algorithm_policy) is not None)):
             protocols.add("quic")
+        if self._identities:
+            protocols = {protocol for protocol in protocols if self.bundles_for(protocol)}
         if (self.mode == "opportunistic" and not versions and self.cipher_suites is None and not restricted
+                and not (self._identities or self.public_key)
                 and not self.require_peer_authentication and not self.pinned_server_certificates
                 and self.trust_verification_callback is None):
             protocols.update(("tcp", "udp"))
@@ -170,18 +174,36 @@ class SecurityParameters:
             ("privateKeyCallbackHandle", self.private_key_callback_handle is not None),
         ) if supplied]
 
-    def add_identity(self, identity):
-        """ Adds a local identity with which to
-            prove ones identity to a remote.
+    @property
+    def identity(self):
+        paths = tuple(bundle.certificate for bundle in self._identities)
+        return paths[0] if len(paths) == 1 else paths or None
 
-        Args:
-            identity (string, required): Identity to be added.
-        """
-        if isinstance(identity, list):
-            self.identity = identity[0]
-        else:
-            self.identity = identity
-        logger.info("Our certificate: " + str(self.identity))
+    @identity.setter
+    def identity(self, value):
+        self._identities = () if value is None else bundles(value)
+
+    def add_identity(self, identity):
+        """Append one or more combined PEM paths or CertificateBundle objects."""
+        self._identities += bundles(identity)
+        return self
+
+    def set_identities(self, identities):
+        """Replace the entire identity set for subsequent establishment actions."""
+        self.identity = identities
+        return self
+
+    def bundles_for(self, protocol):
+        if not self._identities:
+            return (CertificateBundle(self.public_key, self.private_key),) if self.public_key else ()
+        if self.private_key is not None:
+            if len(self._identities) != 1 or self._identities[0].private_key is not None:
+                raise ValueError("Specify a separate private key on each certificate bundle")
+            bundle, = self._identities
+            if protocol not in bundle.protocols:
+                return ()
+            return (CertificateBundle(bundle.certificate, self.private_key, bundle.protocols),)
+        return tuple(bundle for bundle in self._identities if protocol in bundle.protocols)
 
     def add_trust_ca(self, cert):
         """ Adds a certificate to be trusted.
@@ -480,6 +502,10 @@ class SecurityParameters:
         return {
             "mode": self.mode,
             "identity": self.identity,
+            "certificateBundles": [
+                {"certificate": bundle.certificate, "protocols": bundle.protocols}
+                for bundle in self._identities
+            ],
             "trustedCAs": list(self.trustedCA),
             "allowedSecurityProtocols": list(self.allowed_security_protocols),
             "pinnedServerCertificate": list(self.pinned_server_certificates),

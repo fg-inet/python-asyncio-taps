@@ -1,3 +1,4 @@
+from .certificates import CertificateBundle as CertificateBundle
 from .connection import Connection as Connection
 from .connection import PartialSendError as PartialSendError
 from .connection_context import ConnectionContext as ConnectionContext
@@ -45,6 +46,7 @@ from .pvd import ProvisioningDomainPolicyProvider as ProvisioningDomainPolicyPro
 from .router_advertisement import RouterAdvertisementPolicyProvider as RouterAdvertisementPolicyProvider
 
 __all__ = [
+    "CertificateBundle",
     "InterfaceType",
     "PvDType",
     "Connection",

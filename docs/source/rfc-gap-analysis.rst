@@ -275,6 +275,15 @@ Latest correctness fixes
    policies, generic algorithm lists and external signer handles fail
    closed. See `RFC 9622 Section 6.3.7 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.7>`__
    and `RFC 9623 Section 5.3 <https://www.rfc-editor.org/rfc/rfc9623.html#section-5.3>`__.
+7. **Certificate bundles and trust anchors.** TLS/TCP and QUIC select
+   compatible RSA and ECDSA chains per handshake. QUIC loads all configured
+   anchors, not just the first file. ``tests/test_certificate_bundles.py``
+   inspects peer certificates over IPv4 and IPv6 with TLS 1.2, TLS 1.3 and
+   QUIC. It tests concurrent selection, mutual authentication, client
+   rejection, encrypted keys, rotation at unchanged paths, resumption and
+   live association isolation. Multiple chains for the same key type on
+   one transport are not supported. See
+   `RFC 9622 Section 6.3.2 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.2>`__.
 
 Previously fixed findings
 -------------------------
@@ -349,7 +358,8 @@ RFC 9621 audit
        verify the requested peer identity, and certificate pins are checked
        separately from PKI trust in live local tests. Security modes and
        version, group, signature and ciphersuite restrictions constrain
-       candidate eligibility. External PSKs require TLS/TCP with PSK
+       candidate eligibility. Both transports support multiple CA files
+       and mutual certificate authentication. External PSKs require TLS/TCP with PSK
        callbacks. External signing remains unsupported.
    * - Peer independence from TAPS
      - ``verified``
@@ -777,6 +787,12 @@ Security and transport-specific behavior
        Explicit version allowlists survive session isolation. TLS/TCP and
        QUIC honor supported group, signature and ciphersuite restrictions
        without plaintext fallback or reuse across different policies.
+   * - Local certificate bundles and trust anchors
+     - ``verified``
+     - PEM chains with inline or separate keys can be scoped to either
+       transport. Peer signature offers select between RSA and ECDSA on
+       both clients and listeners. Changing a secondary CA or rotating
+       a listener chain prevents reuse under the old policy.
    * - Certificate pinning
      - ``verified``
      - Certificate pins are checked as exact leaf-certificate matches,
@@ -786,7 +802,8 @@ Security and transport-specific behavior
    * - Security callbacks and advanced parameters
      - ``partial``
      - A synchronous trust callback receives peer certificate data and can
-       veto client establishment for TLS and QUIC. The TLS identity callback
+       veto establishment on clients and mutually authenticated listeners
+       for TLS and QUIC. The identity callback
        can unlock an encrypted local key. This is not a general private-key
        signing callback. External-signer handles and the
        legacy untyped algorithm list are not wired into the handshakes.
@@ -1268,7 +1285,8 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
        mapping, mixed stream directions, per-peer grouping, RFC 9221
-       datagrams, TLS identity verification, certificate pinning, and
+       datagrams, TLS identity verification, certificate pinning, multiple
+       trust anchors, initial-handshake client authentication, and
        deterministic member and association lifecycle. Stream-credit waits,
        bounded write buffering, DATAGRAM bounds, concurrent peer isolation,
        reset/error ordering, bidirectional half-close, session resumption, and
@@ -1399,8 +1417,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.
-2. **Advanced security and implementation breadth.** Multiple local
-   certificate bundles, external signers and QUIC external PSKs need
+2. **Advanced security and implementation breadth.** External signers
+   and QUIC external PSKs need
    provider-backed handshake tests before enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,

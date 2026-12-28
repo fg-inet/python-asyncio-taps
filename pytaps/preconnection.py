@@ -6,6 +6,7 @@ from dataclasses import replace
 from xml.etree.ElementTree import fromstring
 
 from . import network_views
+from .certificates import check_tls_slots
 from .connection import Connection
 from .connection_context import ConnectionContext
 from .endpoint import LocalEndpoint, RemoteEndpoint
@@ -255,20 +256,14 @@ class Preconnection:
             versions = tcp_versions(self.security_parameters)
         # RFC 9622 Section 6.3.8: a protected local identity needs a private key
         # operation, which is where the identity challenge callback is invoked.
-        identity_challenge = self.security_parameters.identity_challenge_callback
-        if not restricted and self.security_parameters.identity:
-            logger.info("Identity: " + str(self.security_parameters.identity))
-            security_context.load_cert_chain(
-                self.security_parameters.identity,
-                password=identity_challenge,
-            )
-        elif not restricted and self.security_parameters.public_key:
-            logger.info("Public key certificate: " + str(self.security_parameters.public_key))
-            security_context.load_cert_chain(
-                self.security_parameters.public_key,
-                keyfile=self.security_parameters.private_key,
-                password=identity_challenge,
-            )
+        identities = self.security_parameters.bundles_for("tls-tcp")
+        check_tls_slots(identities)
+        if not restricted:
+            for identity in identities:
+                security_context.load_cert_chain(
+                    identity.certificate, keyfile=identity.private_key,
+                    password=self.security_parameters.identity_challenge_callback,
+                )
         trust_anchors = list(self.security_parameters.trustedCA)
         if not trust_anchors and self.security_parameters.pinned_server_certificates:
             trust_anchors = list(self.security_parameters.pinned_server_certificates)
@@ -291,6 +286,8 @@ class Preconnection:
                 and self.security_parameters.trustedCA
             ):
                 security_context.verify_mode = ssl.CERT_REQUIRED
+                security_context.options |= ssl.OP_NO_TICKET
+                security_context.num_tickets = 0
             else:
                 security_context.verify_mode = ssl.CERT_NONE
         elif self.security_parameters.require_peer_authentication:
@@ -315,7 +312,7 @@ class Preconnection:
         )
         if restricted:
             from .tls_policy import configure
-            configure(security_context, self.security_parameters, is_listener, alpn_protocols)
+            configure(security_context, self.security_parameters, is_listener, alpn_protocols, identities)
         return security_context
 
     def from_yang(self, frmat, text):
@@ -483,6 +480,10 @@ class Preconnection:
         backend = transport_impl.aioquic_serve if listener else transport_impl.aioquic_connect
         security = self.security_parameters
         available = security.eligible_protocols(quic_available=backend is not None)
+        if "quic" in available:
+            from .quic_certificates import supported
+            if not supported(security, is_client=not listener):
+                available.discard("quic")
         if self.framers and self.transport_properties.get("zeroRttMsg") is PreferenceLevel.REQUIRE:
             # A TCP Framer may need to exchange control data before the first Send.
             available.discard("tcp")

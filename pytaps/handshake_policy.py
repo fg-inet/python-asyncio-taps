@@ -56,10 +56,10 @@ def quic_policy(groups, signatures):
     return selected, signing
 
 
-def configure_quic(quic, policy):
+def configure_quic(quic, policy, *, certificates=False):
     """Install restrictions on this association before either hello is processed."""
     initialize = quic._initialize
-    groups, signatures = policy
+    groups, signatures = policy or ((), ())
 
     def initialize_tls(*args, **kwargs):
         initialize(*args, **kwargs)
@@ -77,6 +77,9 @@ def configure_quic(quic, policy):
                 return [scheme for scheme in signatures if scheme in usable]
 
             context._signature_algorithms_for_private_key = allowed_for_key
+        if certificates:
+            from .quic_certificates import install
+            install(context, quic.configuration)
 
     quic._initialize = initialize_tls
 

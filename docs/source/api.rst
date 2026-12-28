@@ -128,11 +128,40 @@ before the next Initiate or Listen. Existing Connections and Listeners
 retain their original configuration; restart the Listener to change what
 it accepts. ``set_pre_shared_key(None)`` explicitly clears the requirement.
 
-To specify a Certificate Authority to trust or to set a certificate as the local identity, set SecurityParameters as follows::
+For **certificate authentication**, supply a PEM chain (leaf first, then
+intermediates) and its key. A combined PEM path also works. This Listener
+can present either an RSA or an ECDSA identity and requires the client to
+authenticate under either configured CA::
 
-	security = taps.SecurityParameters()
-	security.add_trust_ca(args.trust_ca)
-	security.add_identity(args.local_identity)
+    security = taps.SecurityParameters()
+    security.add_identity(taps.CertificateBundle("rsa-chain.pem", "rsa.key"))
+    security.add_identity("ecdsa-chain-and-key.pem")
+    security.add_trust_ca("client-ca-a.pem")
+    security.add_trust_ca("client-ca-b.pem")
+
+On a client, use ``add_trust_ca()`` for the server's issuers and supply
+local identities only when needed. On an authenticated Listener, omit the
+CA files for server-only authentication. TLS/TCP and QUIC use all supplied
+CA files. A synchronous trust callback can veto an otherwise valid peer.
+
+``add_identity()`` appends one bundle or a list. Install the ``tls-policy``
+extra for multiple TLS/TCP identities and ``quic`` for QUIC. The handshake
+selects a compatible key type using the peer's signature algorithms and
+local policy. Supply at most one chain per key type per transport. This is
+not hostname-based routing. To use different identities by transport::
+
+    security.set_identities([
+        taps.CertificateBundle("tcp.pem", protocols=("tls-tcp",)),
+        taps.CertificateBundle("quic.pem", protocols=("quic",)),
+    ])
+
+For rotation, replace the bundles on ``pre.security_parameters`` before
+the next Initiate or Listen. Restart an existing Listener to load new
+files. Established Connections retain their authenticated identities.
+Changing trust anchors or Listener certificates prevents reuse of previous
+sessions. Client identities require fresh handshakes, not resumed sessions
+or cross-Initiate QUIC association reuse. QUIC client authentication takes
+place in the initial handshake, without 0-RTT.
 
 For plain UDP, opt out of transport security and use the datagram profile::
 

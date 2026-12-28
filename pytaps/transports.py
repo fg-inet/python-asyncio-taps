@@ -4,6 +4,7 @@ import ipaddress
 import math
 import socket
 import ssl
+from hashlib import sha256
 import struct
 import sys
 import time
@@ -266,34 +267,6 @@ def _require_aioquic():
         raise ImportError("QUIC support requires the optional 'aioquic' package.")
 
 
-def _load_quic_identity(configuration, certificate, private_key=None):
-    configuration.load_cert_chain(
-        certificate,
-        keyfile=private_key,
-    )
-    if configuration.private_key is not None:
-        return
-
-    # aioquic's convenience loader expects certificates before an inline key.
-    # Parse combined PEM files directly so TLS/TCP and QUIC accept either order.
-    from cryptography.hazmat.primitives.serialization import (
-        load_pem_private_key,
-    )
-    from cryptography.x509 import load_pem_x509_certificates
-
-    with open(certificate, "rb") as identity_file:
-        identity_data = identity_file.read()
-    certificates = load_pem_x509_certificates(identity_data)
-    if not certificates:
-        raise ValueError("The QUIC identity does not contain a certificate")
-    configuration.certificate = certificates[0]
-    configuration.certificate_chain = certificates[1:]
-    configuration.private_key = load_pem_private_key(
-        identity_data,
-        password=None,
-    )
-
-
 def _build_quic_configuration(owner, *, is_client):
     _require_aioquic()
     security_parameters = getattr(owner, "security_parameters", None)
@@ -324,23 +297,8 @@ def _build_quic_configuration(owner, *, is_client):
                 CipherSuite[name.removeprefix("TLS_")]
                 for name in security_parameters.quic_cipher_names()
             ]
-        if security_parameters.identity:
-            _load_quic_identity(
-                configuration,
-                security_parameters.identity,
-                security_parameters.private_key,
-            )
-        elif security_parameters.public_key:
-            _load_quic_identity(
-                configuration,
-                security_parameters.public_key,
-                security_parameters.private_key,
-            )
-        trust_anchors = list(security_parameters.trustedCA)
-        if not trust_anchors and security_parameters.pinned_server_certificates:
-            trust_anchors = list(security_parameters.pinned_server_certificates)
-        if trust_anchors:
-            configuration.load_verify_locations(cafile=trust_anchors[0])
+        from .quic_certificates import configure
+        configure(configuration, security_parameters, is_client)
         configuration.server_name = (
             security_parameters.server_name
             or getattr(getattr(owner, "remote_endpoint", None), "host_name", None)
@@ -382,11 +340,14 @@ class PytapsQuicProtocol(
     QuicConnectionProtocol if QuicConnectionProtocol is not None else object
 ):
     def __init__(self, quic, *, association):
-        policy = getattr(getattr(quic, "configuration", None), "_pytaps_algorithm_policy", None)
-        if policy is not None:
+        config = getattr(quic, "configuration", None)
+        policy = getattr(config, "_pytaps_algorithm_policy", None)
+        certificates = (len(getattr(config, "_pytaps_identities", ())) > 1
+                        or getattr(config, "_pytaps_client_trust", None) is not None)
+        if policy is not None or certificates:
             from .handshake_policy import configure_quic
 
-            configure_quic(quic, policy)
+            configure_quic(quic, policy, certificates=certificates)
         super().__init__(quic, stream_handler=self._handle_stream)
         self.datagram_delivery = DatagramDelivery(quic)
         self.mixed_scheduler = MixedScheduler(quic, association)
@@ -1581,6 +1542,7 @@ class QuicAssociationManager:
             tuple(params.alpn_protocols or ()),
             params.mode,
             trust,
+            sha256(getattr(configuration, "cadata", None) or b"").digest(),
             frozenset(params.get_pinned_server_certificate_digests()),
             tuple(map(str, params.trustedCA)),
             tuple(map(str, params.security_algorithms)),
@@ -2437,10 +2399,11 @@ class QuicAssociationManager:
             return protocol
 
         capacity, lifetime = self._session_cache_settings(listener)
-        ticket_scope = local_endpoint._attachment
+        from .quic_certificates import ticket_scope as certificate_scope
         params = listener.security_parameters
-        if params and any(params.algorithm_policy):
-            ticket_scope = (ticket_scope, params.algorithm_policy, params.cipher_suites)
+        ticket_scope = (local_endpoint._attachment, certificate_scope(configuration),
+                        params.algorithm_policy, params.cipher_suites, tuple(configuration.alpn_protocols))
+        mutual = configuration._pytaps_client_trust is not None
 
         def store_session_ticket(ticket):
             listener.connection_context.cache_quic_server_session_ticket(
@@ -2458,8 +2421,8 @@ class QuicAssociationManager:
         options = dict(
             configuration=configuration,
             create_protocol=create_protocol,
-            session_ticket_fetcher=fetch_session_ticket,
-            session_ticket_handler=store_session_ticket,
+            session_ticket_fetcher=None if mutual else fetch_session_ticket,
+            session_ticket_handler=None if mutual else store_session_ticket,
             stream_handler=None,
         )
         if local_endpoint._attachment:

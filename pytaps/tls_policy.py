@@ -6,11 +6,11 @@ calls belong to the same pyOpenSSL binding, never to CPython's libssl.
 import ipaddress
 import ssl
 from functools import lru_cache
-from pathlib import Path
 
-from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
+from cryptography.hazmat.primitives.serialization import Encoding
 from OpenSSL import SSL
 
+from .certificates import load_key
 from .handshake_policy import tls12_cipher
 
 
@@ -45,22 +45,14 @@ def available(groups, signatures):
 
 def _load_identity(ctx, identity, params):
     try:
-        ctx.use_certificate_chain_file(identity)
-        pem = Path(params.private_key or identity).read_bytes()
-        try:
-            key = load_pem_private_key(pem, password=None)
-        except TypeError:
-            if not params.identity_challenge_callback:
-                raise
-            password = params.identity_challenge_callback()
-            key = load_pem_private_key(pem, password=password.encode() if isinstance(password, str) else password)
-        ctx.use_privatekey(key)
+        ctx.use_certificate_chain_file(identity.certificate)
+        ctx.use_privatekey(load_key(identity, params.identity_challenge_callback))
         ctx.check_privatekey()
     except (SSL.Error, TypeError, ValueError) as error:
         raise ssl.SSLError("Could not load TLS identity") from error
 
 
-def configure(context, params, is_listener, protocols):
+def configure(context, params, is_listener, protocols, identities):
     ctx = SSL.Context(SSL.TLS_SERVER_METHOD if is_listener else SSL.TLS_CLIENT_METHOD)
     ctx.set_min_proto_version(int(context.minimum_version))
     ctx.set_max_proto_version(int(context.maximum_version))
@@ -79,10 +71,11 @@ def configure(context, params, is_listener, protocols):
         mode = SSL.VERIFY_PEER
         if is_listener:
             mode |= SSL.VERIFY_FAIL_IF_NO_PEER_CERT
+            ctx.set_options(SSL.OP_NO_TICKET)
+            ctx.set_session_cache_mode(SSL.SESS_CACHE_OFF)
     ctx.set_verify(mode, None)
 
-    identity = params.identity or params.public_key
-    if identity:
+    for identity in identities:
         _load_identity(ctx, identity, params)
     if protocols:
         names = [name.encode("ascii") for name in protocols]
@@ -227,5 +220,10 @@ class PolicyTLSObject:
         return {"notAfter": cert.not_valid_after_utc.strftime("%b %d %H:%M:%S %Y GMT")}
 
     def get_unverified_chain(self):
-        return [cert.public_bytes(Encoding.DER)
-                for cert in self.conn.get_peer_cert_chain(as_cryptography=True) or ()]
+        # OpenSSL omits the leaf on the server side.
+        chain = [cert.public_bytes(Encoding.DER)
+                 for cert in self.conn.get_peer_cert_chain(as_cryptography=True) or ()]
+        leaf = self.getpeercert(binary_form=True)
+        if leaf and chain[:1] != [leaf]:
+            chain.insert(0, leaf)
+        return chain

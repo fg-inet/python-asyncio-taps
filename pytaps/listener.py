@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import socket
+import ssl
 from collections import deque
 
 try:
@@ -2028,12 +2029,21 @@ class StreamHandler(asyncio.Protocol):
     def connection_made(self, transport):
         # asyncio creates the protocol before the TLS handshake. If it
         # fails, there may be no connection_lost to detach a TAPS group.
-        if self.protocol_name == "tls-tcp" and self.listener.security_parameters.pre_shared_key is not None:
-            from .tls_psk import authenticated
+        if self.protocol_name == "tls-tcp":
+            params = self.listener.security_parameters
+            if params.pre_shared_key is not None:
+                from .tls_psk import authenticated
 
-            if not authenticated(transport.get_extra_info("ssl_object"), self.listener.security_parameters):
-                transport.abort()
-                return
+                if not authenticated(transport.get_extra_info("ssl_object"), params):
+                    transport.abort()
+                    return
+            elif params.require_peer_authentication and params.trustedCA and params.trust_verification_callback:
+                try:
+                    chain = transport_impl._presented_tls_certificate_chain(transport.get_extra_info("ssl_object"))
+                    params.run_trust_verification(chain)
+                except (ssl.SSLError, ValueError, TypeError):
+                    transport.abort()
+                    return
         self.connection = self.listener._new_connection()
         if self.local_endpoint is not None:
             self.connection.local_endpoint = self.local_endpoint.clone()
@@ -2077,10 +2087,12 @@ class StreamHandler(asyncio.Protocol):
         self.connection.loop.create_task(transport._close_raw())
 
     def eof_received(self):
-        return self.connection.transports[0].eof_received()
+        if self.connection is not None:
+            return self.connection.transports[0].eof_received()
 
     def data_received(self, data):
-        self.connection.transports[0].data_received(data)
+        if self.connection is not None:
+            self.connection.transports[0].data_received(data)
 
     def pause_writing(self):
         self.connection.transports[0].pause_writing()

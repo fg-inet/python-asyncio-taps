@@ -82,8 +82,9 @@ setup(
         ],
         "quic": [
             "aioquic>=1.3.0",
+            "cryptography>=43",
         ],
-        "tls-policy": ["pyOpenSSL>=25.3.0"],
+        "tls-policy": ["pyOpenSSL>=25.3.0", "cryptography>=43"],
         "system-policy": [
             "pyobjc-framework-Network>=12.2.1; sys_platform == 'darwin'",
             "pyobjc-framework-SystemConfiguration>=12.2.1; sys_platform == 'darwin'",
