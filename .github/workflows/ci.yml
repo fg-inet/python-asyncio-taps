@@ -386,11 +386,13 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          timeout 10m python -u -m pytest -v --timeout=90 -W error 2>&1 | tee "$RUNNER_TEMP/pytest.log" || status=$?
-          if [[ "$status" == 124 ]]; then
-            awk '/^tests\// { test=$1 } END { print "::error title=Test timeout::" test }' "$RUNNER_TEMP/pytest.log"
-          fi
+          # A passing Linux run already took 9m55s before the PSK matrix.
+          # Bound individual tests independently of the growing suite.
+          timeout 15m python -u -m pytest -v --timeout=90 -W error 2>&1 | tee "$RUNNER_TEMP/pytest.log" || status=$?
           if [[ "$status" != 0 ]]; then
+            # A timeout can leave the verbose test name without a newline.
+            printf '\n'
+            awk '/^tests\// { test=$1 } END { print "::error title=Last pytest case::" test }' "$RUNNER_TEMP/pytest.log"
             sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"
             sed -n -E 's/^E +/::warning title=pytest assertion::/p' "$RUNNER_TEMP/pytest.log" | sed -n '1,5p'
           fi
