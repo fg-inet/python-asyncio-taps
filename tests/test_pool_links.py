@@ -130,7 +130,7 @@ async def check_shared_limits(pool, probes, addresses):
 
 
 async def interrupt_quic_send(pool, child, deliveries):
-    """Cut the low-latency association after an acknowledged frame prefix."""
+    """Cut the selected association after an acknowledged frame prefix."""
     completions = []
 
     async def failed(context, error, connection):
@@ -139,19 +139,35 @@ async def interrupt_quic_send(pool, child, deliveries):
     async def sent(context, connection):
         completions.append((context.message_id, "sent"))
 
-    alpha = next(m for m in pool._pool._live if m.local_endpoint.interface == "alpha")
-    lost = alpha.quic_association
-    sid = alpha.transports[0].stream_id
-    stream = lost.protocol._quic._streams[sid]
-    offset = stream.sender._buffer_stop
-    lost.stream_write_buffer_high_water = 16
-    stream.max_stream_data_remote = offset + 8
+    # Interactive uses live measurements, so don't assume it will pick
+    # alpha after a bulk transfer. Gate both low-volume clone streams,
+    # not the bulk streams which may still receive MAX_STREAM_DATA.
+    gates = {}
+    for member in pool._pool._live:
+        assoc = member.quic_association
+        stream = assoc.protocol._quic._streams[member.transports[0].stream_id]
+        offset = stream.sender._buffer_stop
+        gates[assoc] = stream, offset, stream.max_stream_data_remote, assoc.stream_write_buffer_high_water
+        assoc.stream_write_buffer_high_water = 16
+        stream.max_stream_data_remote = offset + 8
+    assert len(gates) == 2
     before = len(deliveries)
     pool.on_send_error(failed)
     pool.on_sent(sent)
-    interrupted = await pool.send(b"interrupted" * 100, taps.MessageContext(safely_replayable=True))
-    await _wait_until(lambda: stream.sender._buffer_start == offset + 8 and stream.sender._buffer_stop == offset + 24)
-    await lost.abort_association("lost after prefix")
+    try:
+        interrupted = await pool.send(b"interrupted" * 100, taps.MessageContext(safely_replayable=True))
+        await _wait_until(lambda: any(s.sender._buffer_stop > start for s, start, _, _ in gates.values()))
+        lost, = [a for a, (s, start, _, _) in gates.items() if s.sender._buffer_stop > start]
+        stream, offset, _, _ = gates[lost]
+        await _wait_until(lambda: stream.sender._buffer_start >= offset + 8
+                          and stream.sender._buffer_stop >= offset + 24)
+        assert stream.sender._buffer_start == offset + 8
+        assert stream.sender._buffer_stop == offset + 24
+        await lost.abort_association("lost after prefix")
+    finally:
+        for assoc, (stream, _, limit, high_water) in gates.items():
+            stream.max_stream_data_remote = limit
+            assoc.stream_write_buffer_high_water = high_water
     await _wait_until(lambda: bool(completions))
     assert completions == [(interrupted, 24)]
     fresh = await pool.send(b"probe-after-loss")
@@ -328,7 +344,7 @@ async def test_two_links(protocol, version, addresses, caplog):
                     child.set_property("multipathPolicy", "Interactive")
                     assert pool.get_property("multipathPolicy") == "Interactive"
                     if protocol == "quic":
-                        await interrupt_quic_send(pool, child, deliveries)
+                        await interrupt_quic_send(child, pool, deliveries)
                     # The link stays up and the IP is unchanged. Withdrawing
                     # the VPN identity alone must stop traffic on beta.
                     update(pre, addresses, network="unrelated")
