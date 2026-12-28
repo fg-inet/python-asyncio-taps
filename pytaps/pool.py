@@ -216,6 +216,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         owner = self.connection
         owner._record_event("pool_member_lost", remaining=self.size, error=str(error))
         if self._handover is not None:
+            if owner.protocol == "quic" and not self._live:
+                owner.abort(ConnectionError(f"QUIC association lost during pool handover: {error}"))
             return
         if not self._live:
             if not self._start_handover():

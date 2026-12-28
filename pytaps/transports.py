@@ -1442,7 +1442,12 @@ class QuicAssociationManager:
                     saved_mtu = reset_path_mtu(quic)
                     self._wake_transport_waiters()
                 if hasattr(network_path, "validation_deadline"):
+                    # aioquic keys paths by peer, so both local sockets share
+                    # this path. Let our bounded wait restore the old socket
+                    # before aioquic abandons the association's only path.
                     network_path.validation_deadline = None
+                    if saved_network_state["is_validated"] and timeout is not None:
+                        network_path.validation_deadline = self.loop.time() + timeout + 1
                 network_path.is_validated = False
                 network_path.local_challenge_sent = False
                 migration_receive_floor = max(

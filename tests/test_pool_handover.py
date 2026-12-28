@@ -212,25 +212,45 @@ async def test_quic_vpn_withdrawn_during_validation_does_not_commit(monkeypatch)
         assert sum(e["name"] == "sent" for e in pool.get_event_history()) == 2
 
 
+async def test_quic_association_lost_during_handover_fails_held_send():
+    async with service("quic") as (pre, accept, stack):
+        configure(pre, V4)
+        pool, _ = await connected(pre, accept, stack)
+        association = pool._pool._members[0].quic_association
+        policy(pre, V4, available=False)
+        await _wait_until(lambda: pool._pool._handover is not None)
+        await pool.send(b"never")
+        await association.abort_association("peer gone")
+        await pool.wait_closed(timeout=2)
+        assert "QUIC association lost" in pool.get_property("lastError")
+        assert sum(e["name"] == "send_error" for e in pool.get_event_history()) == 1
+        assert not pool._pool._handover and not pool._pool._members
+        assert not pool._send_calls and not association._client_transports
+
+
 @HOSTS
 async def test_quic_validation_timeout_retries_without_another_policy_event(host, monkeypatch):
     async with service("quic", host) as (pre, accept, stack):
         configure(pre, host)
         pool, peers = await connected(pre, accept, stack)
         association = pool._pool._members[0].quic_association
-        validate = association._await_migration_validation
-        pool._pool.PATH_TIMEOUT = .25
+        receive = association.migration_datagram_received
+        pool._pool.PATH_TIMEOUT = 1
+        dropped = []
 
-        async def stall(timeout):
-            monkeypatch.setattr(association, "_await_migration_validation", validate)
-            await asyncio.Event().wait()
+        def drop_first_path(token, data, addr):
+            if not association.path_validation_failures:
+                dropped.append(token)
+                return
+            receive(token, data, addr)
 
-        monkeypatch.setattr(association, "_await_migration_validation", stall)
+        monkeypatch.setattr(association, "migration_datagram_received", drop_first_path)
         policy(pre, host, available=False)
         await _wait_until(lambda: pool._pool._handover is not None)
         await pool.send(b"once")
         policy(pre, host)
-        assert (await peers[0].receive(timeout=2)).data == b"once"
+        assert (await peers[0].receive(timeout=3)).data == b"once"
+        assert len(set(dropped)) == 1
         assert association.path_validation_failures == association.path_validation_successes == 1
         assert len(association._client_transports) == 1
         assert pool.connection_group.path_change_count == 1
