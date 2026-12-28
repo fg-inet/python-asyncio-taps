@@ -26,7 +26,8 @@ async def test_last_endpoint_aborts_only_its_pool(host, protocol, side):
         await identify(child, accept, b"child")
         members = list(child._pool._members)
         waiting = asyncio.create_task(child.receive(timeout=2))
-        await asyncio.sleep(0)
+        # On Python 3.11 wait_for schedules the Receive in a separate task.
+        await _wait_until(lambda: bool(child._receive_waiters))
         current = getattr(child, side + "_endpoint")
         assert not getattr(child, "remove_" + side)([current.clone(), current])
         assert child._is_terminal()
@@ -88,6 +89,7 @@ async def test_remote_replacement_preserves_view_and_sibling(host, protocol, pol
         peers = await identify(child, accept, b"sibling")
         old = list(pool._pool._members)
         waiting = asyncio.create_task(pool.receive(timeout=4))
+        await _wait_until(lambda: bool(pool._receive_waiters))
         pool.remove_remote([pre.remote_endpoint])
         assert all(m._is_terminal() for m in old)
         assert pool.get_property("currentPath") == previous and not changes
