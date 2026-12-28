@@ -1,6 +1,7 @@
 """Receiver evidence on two independent, shaped routes to the same IP."""
 
 import asyncio
+import logging
 import os
 import socket
 import ssl
@@ -88,9 +89,12 @@ async def check_shared_limits(pool, probes, addresses):
 @pytest.mark.parametrize("version,addresses", [
     (4, ("192.0.2.2", "198.51.100.2")), (6, ("2001:db8:1::2", "2001:db8:2::2")),
 ])
-async def test_two_links(protocol, version, addresses):
+async def test_two_links(protocol, version, addresses, caplog):
     # Alpha has lower latency; beta has three times its capacity and, in
     # the loss scenario, a deterministic drop on every 67th ingress packet.
+    # The CI runner streams stderr synchronously. Two INFO writes per
+    # packet can block the same event loop that drains the peer socket.
+    caplog.set_level(logging.WARNING, logger="pytaps.transports")
     now = asyncio.get_running_loop().time
     probes, deliveries = [], []
     udp = protocol == "udp"
@@ -104,6 +108,8 @@ async def test_two_links(protocol, version, addresses):
         return False
 
     with socket.socket(fileno=int(os.environ[f"PYTAPS_POOL_{protocol}_{version}"])) as sock:
+        if udp:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
         target, port = sock.getsockname()[:2]
         pre = template(protocol, server=False, host=target, port=port)
         pre.transport_properties.ignore("preserveOrder")
@@ -150,19 +156,25 @@ async def test_two_links(protocol, version, addresses):
                             address, (target, port), protocol, network_id=member._performance_network_id(),
                             send_throughput_bps=rate)
                     deliveries.clear()
-                start = now()
+                next_batch = start = now()
+                max_lag = 0
                 async with asyncio.timeout(16):
                     for seq in range(count):
                         if udp:
-                            # Bound the offered load; UDP cannot backpressure
-                            # the sender based on remote delivery.
+                            # Offer 16 Mbit/s, but do not dump a backlog into
+                            # the shapers after a scheduling pause. Allow one
+                            # batch of catch-up for normal timer jitter.
                             if seq % 8 == 0:
-                                await asyncio.sleep(max(0, start + seq * size * 8 / 16_000_000 - now()))
+                                await asyncio.sleep(max(0, next_batch - now()))
+                                tick = now()
+                                max_lag = max(max_lag, tick - next_batch)
+                                next_batch = max(tick, next_batch + 8 * size * 8 / 16_000_000)
                         else:
                             while (seq - len(deliveries)) * size >= 320 * 1024:
                                 await asyncio.sleep(.002)
                         await pool.send(seq.to_bytes(4, "big") + bytes(size - 4))
                     if udp:
+                        await _wait_until(lambda: not pool._send_calls)
                         await asyncio.sleep(.8)
                     else:
                         while len(deliveries) < count:
@@ -170,7 +182,8 @@ async def test_two_links(protocol, version, addresses):
                 totals = Counter(x[1] for x in deliveries)
                 goodput = len(deliveries) * size * 8 / (deliveries[-1][0] - start) / 1e6
                 print(f"Pool wire: IPv{version} {protocol} {SCENARIO} {goodput:.2f} Mbit/s, "
-                      f"delivered={dict(totals)}, interactive={probes[-4:]}", flush=True)
+                      f"delivered={dict(totals)}, interactive={probes[-4:]}, "
+                      f"max batch lag={max_lag * 1000:.1f} ms", flush=True)
                 assert set(totals) == set(addresses)
                 assert all(n == size and 0 <= seq < count for _, _, seq, n in deliveries)
                 assert len({x[2] for x in deliveries}) == len(deliveries)
