@@ -256,16 +256,33 @@ async def test_two_links(protocol, version, addresses, caplog):
                 assert paths(pool) == {"alpha", "beta"}
                 # Time independent echo probes. UDP has no kernel RTT; use
                 # application measurements, never infer delay from a Send.
-                for i in range(2):
+                # The relay's drop counter spans protocols, so the first
+                # beta probe can itself be packet 67. Allow one more turn
+                # on each path only for a drop confirmed by the receiver.
+                lossy_udp = udp and SCENARIO == "loss"
+                dropped = False
+                for i in range(4 if lossy_udp else 2):
                     msg = b"probe" + bytes([i])
+                    before = len(probes)
                     start = now()
                     await pool.send(msg)
-                    assert (await pool.receive(timeout=3)).data == msg
+                    try:
+                        echo = await pool.receive(timeout=3)
+                    except asyncio.TimeoutError:
+                        if not lossy_udp or dropped or len(probes) != before:
+                            raise
+                        dropped = True
+                        continue
+                    assert echo.data == msg
                     if udp:
                         member = next(m for m in pool._pool._members if m.local_endpoint.address == probes[-1])
                         member.connection_context.record_performance_observation(
                             probes[-1], (target, port), protocol, network_id=member._performance_network_id(),
                             rtt=now() - start)
+                    if set(probes) == set(addresses):
+                        break
+                    if i == 1 and not dropped:
+                        break
                 assert set(probes) == set(addresses)
                 pool.set_property("multipathPolicy", "Interactive")
                 for _ in range(4):
