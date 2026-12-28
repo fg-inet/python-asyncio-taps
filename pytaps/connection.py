@@ -1746,6 +1746,8 @@ class Connection:
         Only an explicitly requested local port is a bind constraint.
         A multicast receiver clone gets its own queue for future datagrams
         from the same publisher, without a second join or Listener event.
+        A pooled clone has independent private members and delivery queues,
+        but shares the public group's rate windows and entangled settings.
 
         On QUIC, a Clone normally creates another stream on the same
         association. ``_pytaps.quicStreamType`` can select a bidirectional or
@@ -1755,26 +1757,23 @@ class Connection:
         Connection per association because DATAGRAM frames have no stream or
         application-flow identifier.
         """
-        if self._pool is not None:
-            raise NotImplementedError("Clone is not supported on a pooled Connection")
         template = self._originating_preconnection.clone()
-        template.local_endpoints = [
-            self.local_endpoint.clone()
-        ] if self.local_endpoint else []
+        # A pool pins each private open separately. Keep its original
+        # Endpoint constraints for future path discovery and handover.
+        if self._pool is None:
+            template.local_endpoints = [self.local_endpoint.clone()] if self.local_endpoint else []
+            template.remote_endpoints = [self.remote_endpoint.clone()] if self.remote_endpoint else []
         multicast_receiver = self.protocol == "udp" and self.local_endpoint is not None and self.local_endpoint.is_multicast
         socket_clone = self.protocol in {"tcp", "tls-tcp"} or (
             self.protocol == "udp" and not multicast_receiver and self.remote_endpoint is not None
         )
-        quic_clone = self.protocol == "quic" and self.quic_association is not None
-        if template.local_endpoints and socket_clone:
+        quic_clone = self.protocol == "quic" and (self.quic_association is not None or self._pool is not None)
+        if self._pool is None and template.local_endpoints and socket_clone:
             # The selected ephemeral port is an observation, not a bind
             # constraint. This also applies to an ephemeral Listener.
             if not any(ep.effective_port(self.protocol) == self.local_endpoint.port
                        for ep in self._originating_preconnection.local_endpoints):
                 template.local_endpoints[0].with_port(0)
-        template.remote_endpoints = [
-            self.remote_endpoint.clone()
-        ] if self.remote_endpoint else []
         template.transport_properties = self.transport_properties.clone()
         template.message_properties = deepcopy(self.message_properties)
         if framer is not None:
@@ -1807,10 +1806,21 @@ class Connection:
         template._reuse_isolated_context = True
         cloned_connection = None
         try:
-            if (socket_clone or self.protocol == "quic") and (
+            if (socket_clone or self.protocol == "quic" or self._pool is not None) and (
                 self.state is not ConnectionState.ESTABLISHED or self._close_requested
             ):
                 raise ConnectionError(f"{self.protocol} connection is not open")
+            if self._pool is not None:
+                self._pool.validate(template, self._pool.target)
+                cloned_connection = Connection(template)
+                cloned_connection.protocol = self.protocol
+                self.connection_group.add_connection(cloned_connection)
+                cloned_connection._pending_clone_properties = shared_overrides
+                self._pool.start_clone(cloned_connection, framer)
+                if quic_clone:
+                    await cloned_connection.race_task
+                    await cloned_connection.wait_ready()
+                return cloned_connection
             if socket_clone:
                 template.remote_endpoint.with_protocol(self.protocol)
                 template._rendezvous_mode = False

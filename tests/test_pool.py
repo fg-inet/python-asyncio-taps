@@ -332,8 +332,11 @@ async def test_live_pool_settings_and_limits(protocol):
             assert pool.get_property("propertyEffects")[name] == "applied:pool-window"
             pool.default_property(name)
             assert pool.get_property(name) == "Unlimited"
-        with pytest.raises(NotImplementedError, match="Clone"):
-            await pool.clone()
+        clone = await pool.clone()
+        stack.push_async_callback(clone.close)
+        await clone.wait_ready(timeout=4)
+        assert clone.get_property("poolSize") == 3
+        assert clone.grouped_connections() == [pool, clone]
 
 
 @PROTOCOLS

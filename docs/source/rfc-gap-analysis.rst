@@ -1095,8 +1095,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        rollback, cancellation and shared budgets. ``tests/test_pool_links.py``
        measures delivery over 4 and 12 Mbit/s links with unequal delays and
        optional loss. UDP throughput and delay inputs in this test are
-       application observations, not inferred transport feedback. Pools are
-       bounded to 16 members, do not span Initiates and cannot recover a
+       application observations, not inferred transport feedback.
+       ``tests/test_pool_clone.py`` checks RFC 9622 Section 7.4 across
+       IPv4 and IPv6. Public clones own independent queues and private
+       sockets or QUIC streams but share rate windows, policy and the
+       public Connection Group. Tests cover partial setup, rollback,
+       cancellation, recovery and last-owner cleanup. The Linux fixture
+       checks both pools across link loss and a shared QUIC migration.
+       Pools are bounded to 16 members each, do not span Initiates and cannot recover a
        lost QUIC association or detect silent UDP loss.
    * - Path changes and migration
      - ``partial``

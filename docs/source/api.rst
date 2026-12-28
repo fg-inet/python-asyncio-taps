@@ -267,8 +267,44 @@ delivered to the application, not buffered replies. Replacing a member or
 changing a finite cap preserves recent charges. To remove a cap use
 ``conn.default_property("maxSendRate")`` or its receive counterpart.
 
-This mode does not support ordered Messages, partial Sends, Clone, multicast,
+This mode does not support ordered Messages, partial Sends, multicast,
 Rendezvous or QUIC DATAGRAMs.
+
+Cloning a pool
+~~~~~~~~~~~~~~
+
+``Clone`` creates a second public Connection with the same target pool
+size. Only the public Connections appear in ``grouped_connections()``.
+They have separate Message queues, so a Receive on one cannot consume
+a reply belonging to the other.
+
+.. code-block:: python
+
+    parent = await preconnection.initiate(pool_size=2, timeout=5)
+    try:
+        child = await parent.clone(connection_properties={"connPriority": 10})
+        await child.wait_ready(timeout=5)
+        await parent.send(b"request:1")
+        await child.send(b"request:2")
+        print((await child.receive(timeout=5)).data)
+        print((await parent.receive(timeout=5)).data)
+    finally:
+        await parent.close_group()
+
+TCP, TLS/TCP and UDP open fresh sockets to the selected peer. QUIC opens
+additional bidirectional streams on the same association, not another
+handshake. A QUIC path change is validated once for all the pools. The
+optional ``framer`` argument replaces the cloned pool's Framer stack.
+
+Message defaults and ``connPriority`` are copied but can then change
+independently. Other Connection Properties, including ``multipathPolicy``,
+are entangled. Clone overrides apply only after all private members open
+successfully. Unlike non-pooled clones, cloned pools share one rolling
+allowance per direction across the group. Cloning, replacing a member or
+closing the parent does not grant another second's worth of bytes.
+
+Close or Abort on one pool leaves its siblings running. Use ``close_group()``
+or ``abort_group()`` to stop them all, including pending opens.
 
 Automatic pool handover
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -1926,7 +1962,7 @@ handing payload to the transport. For example,
 ``connection.set_property("maxSendRate", 8192)`` admits at most 1024
 application bytes in any rolling second, including batched Sends. This is
 an upper bound, not a smooth pacing or delivery-time guarantee. Protocol headers,
-encryption overhead, and retransmissions are not application bytes. Clones share
+encryption overhead, and retransmissions are not application bytes. Non-pooled clones share
 the setting, but each Connection has its own allowance. Changing the cap
 affects pending writes; ``Unlimited`` removes the rate wait, not socket
 backpressure. A positive cap below 8 bit/s cannot admit even one byte
@@ -2065,7 +2101,7 @@ data: this is not a cap on packets arriving at the socket. Use
 Receive that requests a larger minimum or the entire Message can return
 more than one second's allowance at once, after assembling it across
 windows. Timing out or cancelling a Receive does not discard or double-charge its prefix.
-Clones share the configured rate, not a common byte allowance.
+Non-pooled clones share the configured rate, not a common byte allowance.
 
 On an established UDP or QUIC DATAGRAM Connection, use the same MessageContext
 for each part of a datagram. The receiver of this example gets one datagram

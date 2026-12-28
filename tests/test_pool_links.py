@@ -183,27 +183,39 @@ async def test_two_links(protocol, version, addresses):
                 if SCENARIO == "clear":
                     assert goodput > 12
                     await check_shared_limits(pool, probes, addresses)
+                    child = await pool.clone()
+                    await child.wait_ready(timeout=5)
+                    assert paths(child) == {"alpha", "beta"}
+                    for msg in (b"probe-child-1", b"probe-child-2"):
+                        await child.send(msg)
+                        assert (await child.receive(timeout=2)).data == msg
+                    assert set(probes[-2:]) == set(addresses)
+                    child.set_property("multipathPolicy", "Interactive")
+                    assert pool.get_property("multipathPolicy") == "Interactive"
                     # The link stays up and the IP is unchanged. Withdrawing
                     # the VPN identity alone must stop traffic on beta.
                     update(pre, addresses, network="unrelated")
-                    await _wait_until(lambda: paths(pool) == {"alpha"} and pool.get_property("poolSize") == 2)
-                    for _ in range(2):
-                        await pool.send(b"probe-private")
-                        assert (await pool.receive(timeout=2)).data == b"probe-private"
+                    await _wait_until(lambda: all(paths(p) == {"alpha"} and p.get_property("poolSize") == 2
+                                                  for p in (pool, child)))
+                    for p in (pool, child):
+                        await p.send(b"probe-private")
+                        assert (await p.receive(timeout=2)).data == b"probe-private"
                     assert probes[-2:] == [addresses[0], addresses[0]]
                     update(pre, addresses)
-                    await _wait_until(lambda: paths(pool) == {"alpha", "beta"})
+                    await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in (pool, child)))
                     link_state(False)
                     update(pre, addresses, devices=("beta",))
-                    await _wait_until(lambda: paths(pool) == {"beta"})
-                    await pool.send(b"probe-survivor")
-                    assert (await pool.receive(timeout=3)).data == b"probe-survivor"
-                    assert probes[-1] == addresses[1]
+                    await _wait_until(lambda: all(paths(p) == {"beta"} for p in (pool, child)))
+                    await pool.send(b"probe-parent")
+                    await child.send(b"probe-child")
+                    assert (await child.receive(timeout=3)).data == b"probe-child"
+                    assert (await pool.receive(timeout=3)).data == b"probe-parent"
+                    assert probes[-2:] == [addresses[1], addresses[1]]
                     link_state(True)
                     update(pre, addresses)
-                    await _wait_until(lambda: paths(pool) == {"alpha", "beta"})
+                    await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in (pool, child)))
             finally:
                 if SCENARIO == "clear":
                     link_state(True)
-                await pool.close()
+                await pool.close_group()
             assert not pool._pool._readers and not pool._pool._reapers and not pool._pool._members

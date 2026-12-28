@@ -56,6 +56,36 @@ def loopback(monkeypatch):
 
 @HOSTS
 @PROTOCOLS
+async def test_cloned_pools_reconcile_live_group_policy(loopback, host, protocol):
+    async with service(protocol, host) as (pre, _, stack):
+        configure(pre, "Handover")
+        pre.set_property("isolateSession", True)
+        update(pre, (host, host))
+        parent = await pre.initiate(pool_size=2, timeout=4)
+        stack.push_async_callback(parent.close)
+        parent.set_property("connPriority", 50)
+        child = await parent.clone(connection_properties={"multipathPolicy": "Aggregate", "connPriority": 9})
+        stack.push_async_callback(child.close)
+        await child.wait_ready(timeout=4)
+        pools = (parent, child)
+        assert parent.get_property("multipathPolicy") == "Aggregate"
+        await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in pools))
+        parent.set_property("multipathPolicy", "Interactive")
+        assert child.get_property("propertyEffects")["multipathPolicy"] == "enforced-interactive"
+        update(pre, (host, host), network="unrelated")
+        await _wait_until(lambda: all(paths(p) == {"alpha"} and p.get_property("poolSize") == 2 for p in pools))
+        update(pre, (host, host))
+        await _wait_until(lambda: all(paths(p) == {"alpha", "beta"} for p in pools))
+        assert all(m.get_property("connPriority") == 9 for m in child._pool._members)
+        assert all(m.get_property("connPriority") == 50 for m in parent._pool._members)
+        child.default_property("multipathPolicy")
+        await _wait_until(lambda: all(paths(p) == {"alpha"} and p.get_property("poolSize") == 2 for p in pools))
+        await parent.close_group()
+        assert not pre.connection_context._policy_dependents
+
+
+@HOSTS
+@PROTOCOLS
 async def test_live_pool_policies_loss_recovery_and_vpn(loopback, host, protocol):
     async with service(protocol, host) as (pre, accept, stack):
         configure(pre)

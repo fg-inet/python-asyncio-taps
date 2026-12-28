@@ -55,6 +55,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._joining = None
         self._reapers = set()
         self._handover = None
+        self._migration_lock = asyncio.Lock()
         self._path_update = asyncio.Event()
         self._scheduler = PoolScheduler(connection)
         self._held = {}
@@ -95,12 +96,30 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         template.ready = template.initiate_error = template.establishment_error = None
         return template
 
-    async def open(self):
+    def start_clone(self, connection, framer):
+        pool = PooledTransport(connection, self.target, self._policy_context or self.connection.connection_context)
+        # Do not reset rolling charges or give a new pool extra bandwidth.
+        pool._send_window = self._send_window
+        pool._recv_window = self._recv_window
+        pool._migration_lock = self._migration_lock
+        connection.race_task = self.loop.create_task(pool.open(parent=self, framer=framer))
+
+    async def _clone_primary(self, framer, priority):
+        self.check_policy()
+        if self._stopping or self._handover is not None or not self._live:
+            raise ConnectionError("No available primary path to clone")
+        primary = next(member for member in self._live if self._primary(member))
+        return await primary.clone(framer=framer, connection_properties={"connPriority": priority})
+
+    async def open(self, *, parent=None, framer=None):
         owner = self.connection
         try:
             if self._policy_context is not None:
                 self._policy_context._policy_dependents.add(owner)
-            first = await self._template().initiate()
+            if parent is None:
+                first = await self._template().initiate()
+            else:
+                first = await parent._clone_primary(framer, owner.transport_properties.get("connPriority"))
             self._members.append(first)
             await first.wait_ready()
             owner.protocol = first.protocol
@@ -130,15 +149,15 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
                                                preserveOrder=False, preserveMsgBoundaries=True)
             if self.handover_enabled:
                 owner._protocol_capabilities["multipath"] = True
-            # Properties can change between Initiate and Ready.
-            rate = owner.transport_properties.get("maxSendRate")
+            # A property change during establishment may have reached
+            # another path group before these sockets were ready.
             for member in self._members:
-                if member.transport_properties.get("maxSendRate") != rate:
-                    member.connection_group.set_property("maxSendRate", rate)
-            self._send_window.configure(rate)
+                self._sync_properties(member)
+            self._send_window.configure(owner.transport_properties.get("maxSendRate"))
             self._configure_receive_rate()
             for member in self._members:
                 self._admit(member)
+            self._commit_clone_properties()
             self._update_effects()
             owner._mark_ready()
             self._schedule_repair()
@@ -209,7 +228,8 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         owner.local_endpoint = member.local_endpoint.clone()
         owner.remote_endpoint = member.remote_endpoint.clone()
         owner.note_path_change(local_address=owner.local_endpoint.address, local_port=owner.local_endpoint.port,
-                               remote_address=owner.remote_endpoint.address, remote_port=owner.remote_endpoint.port)
+                               remote_address=owner.remote_endpoint.address, remote_port=owner.remote_endpoint.port,
+                               _update_group=owner._pending_clone_properties is None)
 
     def _same_scope(self, endpoint):
         old = self.connection.local_endpoint
@@ -426,11 +446,15 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     async def _open_path(self, endpoint):
         owner = self.connection
         if owner.protocol == "quic":
-            anchor = self._live[0]
-            anchor.connection_context._copy_policy_from(owner.connection_context)
-            await anchor.migrate_path(endpoint, timeout=self.PATH_TIMEOUT)
-            self._validate_member(anchor)
-            return anchor
+            # All cloned pools on the association receive the policy
+            # notification. Only the first needs to validate a new path.
+            async with self._migration_lock:
+                anchor = self._live[0]
+                if self._primary(anchor):
+                    anchor.connection_context._copy_policy_from(owner.connection_context)
+                    await anchor.migrate_path(endpoint, timeout=self.PATH_TIMEOUT)
+                self._validate_member(anchor)
+                return anchor
 
         member = await self._connect_path(endpoint)
         self._members.append(member)
@@ -457,16 +481,18 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             self._validate_path(member, owner.connection_context)
             if self._policy_context is not None:
                 self._validate_path(member, self._policy_context)
-            # A live cap or profile may have changed during the handshake.
-            for prop, value in owner.transport_properties.get_connection_properties().items():
-                if member.transport_properties.get(prop) != value and prop not in {"maxRecvRate", "multipathPolicy"}:
-                    member.set_property(prop, value)
+            self._sync_properties(member)
             return member
         except BaseException:
             self._discard(member, "Pool handover interrupted")
             raise
         finally:
             self._joining = None
+
+    def _sync_properties(self, member):
+        for prop, value in self.connection.transport_properties.get_connection_properties().items():
+            if prop not in {"maxRecvRate", "multipathPolicy"} and member.transport_properties.get(prop) != value:
+                member.set_property(prop, value)
 
     async def _switch_path(self):
         owner = self.connection
@@ -638,8 +664,9 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         return {key: min(item[key] for item in limits) for key in limits[0]}
 
     def _configure_receive_rate(self):
-        if self._recv_window.configure(self.connection.transport_properties.get("maxRecvRate")):
-            self._wake_receive_waiter()
+        self._recv_window.configure(self.connection.transport_properties.get("maxRecvRate"))
+        # Sibling pools share the window but not their Receive waiters.
+        self._wake_receive_waiter()
 
     def _update_effects(self):
         self.connection._backend_property_effects = self._live[0]._backend_property_effects.copy()
