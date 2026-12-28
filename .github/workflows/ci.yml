@@ -116,7 +116,8 @@ jobs:
           set -o pipefail
           python -m pytest -q -W error tests/test_listener_views.py tests/test_quic_handover.py \
             tests/test_pool.py tests/test_pool_handover.py tests/test_pool_multipath.py tests/test_pool_clone.py \
-            tests/test_live_endpoints.py tests/test_pool_remotes.py 2>&1 | tee "$RUNNER_TEMP/endpoint-tests.log"
+            tests/test_live_endpoints.py tests/test_pool_remotes.py \
+            tests/test_quic_reuse.py 2>&1 | tee "$RUNNER_TEMP/endpoint-tests.log"
       - name: Report Darwin endpoint test failures
         if: failure()
         shell: bash

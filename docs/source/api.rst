@@ -243,7 +243,8 @@ and the repository's length-prefixed echo service:
 The winning candidate determines the peer, protocol, security and network
 view. TCP and TLS/TCP use separate sockets; QUIC uses bidirectional streams
 on one association. Explicit unicast UDP endpoints need no Framer. The
-listener accepts each member separately. No pool is shared between Initiates.
+listener accepts each member separately. Each Initiate owns its pool, even
+when QUIC streams use the same authenticated association.
 Ready and any initial Send wait for every member; failed or cancelled setup
 tears down the whole pool.
 
@@ -1705,6 +1706,29 @@ also requires fresh authentication. Set the session cache capacity or
 lifetime to zero to disable reuse. The server may decline a ticket;
 the Connection then establishes with a full handshake under the same policy.
 
+For QUIC streams, a later Initiate in the same ``ConnectionContext`` can
+open a new stream **without another handshake**. This applies to both
+ordinary and pooled Initiates. PyTAPS first resolves and validates the
+candidate as usual. The destination, peer identity, ALPN offer, trust
+policy, local binding and network view must match. Sharing is local to
+one event loop. Parallel cold starts do not wait for each other's handshakes.
+
+Unlike Clone, each Initiate retains its own Connection Group, Framer
+instances, rate allowances and shutdown. A listener still sees streams
+on the same peer association, not the client's group boundaries. Closing
+the last client stream releases the association. Exhausted stream credit
+or a failed reservation permits a fresh handshake before Framer Start;
+losing the association fails its active streams, without replaying Sends.
+
+Set ``preconnection.set_property("isolateSession", True)`` **before**
+Initiate to require a private association. Clones still share it. Use this
+when the application protocol requires its own association, a raw QUIC
+DATAGRAM channel, or independent control of packet marking or keep-alive.
+DATAGRAM and active-migration Initiates do not share associations across
+groups. Incompatible packet policies select separate associations at open;
+conflicting changes or DATAGRAM clones on a shared association raise
+``ValueError`` rather than changing another group's wire behavior.
+
 QUIC session tickets are stored in the shared ``ConnectionContext``. Reusing
 the same Preconnection, or otherwise sharing its ConnectionContext, therefore
 allows a later association to resume the authenticated session. The cache is
@@ -1712,8 +1736,9 @@ bounded, expires tickets, consumes each ticket at most once, and keys client
 tickets by peer and security policy. ``isolateSession`` creates a context that
 does not inherit those tickets.
 
-A client with a trust verification callback performs a fresh QUIC handshake
-for each association. The callback receives the peer's DER certificate chain
+A client with a local identity, disabled session cache or trust verification
+callback does not reuse live associations or tickets across Initiates.
+The callback receives the peer's DER certificate chain
 and must return its decision synchronously. These associations use 1-RTT data.
 
 When a ticket is available, ``InitiateWithSend`` can send its Message in

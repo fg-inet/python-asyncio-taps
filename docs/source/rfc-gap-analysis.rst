@@ -182,7 +182,8 @@ Cross-RFC status
        DNS views support interface-bound plain DNS, strict DNS over TLS
        and strict DNS over HTTPS on Linux and macOS. Linux also discovers plain and named strict TLS
        resolvers from systemd-resolved and Darwin reads configd's
-       interface-scoped unicast resolver table. Cross-Initiate reuse of pools, native multipath,
+       interface-scoped unicast resolver table. Cross-Initiate QUIC stream
+       reuse is supported. Reuse of entire socket pools, native multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -1118,7 +1119,14 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        loss is signaled locally, not inferred from missing replies.
        QUIC retains the authenticated association and supports
        only local handover, not arbitrary remote redirection.
-       Pools are bounded to 16 members each, do not span Initiates and cannot recover a
+       Independent Initiates can reserve streams on a compatible live QUIC
+       association in one ConnectionContext, not borrow another group's
+       pool or rate limits. ``tests/test_quic_reuse.py`` counts peer handshakes
+       over IPv4 and IPv6 and checks policy and VPN separation, isolation,
+       reservation failure, racing, cancellation and last-stream cleanup.
+       Active migration, DATAGRAMs and incompatible packet settings require
+       separate associations. Concurrent cold handshakes are not merged.
+       Pools are bounded to 16 members each and cannot recover a
        lost QUIC association or detect silent UDP loss.
    * - Path changes and migration
      - ``partial``
@@ -1370,7 +1378,7 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
 2. **Advanced security and implementation breadth.** External PSKs,
    signing handles and selectable groups/signatures need provider-backed
    handshake tests before enabling them. Managed DNS views,
-   TLS/TCP server ticket-key management, cross-Initiate pooling and
+   TLS/TCP server ticket-key management, cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
 

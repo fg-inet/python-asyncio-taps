@@ -65,6 +65,9 @@ class ConnectionContext:
         self._quic_client_session_tickets = OrderedDict()
         self._quic_server_session_tickets = OrderedDict()
         self._tls_client_sessions = TlsClientSessions()
+        # Live QUIC streams own their association. Discovery must never
+        # keep an idle UDP socket alive or cross an isolated context.
+        self._quic_associations = weakref.WeakSet()
         self._performance_cache = OrderedDict()
         self._connections = weakref.WeakSet()
         self._listeners = weakref.WeakSet()

@@ -98,6 +98,10 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         # public Receive budget. Only application delivery consumes it.
         template.transport_properties.default_property("maxRecvRate")
         template.connection_context = owner.connection_context.isolated()
+        if not owner.transport_properties.get("isolateSession"):
+            # Share discovery of live associations, not tickets, history,
+            # Connection Groups or the public pool's rate windows.
+            template.connection_context._quic_associations = owner.connection_context._quic_associations
         if self.concurrent:
             # Only the public pool schedules parallel paths. Never let a
             # single-path QUIC association win this particular race.

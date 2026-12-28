@@ -2717,29 +2717,26 @@ class Connection:
                 raise
 
         if candidate.protocol == "quic":
-            association = QuicAssociationManager(loop=self.loop)
-            # A clone's template describes its current socket, not the
-            # application's constraints on the association's next path.
-            association._migration_locals = tuple(ep.clone() for ep in self._originating_preconnection.local_endpoints)
-            if candidate.configured_remote:
-                association._migration_remote = candidate.configured_remote.clone()
-            if target:
-                association._migration_dns_names = (target.owner, target.record.target)
-            elif candidate.dns_view is not None and candidate_remote.host_name:
-                association._migration_dns_names = (candidate_remote.host_name,)
-            open_quic = (
-                association.open_datagram_connection
-                if self.transport_properties.get(
-                    "_pytaps.quicTransportMode"
-                )
-                == "Datagram"
-                else association.open_stream_connection
+            association, reserved = await QuicAssociationManager.client_candidate(
+                self, candidate_local, candidate_remote, target.view if target else candidate.dns_view,
             )
+            if reserved is None:
+                # A clone's template describes its current socket, not the
+                # application's constraints on the association's next path.
+                association._migration_locals = tuple(ep.clone() for ep in self._originating_preconnection.local_endpoints)
+                if candidate.configured_remote:
+                    association._migration_remote = candidate.configured_remote.clone()
+                if target:
+                    association._migration_dns_names = (target.owner, target.record.target)
+                elif candidate.dns_view is not None and candidate_remote.host_name:
+                    association._migration_dns_names = (candidate_remote.host_name,)
             try:
-                return await open_quic(
-                    self,
-                    local_endpoint=candidate_local,
-                    remote_endpoint=candidate_remote,
+                if self.transport_properties.get("_pytaps.quicTransportMode") == "Datagram":
+                    return await association.open_datagram_connection(
+                        self, local_endpoint=candidate_local, remote_endpoint=candidate_remote,
+                    )
+                return await association.open_stream_connection(
+                    self, local_endpoint=candidate_local, remote_endpoint=candidate_remote, reserved_stream=reserved,
                 )
             finally:
                 if self.quic_association is not association:
@@ -2750,7 +2747,8 @@ class Connection:
                             if getattr(transport, "association", None) is association:
                                 await self._discard_candidate_transport(transport)
                     finally:
-                        await association.close_association()
+                        if reserved is None:
+                            await association.close_association()
 
         if candidate.protocol in {"tcp", "tls-tcp"}:
             server_hostname = None

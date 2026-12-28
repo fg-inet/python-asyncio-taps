@@ -22,6 +22,7 @@ from .tcp_metrics import (
     read_delivery_counters, read_received_bytes, read_tcp_rtt,
 )
 from .throughput import AssociationSendRate, SustainedReceiveRate, stream_acked_bytes
+from .tls_sessions import trust_scope
 from .udp import (
     multicast_interface, multicast_payload_limit, prevent_fragmentation, send_with_controls,
     set_datagram_df, start_udp_metadata_reader, udp_message_limits, udp_payload_limit,
@@ -577,6 +578,9 @@ class QuicAssociationManager:
         self._migration_lock = asyncio.Lock()
         self._stream_open_lock = asyncio.Lock()
         self._opening_clones = set()
+        self._prepared_client = None
+        self._reuse_key = None
+        self._registry = None
         self._write_budget_lock = asyncio.Lock()
         self._passive_datagram_task = None
         self._background_tasks = set()
@@ -1021,12 +1025,9 @@ class QuicAssociationManager:
                 "local": None,
                 "remote": None,
             }
-            if connection.connection_group is not None:
-                connection.connection_group.note_path_change(
-                    self.previous_path,
-                    self.current_path,
-                    initial=True,
-                )
+        group = connection.connection_group
+        if group is not None and not any(group.current_path.values()):
+            group.note_path_change(group.current_path.copy(), self.current_path, initial=True)
         connection.note_path_change(
             **self._path_arguments(self.current_path),
             _record_transition=initial_association_path,
@@ -1053,26 +1054,13 @@ class QuicAssociationManager:
         self._ingress.reset_window()
         self._reset_datagram_delivery_window()
 
-        group = (
-            self.anchor_connection.connection_group
-            if self.anchor_connection is not None
-            else None
-        )
-        if group is not None:
-            group.note_path_change(
-                previous_path,
-                self.current_path,
-            )
-            members = [
-                connection
-                for connection in group.connections
-                if (
-                    not connection._is_terminal()
-                    and connection.quic_association is self
-                )
-            ]
-        else:
-            members = []
+        transports = list(self.stream_transports)
+        if self.datagram_transport is not None:
+            transports.append(self.datagram_transport)
+        members = [t.connection for t in transports if t.connection.quic_association is self
+                   and not t.connection._is_terminal() and t.connection.connection_group is not None]
+        for group in {member.connection_group for member in members}:
+            group.note_path_change(previous_path, self.current_path)
 
         for index, connection in enumerate(members):
             connection._backend_property_effects["noFragmentation"] = self.fragmentation_effect
@@ -1568,57 +1556,123 @@ class QuicAssociationManager:
         remote_endpoint,
         configuration,
     ):
-        security_parameters = connection.security_parameters
-        pinned_certificates = ()
-        trusted_cas = ()
-        require_peer_authentication = True
-        security_algorithms = ()
-        allowed_security_protocols = ()
-        cipher_suites = None
-        if security_parameters is not None:
-            # Resumed handshakes do not carry the certificate chain needed
-            # for a fresh application trust decision.
-            if security_parameters.trust_verification_callback is not None:
-                return None
-            pinned_certificates = tuple(
-                sorted(
-                    digest.hex()
-                    for digest in (
-                        security_parameters
-                        .get_pinned_server_certificate_digests()
-                    )
-                )
-            )
-            trusted_cas = tuple(
-                str(certificate)
-                for certificate in security_parameters.trustedCA
-            )
-            require_peer_authentication = (
-                security_parameters.require_peer_authentication
-            )
-            security_algorithms = tuple(
-                str(algorithm)
-                for algorithm in security_parameters.security_algorithms
-            )
-            allowed_security_protocols = tuple(
-                str(protocol)
-                for protocol in (
-                    security_parameters.allowed_security_protocols
-                )
-            )
-            cipher_suites = repr(security_parameters.cipher_suites)
+        # Neither a resumed handshake nor a shared association presents a
+        # fresh certificate chain. Reuse requires verifiable trust inputs.
+        params = connection.security_parameters
+        trust = trust_scope(params) if params is not None else None
+        if trust is None:
+            return None
         return (
             getattr(configuration, "server_name", None),
+            remote_endpoint.host_name,
             remote_endpoint.port,
-            tuple(getattr(configuration, "alpn_protocols", None) or ()),
-            require_peer_authentication,
-            pinned_certificates,
-            trusted_cas,
-            security_algorithms,
-            allowed_security_protocols,
-            cipher_suites,
             remote_endpoint._attachment,
+            tuple(getattr(configuration, "alpn_protocols", None) or ()),
+            tuple(params.alpn_protocols or ()),
+            params.mode,
+            trust,
+            frozenset(params.get_pinned_server_certificate_digests()),
+            tuple(map(str, params.trustedCA)),
+            tuple(map(str, params.security_algorithms)),
+            tuple(map(str, params.allowed_security_protocols)),
+            repr(params.cipher_suites),
+            params.session_cache_capacity,
+            params.session_cache_lifetime,
         )
+
+    @classmethod
+    def _client_settings(cls, connection, remote):
+        configuration = _build_quic_configuration(connection, is_client=True)
+        if remote.binding:
+            configuration.alpn_protocols = remote.binding.offers(connection.security_parameters, remote)["quic"]
+        # A resolving branch can win for a different hostname. A DNS target
+        # is not the peer identity, including on an already authenticated path.
+        configuration.server_name = (
+            getattr(connection.security_parameters, "server_name", None)
+            or remote.host_name or remote.socket_address()
+        )
+        return configuration, cls._client_session_ticket_key(connection, remote, configuration)
+
+    @classmethod
+    async def client_candidate(cls, connection, local, remote, dns_view):
+        """Only consult live associations after candidate resolution and path validation."""
+        configuration, ticket_key = cls._client_settings(connection, remote)
+        properties = connection.transport_properties
+        context = connection.connection_context
+        key = None
+        if (ticket_key is not None
+                and not properties.get("isolateSession") and properties.get("multipath") != "Active"
+                and properties.get("_pytaps.quicTransportMode") != "Datagram"):
+            network = (context.get_network_id(local.interface, local_address=local.address, endpoint=local)
+                       if local else context.system_policy_generation)
+            key = (ticket_key, remote._identifiers(), local._identifiers() if local else None,
+                   network, dns_view, properties.get("multipath"))
+            for existing in tuple(context._quic_associations):
+                if existing._reuse_key != key or not existing._can_join(connection):
+                    continue
+                # Reserve without waiting for MAX_STREAMS. A failed reservation
+                # precedes Framer Start and any Send, so fallback is safe.
+                try:
+                    stream = await existing.create_stream(
+                        is_unidirectional=cls._unidirectional(properties), wait_for_credit=False,
+                    )
+                except (OSError, RuntimeError) as error:
+                    logger.info("Cannot reserve a shared QUIC stream: %s", error)
+                    continue
+                if stream is not None:
+                    return existing, stream
+        association = cls(loop=connection.loop)
+        association._prepared_client = configuration, ticket_key
+        association._reuse_key = key
+        return association, None
+
+    @staticmethod
+    def _unidirectional(properties):
+        kind = properties.get("_pytaps.quicStreamType")
+        return kind == "Unidirectional" or (
+            kind == "Auto" and str(properties.get("direction")).lower() == "unidirectional send"
+        )
+
+    def _packet_policy(self, properties):
+        # One UDP traffic class and one keep-alive timer per association.
+        interval, _ = _keep_alive_interval(properties, self._default_keep_alive())
+        return (properties.get("connCapacityProfile"), properties.get("keepAlive"), interval,
+                properties.get("isolateSession"))
+
+    def _can_join(self, connection):
+        if (self.loop is not connection.loop or self._closing or self._terminated or not self.protocol
+                or not self.handshake_complete or not self._peer_certificate_verified
+                or self.migration_in_progress or self.path_change_count or self.datagram_transport
+                or self._stream_open_lock.locked() or self._connect_lock.locked()
+                or not self._active_network_path_is_validated()):
+            return False
+        quic = self.protocol._quic
+        if getattr(quic, "_close_event", None) is not None or self.protocol._transport.is_closing():
+            return False
+        properties = connection.transport_properties
+        policy = self._packet_policy(properties)
+        ready = False
+        for transport in self.stream_transports:
+            member = transport.connection
+            if member is connection or self._packet_policy(member.transport_properties) != policy:
+                return False
+            if (member.state is ConnectionState.ESTABLISHED and not member._close_requested
+                    and not transport._write_shutdown_pending()):
+                ready = True
+        return ready
+
+    def check_group_policy(self, connection, properties):
+        for transport in self.stream_transports:
+            other = transport.connection
+            if other.connection_group is not connection.connection_group and not transport.raw_closed:
+                if (properties.get("_pytaps.quicTransportMode") == "Datagram"
+                        or self._packet_policy(properties) != self._packet_policy(other.transport_properties)):
+                    raise ValueError("Incompatible setting on a shared QUIC association; use isolateSession")
+
+    def _unpublish(self):
+        if self._registry is not None:
+            self._registry.discard(self)
+            self._registry = None
 
     def _cache_client_session_ticket(self, ticket):
         if self._handshake_owner is None or self._session_ticket_key is None:
@@ -2110,7 +2164,9 @@ class QuicAssociationManager:
                     self._delivery.leave(self.loop.time())
 
     def _attach_connection(self, connection, *, from_peer=False):
-        if self._group is None:
+        # Only a Listener groups newly accepted peer streams. On the client
+        # Clone has already attached its group; Initiate owns a separate one.
+        if self.listener is not None and self._group is None:
             if from_peer:
                 connection.connection_group.add_connection(
                     connection,
@@ -2118,7 +2174,7 @@ class QuicAssociationManager:
                 )
             self._group = connection.connection_group
             self._group_context = connection.connection_context
-        elif connection.connection_group is not self._group:
+        elif self.listener is not None and connection.connection_group is not self._group:
             self._group.add_connection(
                 connection,
                 from_peer=from_peer,
@@ -2258,32 +2314,17 @@ class QuicAssociationManager:
                 return False
             if self._terminated or self._closing:
                 raise ConnectionError("The QUIC association is closed")
-            configuration = _build_quic_configuration(
-                connection,
-                is_client=True,
-            )
             remote_endpoint = remote_endpoint or connection.remote_endpoint
             local_endpoint = local_endpoint or connection.local_endpoint
-            if remote_endpoint.binding:
-                configuration.alpn_protocols = remote_endpoint.binding.offers(
-                    connection.security_parameters, remote_endpoint,
-                )["quic"]
+            configuration, self._session_ticket_key = (
+                self._prepared_client or self._client_settings(connection, remote_endpoint)
+            )
+            self._prepared_client = None
             remote_host = (
                 remote_endpoint.socket_address()
                 or remote_endpoint.host_name
             )
-            # A resolving branch can win for a different hostname than the
-            # first configured Endpoint. DNS targets are not peer identities.
-            configuration.server_name = (
-                getattr(connection.security_parameters, "server_name", None)
-                or remote_endpoint.host_name or remote_host
-            )
             self._handshake_owner = connection
-            self._session_ticket_key = self._client_session_ticket_key(
-                connection,
-                remote_endpoint,
-                configuration,
-            )
             early_entry = (
                 connection._replayable_initiate_with_send_entry()
                 if allow_early_data
@@ -2627,10 +2668,11 @@ class QuicAssociationManager:
         *,
         local_endpoint=None,
         remote_endpoint=None,
+        reserved_stream=None,
     ):
         local_endpoint = local_endpoint or connection.local_endpoint
         remote_endpoint = remote_endpoint or connection.remote_endpoint
-        early_data_available = await self.connect_client(
+        early_data_available = reserved_stream is None and await self.connect_client(
             connection,
             local_endpoint=local_endpoint,
             remote_endpoint=remote_endpoint,
@@ -2645,16 +2687,7 @@ class QuicAssociationManager:
         requested_stream_type = connection.transport_properties.get(
             "_pytaps.quicStreamType"
         )
-        direction = str(
-            connection.transport_properties.get("direction") or ""
-        ).lower()
-        is_unidirectional = (
-            requested_stream_type == "Unidirectional"
-            or (
-                requested_stream_type == "Auto"
-                and direction == "unidirectional send"
-            )
-        )
+        is_unidirectional = self._unidirectional(connection.transport_properties)
         if requested_stream_type == "Unidirectional":
             connection.transport_properties.selection_properties[
                 "direction"
@@ -2666,7 +2699,7 @@ class QuicAssociationManager:
 
         transport = None
         try:
-            stream = await self.create_stream(
+            stream = reserved_stream or await self.create_stream(
                 is_unidirectional=is_unidirectional,
                 wait_for_credit=not early_data_available,
             )
@@ -2748,6 +2781,9 @@ class QuicAssociationManager:
                 self.register_stream(transport)
                 early_message_sent = False
             activated = await transport.active_open_stream()
+            if activated and self._reuse_key is not None and self._registry is None and not self._terminated:
+                self._registry = connection.connection_context._quic_associations
+                self._registry.add(self)
             if (
                 activated
                 and early_message_sent
@@ -2857,6 +2893,7 @@ class QuicAssociationManager:
         local_endpoint=None,
         remote_endpoint=None,
     ):
+        self.check_group_policy(connection, connection.transport_properties)
         local_endpoint = local_endpoint or connection.local_endpoint
         remote_endpoint = remote_endpoint or connection.remote_endpoint
         early_data_available = await self.connect_client(
@@ -3153,7 +3190,7 @@ class QuicAssociationManager:
         finally:
             connection.race_task = None
 
-    def apply_keep_alive(self, transport):
+    def _default_keep_alive(self):
         default = QUIC_DEFAULT_KEEP_ALIVE
         # A buffered Receive can outlive the provider and still have its
         # rate limit changed. Do not require a live QUIC protocol here.
@@ -3161,7 +3198,11 @@ class QuicAssociationManager:
         remote_idle = getattr(quic, "_remote_max_idle_timeout", None)
         if remote_idle:
             default = min(default, remote_idle / 2)
-        interval, disabled = _keep_alive_interval(transport.connection.transport_properties, default)
+        return default
+
+    def apply_keep_alive(self, transport):
+        quic = getattr(self.protocol, "_quic", None)
+        interval, disabled = _keep_alive_interval(transport.connection.transport_properties, self._default_keep_alive())
         for prop in ("keepAlive", "keepAliveTimeout"):
             transport._record_property_effect(prop, disabled or "applied:QUIC_PING")
         if quic is None or interval == self._keep_alive_interval or self._closing or self._terminated:
@@ -3300,6 +3341,7 @@ class QuicAssociationManager:
         if self._terminated:
             return
         self._terminated = True
+        self._unpublish()
         self._stop_keep_alive()
         self._keep_alive_pending = False
         self._last_packet_sent = None
@@ -5058,6 +5100,7 @@ class QuicTransport(FramedStreamTransport):
         return self._raw_closed or self._peer_event_task is not None
 
     def apply_connection_properties(self, *, strict_property=None):
+        self.association.check_group_policy(self.connection, self.connection.transport_properties)
         previous_limit = self._send_window.byte_limit
         self._apply_stream_rates()
         self.association.apply_keep_alive(self)
@@ -5357,10 +5400,11 @@ class QuicTransport(FramedStreamTransport):
                 return
             self._raw_closed = True
             self._cancel_delivery_timeout()
-            # A FIN on an unused stream would make a failed Clone appear
+            # A FIN on an unused stream would make a failed open appear
             # as a successful empty stream to the peer (especially for uni,
             # where no STOP_SENDING can follow).
-            if self.connection._pending_clone_properties is not None:
+            if (self.connection._pending_clone_properties is not None
+                    or self.connection.quic_association is not self.association):
                 abort = True
                 error_code = QUIC_TAPS_ABORT_ERROR_CODE
             self._signal_stream_shutdown(
