@@ -313,6 +313,10 @@ def _build_quic_configuration(owner, *, is_client):
     )
 
     if security_parameters:
+        if any(security_parameters.algorithm_policy):
+            from .handshake_policy import quic_policy
+
+            configuration._pytaps_algorithm_policy = quic_policy(*security_parameters.algorithm_policy)
         if security_parameters.cipher_suites is not None:
             from aioquic.tls import CipherSuite
 
@@ -378,6 +382,11 @@ class PytapsQuicProtocol(
     QuicConnectionProtocol if QuicConnectionProtocol is not None else object
 ):
     def __init__(self, quic, *, association):
+        policy = getattr(getattr(quic, "configuration", None), "_pytaps_algorithm_policy", None)
+        if policy is not None:
+            from .handshake_policy import configure_quic
+
+            configure_quic(quic, policy)
         super().__init__(quic, stream_handler=self._handle_stream)
         self.datagram_delivery = DatagramDelivery(quic)
         self.mixed_scheduler = MixedScheduler(quic, association)
@@ -1577,6 +1586,7 @@ class QuicAssociationManager:
             tuple(map(str, params.security_algorithms)),
             tuple(map(str, params.allowed_security_protocols)),
             repr(params.cipher_suites),
+            params.algorithm_policy,
             params.session_cache_capacity,
             params.session_cache_lifetime,
         )
@@ -2427,18 +2437,22 @@ class QuicAssociationManager:
             return protocol
 
         capacity, lifetime = self._session_cache_settings(listener)
+        ticket_scope = local_endpoint._attachment
+        params = listener.security_parameters
+        if params and any(params.algorithm_policy):
+            ticket_scope = (ticket_scope, params.algorithm_policy, params.cipher_suites)
 
         def store_session_ticket(ticket):
             listener.connection_context.cache_quic_server_session_ticket(
                 ticket,
                 capacity=capacity,
                 lifetime=lifetime,
-                attachment=local_endpoint._attachment,
+                attachment=ticket_scope,
             )
 
         def fetch_session_ticket(ticket_id):
             return listener.connection_context.take_quic_server_session_ticket(
-                ticket_id, attachment=local_endpoint._attachment,
+                ticket_id, attachment=ticket_scope,
             )
 
         options = dict(
@@ -6503,6 +6517,13 @@ class TcpTransport(FramedStreamTransport):
         # Check if its an incoming or outgoing connection
         if self.connection.active:
             security_parameters = self.connection.security_parameters
+            if self.protocol_name == "tls-tcp" and security_parameters and any(security_parameters.algorithm_policy):
+                from .tls_policy import PolicyTLSObject
+
+                if not isinstance(transport.get_extra_info("ssl_object"), PolicyTLSObject):
+                    self._open_error = ssl.SSLError("Event loop did not apply the TLS handshake policy")
+                    transport.abort()
+                    return
             if (
                 self.protocol_name == "tls-tcp"
                 and security_parameters is not None

@@ -301,12 +301,13 @@ def _listener_preconnection(security):
     )
 
 
+@pytest.mark.parametrize("group", [None, "secp256r1"])
 def test_section_6_3_8_identity_challenge_unlocks_a_protected_key(
-    protected_identity,
+    protected_identity, group,
 ):
     calls = []
 
-    security = taps.SecurityParameters()
+    security = taps.SecurityParameters().set_supported_groups(group)
     security.add_identity(str(protected_identity))
     security.set_identity_challenge_callback(
         lambda: calls.append(True) or PASSPHRASE
@@ -318,8 +319,9 @@ def test_section_6_3_8_identity_challenge_unlocks_a_protected_key(
     assert calls, "the identity challenge callback must be invoked"
 
 
-def test_section_6_3_8_wrong_identity_challenge_answer_fails(protected_identity):
-    security = taps.SecurityParameters()
+@pytest.mark.parametrize("group", [None, "secp256r1"])
+def test_section_6_3_8_wrong_identity_challenge_answer_fails(protected_identity, group):
+    security = taps.SecurityParameters().set_supported_groups(group)
     security.add_identity(str(protected_identity))
     security.set_identity_challenge_callback(lambda: "wrong-passphrase")
 
@@ -327,10 +329,11 @@ def test_section_6_3_8_wrong_identity_challenge_answer_fails(protected_identity)
         _listener_preconnection(security)
 
 
-def test_section_6_3_8_unprotected_identity_never_challenges():
+@pytest.mark.parametrize("group", [None, "secp256r1"])
+def test_section_6_3_8_unprotected_identity_never_challenges(group):
     calls = []
 
-    security = taps.SecurityParameters()
+    security = taps.SecurityParameters().set_supported_groups(group)
     security.add_identity(str(SERVER_CERTIFICATE))
     security.set_identity_challenge_callback(lambda: calls.append(True) or "x")
 

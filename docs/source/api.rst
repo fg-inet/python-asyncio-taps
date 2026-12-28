@@ -68,6 +68,30 @@ algorithm lists, external PSKs and external signing handles can be represented
 but cannot currently be used to establish or listen. PyTAPS reports a
 configuration error rather than using a different credential.
 
+To restrict key exchange and handshake signatures independently, use the
+named lists from `RFC 9622 Section 6.3.5 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.5>`__::
+
+    security = taps.SecurityParameters()
+    security.set_supported_groups(["x25519", "secp256r1"])
+    security.set_signature_algorithms(["rsa_pss_rsae_sha256", "ecdsa_secp256r1_sha256"])
+
+``supported_group_names()`` and ``supported_signature_algorithms()`` list
+recognized names. These are allowlists, not a guarantee of peer support or
+selection order. Names are case-insensitive. Empty lists, unknown names and
+OpenSSL directives are errors. Pass ``None`` to restore automatic selection
+for either list. The configuration exposes ``supportedGroup`` and
+``signatureAlgorithm``. These settings do not replace certificate validation.
+
+Install ``python -m pip install -e '.[tls-policy,quic]'`` for both providers.
+Explicit lists on TLS/TCP use the optional pyOpenSSL memory-BIO provider;
+without either list the standard Python TLS backend is unchanged. QUIC uses
+aioquic's TLS 1.3 handshake, including the listener's choice of signing scheme.
+If a provider lacks the required controls or no compatible choice remains
+after version and suite filtering, that candidate is ineligible. For example,
+``rsa_pkcs1_sha256`` alone excludes TLS 1.3 and QUIC. There is no plaintext
+fallback. Changing either list partitions TLS/TCP sessions, QUIC tickets
+and opt-in live QUIC association reuse.
+
 To specify a Certificate Authority to trust or to set a certificate as the local identity, set SecurityParameters as follows::
 
 	security = taps.SecurityParameters()

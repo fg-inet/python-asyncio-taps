@@ -2765,8 +2765,9 @@ class Connection:
                     # The snapshot's context may be in use by another candidate.
                     parameters = copy(parameters)
                     parameters.alpn_protocols = offers["tls-tcp"]
-                    context = self._originating_preconnection._build_security_context(is_listener=False)
-                    context.set_alpn_protocols(parameters.alpn_protocols)
+                    context = self._originating_preconnection._build_security_context(
+                        is_listener=False, alpn_protocols=parameters.alpn_protocols,
+                    )
                 server_hostname = (
                     self.security_parameters.server_name
                     if (

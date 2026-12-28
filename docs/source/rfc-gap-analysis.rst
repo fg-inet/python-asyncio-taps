@@ -190,11 +190,16 @@ Cross-RFC status
 Latest correctness fixes
 ------------------------
 
-1. **Explicit ciphersuites.** Candidates now enforce the requested suites
+1. **Groups, ciphersuites and signature algorithms.** Candidates enforce the requested suites
    or are ineligible. TLS/TCP excludes TLS 1.3 if its provider cannot
    narrow the enabled suites sufficiently; QUIC sets aioquic's actual TLS
    allowlist. ``tests/test_cipher_policy.py`` checks negotiated suites and
    disjoint lists with local non-TAPS peers in both endpoint roles.
+   Explicit groups and signatures use a per-context pyOpenSSL provider
+   for TLS/TCP and per-association aioquic controls for QUIC. Providers
+   without the required controls are excluded. ``tests/test_handshake_policy.py``
+   checks IPv4 and IPv6 handshake messages for TLS 1.2, TLS 1.3 and QUIC,
+   incompatible peers, filtering, session tickets and live association reuse.
    See `RFC 9622 Section 6.3.5 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.5>`__.
 2. **Partial Final delivery.** A Final message can be continued using its
    MessageContext. Plain TCP and QUIC stream FIN follow the last part, not
@@ -339,8 +344,8 @@ RFC 9621 audit
      - Explicit confidentiality requirements exclude plain TCP and UDP. TLS/TCP and QUIC
        verify the requested peer identity, and certificate pins are checked
        separately from PKI trust in live local tests. Security modes and
-       version and ciphersuite restrictions constrain candidate eligibility.
-       Group and signature-algorithm configuration remain incomplete.
+       version, group, signature and ciphersuite restrictions constrain
+       candidate eligibility. External signing and PSKs remain unsupported.
    * - Peer independence from TAPS
      - ``verified``
      - TCP, UDP, TLS, QUIC, and multicast use ordinary wire protocols and do
@@ -765,7 +770,8 @@ Security and transport-specific behavior
        and hostname identity verification are connected to real TLS contexts.
        A live local TLS test verifies matching and mismatching names.
        Explicit version allowlists survive session isolation. TLS/TCP and
-       QUIC honor supported ciphersuite restrictions without plaintext fallback.
+       QUIC honor supported group, signature and ciphersuite restrictions
+       without plaintext fallback or reuse across different policies.
    * - Certificate pinning
      - ``verified``
      - Certificate pins are checked as exact leaf-certificate matches,
@@ -777,8 +783,8 @@ Security and transport-specific behavior
      - A synchronous trust callback receives peer certificate data and can
        veto client establishment for TLS and QUIC. The TLS identity callback
        can unlock an encrypted local key. This is not a general private-key
-       signing callback. External-signer handles, external PSKs, and general
-       group/signature algorithm controls are not wired into the handshakes.
+       signing callback. External-signer handles, external PSKs, and the
+       legacy untyped algorithm list are not wired into the handshakes.
        Explicit requests for these unsupported mechanisms are rejected.
        Session-cache capacity and lifetime constrain both the TLS/TCP client
        cache and the QUIC ticket caches.
@@ -1387,9 +1393,9 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.
-2. **Advanced security and implementation breadth.** External PSKs,
-   signing handles and selectable groups/signatures need provider-backed
-   handshake tests before enabling them. Managed DNS views,
+2. **Advanced security and implementation breadth.** External PSKs
+   and signing handles need provider-backed handshake tests before
+   enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

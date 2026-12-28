@@ -67,6 +67,7 @@ setup(
     ],
     extras_require={
         "test": [
+            "pyOpenSSL>=25.3.0",
             "pytest>=8",
             "pytest-asyncio>=0.24",
             "pytest-timeout>=2.3",
@@ -82,6 +83,7 @@ setup(
         "quic": [
             "aioquic>=1.3.0",
         ],
+        "tls-policy": ["pyOpenSSL>=25.3.0"],
         "system-policy": [
             "pyobjc-framework-Network>=12.2.1; sys_platform == 'darwin'",
             "pyobjc-framework-SystemConfiguration>=12.2.1; sys_platform == 'darwin'",

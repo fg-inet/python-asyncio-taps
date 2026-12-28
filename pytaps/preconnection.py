@@ -220,7 +220,7 @@ class Preconnection:
             if prop not in self.transport_properties.get_explicit_selection_properties():
                 self.transport_properties.require(prop)
 
-    def _build_security_context(self, *, is_listener=None):
+    def _build_security_context(self, *, is_listener=None, alpn_protocols=None):
         if "tls-tcp" not in self.security_parameters.eligible_protocols(quic_available=False):
             return None
 
@@ -244,16 +244,20 @@ class Preconnection:
                 security_context.set_ciphers(":".join(policy[ssl.TLSVersion.TLSv1_2]))
             if ssl.TLSVersion.TLSv1_3 in policy and hasattr(security_context, "set_ciphersuites"):
                 security_context.set_ciphersuites(":".join(policy[ssl.TLSVersion.TLSv1_3]))
+        restricted = any(self.security_parameters.algorithm_policy)
+        if restricted:
+            from .handshake_policy import tcp_versions
+            versions = tcp_versions(self.security_parameters)
         # RFC 9622 Section 6.3.8: a protected local identity needs a private key
         # operation, which is where the identity challenge callback is invoked.
         identity_challenge = self.security_parameters.identity_challenge_callback
-        if self.security_parameters.identity:
+        if not restricted and self.security_parameters.identity:
             logger.info("Identity: " + str(self.security_parameters.identity))
             security_context.load_cert_chain(
                 self.security_parameters.identity,
                 password=identity_challenge,
             )
-        elif self.security_parameters.public_key:
+        elif not restricted and self.security_parameters.public_key:
             logger.info("Public key certificate: " + str(self.security_parameters.public_key))
             security_context.load_cert_chain(
                 self.security_parameters.public_key,
@@ -270,10 +274,10 @@ class Preconnection:
             # newer OpenSSL releases, so keep chain verification enabled but relax
             # strict profile checks for explicit custom trust anchors.
             security_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        if self.security_parameters.alpn_protocols:
-            security_context.set_alpn_protocols(
-                self.security_parameters.alpn_protocols
-            )
+        if alpn_protocols is None:
+            alpn_protocols = self.security_parameters.alpn_protocols
+        if alpn_protocols:
+            security_context.set_alpn_protocols(alpn_protocols)
         if versions:
             security_context.minimum_version = min(versions)
             security_context.maximum_version = max(versions)
@@ -306,6 +310,9 @@ class Preconnection:
         security_context._pytaps_session_cache_lifetime = (
             self.security_parameters.session_cache_lifetime
         )
+        if restricted:
+            from .tls_policy import configure
+            configure(security_context, self.security_parameters, is_listener, alpn_protocols)
         return security_context
 
     def from_yang(self, frmat, text):

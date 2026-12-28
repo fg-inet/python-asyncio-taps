@@ -5,6 +5,7 @@ import re
 import ssl
 from functools import cache
 
+from . import handshake_policy
 from .utility import setup_logger
 
 logger = setup_logger(__name__, "magenta")
@@ -97,6 +98,8 @@ class SecurityParameters:
         self.allowed_security_protocols = []
         self.pinned_server_certificates = []
         self.security_algorithms = []
+        self.supported_groups = None
+        self.signature_algorithms = None
         self.pre_shared_key = None
         self.private_key = None
         self.private_key_callback_handle = None
@@ -141,12 +144,18 @@ class SecurityParameters:
                 raise ValueError("Disabled security cannot enforce allowed TLS versions")
             if self.cipher_suites is not None:
                 raise ValueError("Disabled security cannot enforce ciphersuites")
+            if any(self.algorithm_policy):
+                raise ValueError("Disabled security cannot enforce groups or signature algorithms")
             return {"tcp", "udp"}
         protocols = {"tls-tcp"} if self.cipher_suites is None or self.tcp_cipher_policy() else set()
+        restricted = any(self.algorithm_policy)
+        if restricted and not handshake_policy.tcp_versions(self):
+            protocols.discard("tls-tcp")
         if (quic_available and (not versions or ssl.TLSVersion.TLSv1_3 in versions)
-                and (self.cipher_suites is None or self.quic_cipher_names())):
+                and (self.cipher_suites is None or self.quic_cipher_names())
+                and (not restricted or handshake_policy.quic_policy(*self.algorithm_policy) is not None)):
             protocols.add("quic")
-        if (self.mode == "opportunistic" and not versions and self.cipher_suites is None
+        if (self.mode == "opportunistic" and not versions and self.cipher_suites is None and not restricted
                 and not self.require_peer_authentication and not self.pinned_server_certificates
                 and self.trust_verification_callback is None):
             protocols.update(("tcp", "udp"))
@@ -204,6 +213,44 @@ class SecurityParameters:
     def set_security_algorithms(self, algorithms):
         self.security_algorithms = list(algorithms)
         logger.info("Setting security algorithms: " + str(self.security_algorithms))
+
+    @property
+    def algorithm_policy(self):
+        return self.supported_groups, self.signature_algorithms
+
+    @staticmethod
+    def supported_group_names():
+        return handshake_policy.GROUPS
+
+    @staticmethod
+    def supported_signature_algorithms():
+        return handshake_policy.SIGNATURES
+
+    @property
+    def supported_groups(self):
+        return self._supported_groups
+
+    @supported_groups.setter
+    def supported_groups(self, groups):
+        self._supported_groups = handshake_policy.allowlist(groups, handshake_policy.GROUPS, "supportedGroup")
+
+    def set_supported_groups(self, groups):
+        self.supported_groups = groups
+        return self
+
+    @property
+    def signature_algorithms(self):
+        return self._signature_algorithms
+
+    @signature_algorithms.setter
+    def signature_algorithms(self, signatures):
+        self._signature_algorithms = handshake_policy.allowlist(
+            signatures, handshake_policy.SIGNATURES, "signatureAlgorithm"
+        )
+
+    def set_signature_algorithms(self, signatures):
+        self.signature_algorithms = signatures
+        return self
 
     def add_pre_shared_key(self, pre_shared_key):
         self.pre_shared_key = pre_shared_key
@@ -349,7 +396,8 @@ class SecurityParameters:
             allowed = tuple(s for s in self.cipher_suites if s in enabled)
             if not allowed:
                 continue
-            if (version == ssl.TLSVersion.TLSv1_3 and not hasattr(ssl.SSLContext, "set_ciphersuites")
+            if (version == ssl.TLSVersion.TLSv1_3 and not any(self.algorithm_policy)
+                    and not hasattr(ssl.SSLContext, "set_ciphersuites")
                     and enabled.difference(allowed)):
                 continue  # set_ciphers() cannot restrict TLS 1.3 on these Python versions.
             policy[version] = allowed
@@ -419,6 +467,8 @@ class SecurityParameters:
             "allowedSecurityProtocols": list(self.allowed_security_protocols),
             "pinnedServerCertificate": list(self.pinned_server_certificates),
             "securityAlgorithms": list(self.security_algorithms),
+            "supportedGroup": self.supported_groups,
+            "signatureAlgorithm": self.signature_algorithms,
             "preSharedKey": "[redacted]" if self.pre_shared_key is not None else None,
             "privateKey": self.private_key,
             "privateKeyCallbackHandle": self.private_key_callback_handle,

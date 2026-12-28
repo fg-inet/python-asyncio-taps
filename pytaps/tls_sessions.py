@@ -79,6 +79,7 @@ def client_key(params, context, remote, name):
             context.verify_flags, context.hostname_checks_common_name,
             context.minimum_version, context.maximum_version, context.options,
             tuple(c["id"] for c in context.get_ciphers()), tuple(params.alpn_protocols),
+            params.algorithm_policy, params.cipher_suites,
             params.session_cache_capacity, params.session_cache_lifetime, remote._attachment)
 
 
@@ -125,9 +126,13 @@ class _Entry:
         obj = self.live()
         if self.cached is None and obj is not None:
             session = obj.session
-            if (session and session.id != self.spent_id
-                    and (session.has_ticket or (obj.version() == "TLSv1.2" and session.id))):
-                self.valid_until = min(self.valid_until, session.time + session.timeout)
+            if session and session.id != self.spent_id:
+                # The policy BIO only returns usable sessions; its native
+                # provider enforces the ticket lifetime on resumption.
+                if hasattr(session, "has_ticket"):
+                    if not session.has_ticket and not (obj.version() == "TLSv1.2" and session.id):
+                        return None
+                    self.valid_until = min(self.valid_until, session.time + session.timeout)
                 self.cached = (obj.context, session)
         return self.cached
 
