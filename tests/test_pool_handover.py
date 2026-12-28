@@ -186,6 +186,46 @@ async def test_quic_inflight_stream_survives_validation_without_replay():
         assert not pool._send_calls
 
 
+@HOSTS
+async def test_quic_unacknowledged_data_survives_pool_handover(host, monkeypatch):
+    async with service("quic", host) as (pre, accept, stack):
+        configure(pre, host)
+        pool, peers = await connected(pre, accept, stack)
+        old_port = pool.local_endpoint.port
+        protocol = peers[0].quic_association.protocol
+        receive = protocol.datagram_received
+        dropped = asyncio.Event()
+        payload = b"q" * 800
+        completions = []
+
+        def drop_old_path(data, addr):
+            # Discard packets at the peer socket, before QUIC can ACK them.
+            if addr[1] == old_port:
+                if len(data) > len(payload):
+                    dropped.set()
+                return
+            receive(data, addr)
+
+        async def sent(context, connection):
+            completions.append(context.message_id)
+
+        monkeypatch.setattr(protocol, "datagram_received", drop_old_path)
+        pool.on_sent(sent)
+        first = await pool.send(payload)
+        await asyncio.wait_for(dropped.wait(), 2)
+        policy(pre, host, available=False)
+        await _wait_until(lambda: pool._pool._handover is not None)
+        policy(pre, host)
+        assert (await peers[0].receive(timeout=3)).data == payload
+        await _wait_until(lambda: pool._pool._handover is None)
+        assert pool.local_endpoint.port != old_port
+        other = await pool.send(b"other")
+        last = await pool.send(b"last")
+        assert (await peers[1].receive(timeout=2)).data == b"other"
+        assert (await peers[0].receive(timeout=2)).data == b"last"
+        assert completions == [first, other, last]
+
+
 async def test_quic_vpn_withdrawn_during_validation_does_not_commit(monkeypatch):
     async with service("quic") as (pre, accept, stack):
         configure(pre, V4)
@@ -362,7 +402,6 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
         pre.transport_properties.add_pvd_preference("vpn", "require")
         pre.set_property("multipath", "Active")
         pre.set_property("maxSendRate", 64)
-        pre.set_property("maxRecvRate", 64)
 
         def update(*indices):
             state = {}
@@ -396,15 +435,18 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
                 assert sources[-1] == pool.local_endpoint.address == ips[1]
                 await _wait_until(lambda: pool.get_property("poolSize") == 2)
                 assert all(m.local_endpoint.address == ips[1] for m in pool._pool._members)
+                # Check the two directions separately: a blocked writer
+                # must not conceal a reset of the Receive budget.
+                pool.default_property("maxSendRate")
+                pool.set_property("maxRecvRate", 32)
                 if independent:
                     link_state(True)
                     # Handover does not switch back just because alpha recovers.
                     update(0, 1)
-                    await pool.send(b"stay")
-                    assert (await pool.receive(timeout=2)).data == b"stay"
-                    assert sources[-1] == ips[1]
-                pool.default_property("maxSendRate")
-                pool.default_property("maxRecvRate")
+                await pool.send(b"stay")
+                start = now()
+                assert (await pool.receive(timeout=2)).data == b"stay"
+                assert sources[-1] == ips[1]
                 update()
                 await _wait_until(lambda: pool._pool._handover is not None)
                 update(0)
@@ -415,6 +457,7 @@ async def test_wire_paths_and_aggregate_windows(protocol, host, independent):
                     events = [e for e in pool.get_event_history() if e["name"].startswith("pool_")]
                     pytest.fail(f"Return path failed: {error!r}; sources={sources}; events={events}")
                 assert reply.data == b"back"
+                assert now() - start >= .99
                 assert sources[-1] == pool.local_endpoint.address == ips[0]
                 assert pool.connection_group.path_change_count == 2
                 if protocol == "quic":
