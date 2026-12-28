@@ -1708,7 +1708,10 @@ def test_quic_protocol_properties_configure_quic_without_forcing_selection():
     assert properties.get_properties()["protocolSpecific"] == {
         "_pytaps.quicStreamType": "Unidirectional",
         "_pytaps.quicTransportMode": "Datagram",
+        "_pytaps.quicReuseAssociation": False,
     }
+    with pytest.raises(ValueError, match="Boolean"):
+        properties.set_property("_pytaps.quicReuseAssociation", "yes")
     assert [
         candidate[0]["name"]
         for candidate in rank_protocol_candidates(properties)

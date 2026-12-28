@@ -2,10 +2,11 @@
 
 import asyncio
 import shutil
+from contextlib import asynccontextmanager
 
 import pytest
 from test_listener_views import HOSTS, KEYS, LO, attach
-from test_pool import LengthPrefixFramer, service
+from test_pool import LengthPrefixFramer, service as standard_service
 from test_pool_clone import clone_pool, identify, open_pool
 from test_quic_integration import _wait_until
 
@@ -14,6 +15,15 @@ from pytaps.transports import QuicAssociationManager
 
 
 pytestmark = pytest.mark.asyncio
+
+REUSE = "_pytaps.quicReuseAssociation"
+
+
+@asynccontextmanager
+async def service(protocol, host):
+    async with standard_service(protocol, host) as (pre, accept, stack):
+        pre.set_property(REUSE, True)
+        yield pre, accept, stack
 
 
 @pytest.fixture
@@ -41,6 +51,51 @@ async def connect(pre, stack, payload=None):
 
 async def expect(peer, payload):
     assert (await peer.receive(timeout=2)).data == payload
+
+
+@HOSTS
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_default_resumes_without_multiplexing_independent_groups(host, handshakes, pooled):
+    async with standard_service("quic", host) as (pre, accept, stack):
+        assert pre.transport_properties.get(REUSE) is False
+        open_client = open_pool if pooled else connect
+        first = await open_client(pre, stack)
+        await first.send(b"first")
+        one = await accept()
+        await expect(one, b"first")
+        await _wait_until(lambda: pre.connection_context.get_quic_session_cache_snapshot()["clientTickets"])
+        second = await open_client(pre, stack)
+        await second.send(b"second")
+        two = await accept()
+        await expect(two, b"second")
+        assert handshakes == [one.quic_association, two.quic_association]
+        assert not handshakes[0].session_resumed and handshakes[1].session_resumed
+        assert one.connection_group is not two.connection_group
+        assert first.connection_group is not second.connection_group
+        assert not pre.connection_context._quic_associations
+        clone = await clone_pool(first, stack)
+        await clone.send(b"clone")
+        three = await accept()
+        await expect(three, b"clone")
+        assert first.connection_group is clone.connection_group
+        assert one.connection_group is three.connection_group
+        assert len(handshakes) == 2
+        first.set_property("keepAliveTimeout", 2)
+        assert clone.get_property("keepAliveTimeout") == 2
+        assert second.get_property("keepAliveTimeout") == "Disabled"
+
+
+@HOSTS
+async def test_live_reuse_requires_opt_in_from_both_initiates(host, handshakes):
+    async with standard_service("quic", host) as (pre, accept, stack):
+        associations = []
+        for enabled in (False, True, False, True):
+            pre.set_property(REUSE, enabled)
+            client = await connect(pre, stack, b"hello")
+            await expect(await accept(), b"hello")
+            associations.append(client.quic_association)
+        assert len(set(associations)) == len(handshakes) == 3
+        assert associations[1] is associations[3]
 
 
 @HOSTS

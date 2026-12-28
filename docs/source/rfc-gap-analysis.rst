@@ -183,7 +183,7 @@ Cross-RFC status
        and strict DNS over HTTPS on Linux and macOS. Linux also discovers plain and named strict TLS
        resolvers from systemd-resolved and Darwin reads configd's
        interface-scoped unicast resolver table. Cross-Initiate QUIC stream
-       reuse is supported. Reuse of entire socket pools, native multipath,
+       reuse is an opt-in extension only. Reuse of entire socket pools, native multipath,
        broader throughput estimation, and several optional transport mappings remain
        absent or shallow.
 
@@ -1119,15 +1119,22 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        loss is signaled locally, not inferred from missing replies.
        QUIC retains the authenticated association and supports
        only local handover, not arbitrary remote redirection.
-       Independent Initiates can reserve streams on a compatible live QUIC
-       association in one ConnectionContext, not borrow another group's
-       pool or rate limits. ``tests/test_quic_reuse.py`` counts peer handshakes
+       Section 4.5 limits multiplexing to one Connection Group. Independent
+       Initiates normally create separate associations even when TLS resumes.
+       Only the nonstandard ``_pytaps.quicReuseAssociation`` extension permits
+       two opted-in Initiates to share a live association across groups.
+       ``tests/test_quic_reuse.py`` counts peer handshakes
        over IPv4 and IPv6 and checks policy and VPN separation, isolation,
        reservation failure, racing, cancellation and last-stream cleanup.
        Active migration, DATAGRAMs and incompatible packet settings require
        separate associations. Concurrent cold handshakes are not merged.
-       Pools are bounded to 16 members each and cannot recover a
-       lost QUIC association or detect silent UDP loss.
+       ``tests/test_quic_pool_recovery.py`` verifies authenticated replacement
+       after association loss, including shared recovery among cloned pools,
+       same-interface network changes, VPN withdrawal, cancellation, rate
+       budget preservation and no replay after an acknowledged wire prefix.
+       This is a new association to the original peer, not remote redirection
+       or a promise to recover arbitrary application protocol state.
+       Pools are bounded to 16 members each and cannot detect silent UDP loss.
    * - Path changes and migration
      - ``partial``
      - Advisories, path snapshots, and re-establishment suggestions exist.

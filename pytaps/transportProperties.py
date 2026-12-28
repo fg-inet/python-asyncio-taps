@@ -19,6 +19,7 @@ PROPERTY_ALIASES = {
     "perMessageReliability": "perMsgReliability",
     "_pytaps.quic-stream-type": "_pytaps.quicStreamType",
     "_pytaps.quic-transport-mode": "_pytaps.quicTransportMode",
+    "_pytaps.quic-reuse-association": "_pytaps.quicReuseAssociation",
     "preserve-order": "preserveOrder",
     "zero-rtt-msg": "zeroRttMsg",
     "per-msg-checksum-len-send": "fullChecksumSend",
@@ -121,6 +122,7 @@ CONNECTION_PROPERTY_DEFAULTS = {
 PROTOCOL_PROPERTY_DEFAULTS = {
     "_pytaps.quicStreamType": "Auto",
     "_pytaps.quicTransportMode": "Stream",
+    "_pytaps.quicReuseAssociation": False,
 }
 
 PROTOCOL_ENUM_VALUES = {
@@ -557,10 +559,11 @@ def get_backend_property_support(protocol_name, transport_properties=None):
 class TransportProperties:
     """Handle RFC 9622 Selection and Connection Properties.
 
-    PyTAPS also accepts two protocol-specific QUIC creation properties:
+    PyTAPS also accepts protocol-specific QUIC creation properties:
     ``_pytaps.quicStreamType`` (``Auto``, ``Bidirectional``, or
     ``Unidirectional``) and ``_pytaps.quicTransportMode`` (``Stream`` or
-    ``Datagram``). They use the RFC 9622 implementation-specific namespace
+    ``Datagram``). ``_pytaps.quicReuseAssociation`` opts into live sharing
+    across independent groups. They use the RFC 9622 implementation-specific namespace
     because no IETF-stream RFC defines equivalent ``quic.*`` properties.
     Protocol-specific properties configure QUIC only if QUIC is selected;
     they do not participate in protocol selection and are fixed once a
@@ -714,6 +717,10 @@ class TransportProperties:
 
     @staticmethod
     def _validate_protocol_value(prop, value):
+        if prop == "_pytaps.quicReuseAssociation":
+            if not isinstance(value, bool):
+                raise ValueError(f"{prop} must be a Boolean")
+            return value
         if not isinstance(value, str):
             raise ValueError(f"{prop} must be an Enumeration")
         normalized = {

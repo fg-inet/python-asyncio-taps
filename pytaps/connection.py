@@ -1797,6 +1797,9 @@ class Connection:
         Connection per association because DATAGRAM frames have no stream or
         application-flow identifier.
         """
+        return await self._clone(framer, connection_properties)
+
+    async def _clone(self, framer=None, connection_properties=None, *, framers=None):
         template = self._originating_preconnection.clone()
         # A pool pins each private open separately. Keep its original
         # Endpoint constraints for future path discovery and handover.
@@ -1816,7 +1819,10 @@ class Connection:
                 template.local_endpoints[0].with_port(0)
         template.transport_properties = self.transport_properties.clone()
         template.message_properties = deepcopy(self.message_properties)
-        if framer is not None:
+        if framers is not None:
+            # A recovering sibling pool may have its own entire Framer stack.
+            template.framers = list(framers)
+        elif framer is not None:
             template.framers = []
             template.add_framer(framer)
         protocol_specific_properties = set()

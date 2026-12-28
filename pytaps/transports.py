@@ -579,6 +579,7 @@ class QuicAssociationManager:
         self._stream_open_lock = asyncio.Lock()
         self._opening_clones = set()
         self._prepared_client = None
+        self.negotiated_alpn = None
         self._reuse_key = None
         self._registry = None
         self._write_budget_lock = asyncio.Lock()
@@ -1581,7 +1582,7 @@ class QuicAssociationManager:
         )
 
     @classmethod
-    def _client_settings(cls, connection, remote):
+    def _client_settings(cls, connection, remote, local):
         configuration = _build_quic_configuration(connection, is_client=True)
         if remote.binding:
             configuration.alpn_protocols = remote.binding.offers(connection.security_parameters, remote)["quic"]
@@ -1591,22 +1592,34 @@ class QuicAssociationManager:
             getattr(connection.security_parameters, "server_name", None)
             or remote.host_name or remote.socket_address()
         )
-        return configuration, cls._client_session_ticket_key(connection, remote, configuration)
+        ticket_key = cls._client_session_ticket_key(connection, remote, configuration)
+        if ticket_key is not None:
+            # Named views include their attachment in the peer key. A
+            # plain interface can change networks without changing address.
+            ctx = connection.connection_context
+            interface = local.interface if local else None
+            if interface:
+                policy = ctx.interface_policy.get(interface, {})
+                scope = (interface, policy.get("pvdId"), ctx.get_network_id(interface, endpoint=local))
+            else:
+                scope = (None, ctx.system_policy_generation)
+            ticket_key = (*ticket_key, scope)
+        return configuration, ticket_key
 
     @classmethod
     async def client_candidate(cls, connection, local, remote, dns_view):
         """Only consult live associations after candidate resolution and path validation."""
-        configuration, ticket_key = cls._client_settings(connection, remote)
+        configuration, ticket_key = cls._client_settings(connection, remote, local)
         properties = connection.transport_properties
         context = connection.connection_context
         key = None
-        if (ticket_key is not None
+        # RFC 9623 section 4.5: Clone multiplexes within a Connection Group.
+        # Independent Initiates must both opt in to the PyTAPS extension.
+        if (properties.get("_pytaps.quicReuseAssociation") and ticket_key is not None
                 and not properties.get("isolateSession") and properties.get("multipath") != "Active"
                 and properties.get("_pytaps.quicTransportMode") != "Datagram"):
-            network = (context.get_network_id(local.interface, local_address=local.address, endpoint=local)
-                       if local else context.system_policy_generation)
             key = (ticket_key, remote._identifiers(), local._identifiers() if local else None,
-                   network, dns_view, properties.get("multipath"))
+                   dns_view, properties.get("multipath"))
             for existing in tuple(context._quic_associations):
                 if existing._reuse_key != key or not existing._can_join(connection):
                     continue
@@ -1744,6 +1757,7 @@ class QuicAssociationManager:
 
     def handshake_completed(self, event):
         self.handshake_complete = True
+        self.negotiated_alpn = getattr(event, "alpn_protocol", None)
         self.session_resumed = bool(event.session_resumed)
         self.early_data_accepted = bool(event.early_data_accepted)
         if (
@@ -2317,7 +2331,7 @@ class QuicAssociationManager:
             remote_endpoint = remote_endpoint or connection.remote_endpoint
             local_endpoint = local_endpoint or connection.local_endpoint
             configuration, self._session_ticket_key = (
-                self._prepared_client or self._client_settings(connection, remote_endpoint)
+                self._prepared_client or self._client_settings(connection, remote_endpoint, local_endpoint)
             )
             self._prepared_client = None
             remote_host = (
@@ -5100,6 +5114,7 @@ class QuicTransport(FramedStreamTransport):
         self._raw_closed = False
         self._peer_event_task = None
         self._peer_error = None
+        self.association_lost = False
         self._draining_receives = False
         if self.framer_stack is not None:
             # A passive Framer may decode peer input before the stream is committed.
@@ -5630,6 +5645,9 @@ class QuicTransport(FramedStreamTransport):
     def association_terminated(self, error):
         if self._raw_closed and self.connection._is_terminal():
             return
+        # A local last-stream close can also tear down the association.
+        # Only members still using it at termination need pool recovery.
+        self.association_lost = not self._raw_closed and not self.connection._close_requested
         # Association termination can cancel a concurrent stream cleanup
         # before it has published its terminal event.
         error = error or self._peer_error

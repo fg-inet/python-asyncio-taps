@@ -56,6 +56,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         self._joining = None
         self._reapers = set()
         self._handover = None
+        self._recovering = None
         self._migration_lock = asyncio.Lock()
         self._path_update = asyncio.Event()
         # Only application-supplied targets may become backups. PathChange
@@ -98,9 +99,13 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         # public Receive budget. Only application delivery consumes it.
         template.transport_properties.default_property("maxRecvRate")
         template.connection_context = owner.connection_context.isolated()
-        if not owner.transport_properties.get("isolateSession"):
-            # Share discovery of live associations, not tickets, history,
-            # Connection Groups or the public pool's rate windows.
+        # A ticket resumes authentication on a *new* association. An owner
+        # isolated at Initiate already has a private cache. If isolation was
+        # enabled later, do not import tickets from its old shared context.
+        isolated = owner.transport_properties.get("isolateSession")
+        if not isolated or self._policy_context is not None:
+            template.connection_context._quic_client_session_tickets = owner.connection_context._quic_client_session_tickets
+        if owner.transport_properties.get("_pytaps.quicReuseAssociation") and not isolated:
             template.connection_context._quic_associations = owner.connection_context._quic_associations
         if self.concurrent:
             # Only the public pool schedules parallel paths. Never let a
@@ -315,6 +320,12 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             return
         if self._policy_context is not None:
             self.connection.connection_context._copy_policy_from(self._policy_context)
+        if self._recovering is not None:
+            try:
+                self._recovery_endpoint()
+            except (OSError, ValueError) as error:
+                self.connection.abort(error)
+            return
         if self._joining is not None:
             endpoint, candidate, peer = self._joining
             if not any(path._identifiers() == endpoint._identifiers() and target._identifiers() == peer._identifiers()
@@ -356,9 +367,12 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
             owner._record_event("pool_member_lost", remaining=self.size, error=str(error))
         if self._handover is not None:
             if owner.protocol == "quic" and not self._live:
+                # The old path was withdrawn and the new one isn't validated.
                 owner.abort(ConnectionError(f"QUIC association lost during pool handover: {error}"))
             return
         if not self._live:
+            if owner.protocol == "quic" and member.transports[0].association_lost and self._start_quic_recovery(member):
+                return
             if not self._start_handover():
                 owner.abort(ConnectionError(f"All pool members failed: {error}"))
             return
@@ -469,6 +483,97 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         task = self.loop.create_task(self._release(member))
         self._reapers.add(task)
         task.add_done_callback(self._reapers.discard)
+
+    def _start_quic_recovery(self, lost):
+        owner = self.connection
+        if (owner.state is not ConnectionState.ESTABLISHED or owner._close_requested
+                or owner._sent_final_message or owner._received_final_message
+                or not owner.security_parameters.require_peer_authentication):
+            return False
+        # A failed association is not a migration. Keep only the public
+        # queues and rate windows. Already assigned Sends finish on 'lost'.
+        if self._repair is not None:
+            self._repair.cancel()
+        self._recovering = lost
+        self._handover = self.loop.create_task(self._recover_quic())
+        owner._system_policy_adaptation_task = self._handover
+        owner._record_event("pool_recovery_started", previous=owner._current_path.copy())
+        return True
+
+    def _recovery_endpoint(self):
+        owner = self.connection
+        lost = self._recovering
+        peer = owner.remote_endpoint
+        endpoint = owner.local_endpoint.clone()
+        constraint = owner._system_policy_endpoint_constraint(endpoint)
+        if (owner._remote_withdrawn or peer.discovered_service or peer._nat64
+                or not self._same_peer(peer, lost.remote_endpoint) or constraint is False
+                or not self._same_scope(endpoint) or not self._permits_local_path(peer, endpoint)):
+            raise ConnectionError("QUIC recovery requires the original peer and network")
+        self._validate_path(lost, owner.connection_context)
+        if self._policy_context is not None:
+            self._validate_path(lost, self._policy_context)
+        # A selected ephemeral port is not a bind constraint.
+        endpoint.port = (constraint.effective_port("quic") if constraint else 0) or 0
+        return endpoint
+
+    async def _recover_quic(self):
+        owner = self.connection
+        member = None
+        try:
+            # Publish the admission barrier before an eager clone can finish.
+            await asyncio.sleep(0)
+            async with asyncio.timeout(self.REPAIR_TIMEOUT):
+                if self._repair is not None:
+                    await asyncio.gather(self._repair, return_exceptions=True)
+                    self._repair = None
+                # All public clones lost the same association. Only the first
+                # needs a handshake; the others clone its replacement stream.
+                async with self._migration_lock:
+                    endpoint = self._recovery_endpoint()
+                    anchor = next((m for c in owner.grouped_connections() if c._pool and c is not owner
+                                   for m in c._pool._live if m._can_send() and m._can_receive()), None)
+                    if anchor is None:
+                        member = await self._connect_path(endpoint)
+                        # The pinned replacement socket is not a permanent
+                        # restriction on subsequent validated handovers.
+                        old = self._recovering.quic_association
+                        new = member.quic_association
+                        new._migration_locals = old._migration_locals
+                        new._migration_remote = old._migration_remote
+                        new._migration_dns_names = old._migration_dns_names
+                    else:
+                        member = await anchor._clone(
+                            framers=owner._originating_preconnection.framers,
+                            connection_properties={"connPriority": owner.transport_properties.get("connPriority")},
+                        )
+                    self._recovery_endpoint()
+                    if (self._stopping or owner._close_requested or not member._can_send() or not member._can_receive()
+                            or not self._primary(member) or not self._permitted_peer(member)
+                            or member.quic_association.negotiated_alpn != self._recovering.quic_association.negotiated_alpn):
+                        raise ConnectionError("QUIC recovery changed path, peer or application protocol")
+                    self._sync_properties(member)
+                    self._members.append(member)
+                    self._admit(member)
+                    self._select_path(member)
+                    member = None
+                    self._update_effects()
+                    self._recovering = self._handover = None
+                    self._schedule_repair()
+                    owner._record_event("pool_recovered", current=owner._current_path.copy())
+                    self._release_held()
+        except asyncio.CancelledError:
+            # A second association loss can cancel a pending stream Clone
+            # independently of Close/Abort on this public pool.
+            if not self._stopping and not owner._close_requested and not owner._is_terminal():
+                owner.abort(ConnectionError("QUIC pool recovery interrupted"))
+            raise
+        except Exception as error:
+            owner.abort(ConnectionError(f"QUIC pool recovery failed: {error or 'timeout'}"))
+        finally:
+            if member is not None:
+                self._discard(member, "QUIC recovery not admitted")
+            self._recovering = None
 
     def _start_handover(self):
         owner = self.connection
@@ -593,6 +698,10 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
     async def _connect_path(self, endpoint, target=None):
         owner = self.connection
         template = self._template()
+        if self._recovering is not None:
+            # Start a new association, even for an opted-in pool. No live
+            # cross-group join and no application data in the handshake.
+            template.transport_properties.default_property("_pytaps.quicReuseAssociation")
         target = target or owner.remote_endpoint
         peer = target.clone().with_protocol(owner.protocol)
         template.remote_endpoints = [network_views.pin(peer, endpoint)]
@@ -877,6 +986,7 @@ class PooledTransport(FramedPayloadReceiver, StreamTransport):
         if self._handover is not None:
             await asyncio.gather(self._handover, return_exceptions=True)
             self._handover = None
+        self._recovering = None
         if self._policy_context is not None:
             self._policy_context._policy_dependents.discard(self.connection)
             self._policy_context = None

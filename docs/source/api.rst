@@ -257,7 +257,8 @@ at a time until the requested size is restored. Each attempt has a ten-second
 timeout. Retries back off from 100 ms to five seconds. A replacement must
 use an authorized destination, protocol, security configuration and network view.
 With ``isolateSession``, withdrawing the originating view still stops use
-of that view. By default, loss of the last member fails the Connection.
+of that view. Losing the last member normally fails the Connection. Loss
+of a QUIC association is handled separately, as described below.
 Close and Abort cancel pending repairs.
 
 ``maxSendRate`` and ``maxRecvRate`` each apply to the entire pool, in
@@ -325,9 +326,8 @@ Connection can move to another eligible address or interface. TCP, TLS/TCP
 and UDP try other local paths to the current peer, then compatible numeric
 Remote Endpoints supplied by the application. An explicit ``remove_remote``
 skips the withdrawn peer. A successful open becomes the primary and the pool
-replenishes around it. QUIC validates a new path
-on the existing association and keeps its streams; it cannot recover a dead
-association. A healthy path is not preempted when an old interface returns.
+replenishes around it. QUIC validates a new path on the existing association
+and keeps its streams. A healthy path is not preempted when an old interface returns.
 Neither ``Disabled`` (the Initiate default) nor ``Passive`` starts handover.
 
 The protocol, address family, security settings and configured
@@ -343,6 +343,34 @@ rate budgets survive a successful switch. Observe ``on_path_change`` or
 ``get_property("systemPolicyAdaptationInProgress")``. If recovery fails,
 the Connection reports a connection error. This is handover, not concurrent
 use of several paths or detection of silent UDP packet loss.
+
+QUIC pool recovery
+~~~~~~~~~~~~~~~~~~
+
+When an established, authenticated QUIC pool loses its entire association,
+PyTAPS attempts a new handshake on the same permitted local path to the
+same peer. This is not migration and does not require active multipath.
+The replacement may resume TLS but sends no queued application data in
+0-RTT. It must negotiate the original ALPN and pass the original security
+and network constraints. A withdrawn VPN, rejected authentication, or an
+Endpoint needing fresh DNS-SD or NAT64 discovery prevents recovery.
+
+The public Connection stays established while the first stream is replaced,
+with a ten-second timeout. Observe ``pool_recovery_started`` and
+``pool_recovered`` in the event history. Cloned pools coordinate a single
+replacement association and replenish their remaining streams normally.
+Pending Receives and rolling rate charges survive. New Sends can wait or
+expire during recovery. **A Send already assigned to a failed stream is
+never replayed**, even if marked safely replayable. A Sent event does not
+guarantee peer delivery. Applications needing confirmation should use
+their own acknowledgments.
+
+Failure to restore a first stream terminates the affected pool. Closing or
+aborting cancels recovery. Association loss during a pending migration fails
+the pool rather than reconnecting on an unvalidated path.
+A reset of one stream is ordinary member loss;
+resetting every stream does not request another handshake. Non-pooled QUIC
+Connections are not transparently replaced.
 
 Live Endpoint changes
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1706,9 +1734,20 @@ also requires fresh authentication. Set the session cache capacity or
 lifetime to zero to disable reuse. The server may decline a ticket;
 the Connection then establishes with a full handshake under the same policy.
 
-For QUIC streams, a later Initiate in the same ``ConnectionContext`` can
-open a new stream **without another handshake**. This applies to both
-ordinary and pooled Initiates. PyTAPS first resolves and validates the
+By default, independent QUIC Initiates use separate associations, even in
+one ``ConnectionContext``. A resumed handshake still creates a new association.
+Use ``Clone`` to multiplex streams within a Connection Group
+(`RFC 9623 Section 4.5 <https://www.rfc-editor.org/rfc/rfc9623.html#section-4.5>`__).
+Private streams within a single pool also share their association.
+
+As a **nonstandard PyTAPS extension**, both Initiates can opt into sharing
+a compatible live association without another handshake. Enable this on
+each Preconnection before initiating::
+
+    preconnection.set_property("_pytaps.quicReuseAssociation", True)
+
+This applies to both ordinary and pooled Initiates in the same
+``ConnectionContext``. PyTAPS first resolves and validates the
 candidate as usual. The destination, peer identity, ALPN offer, trust
 policy, local binding and network view must match. Sharing is local to
 one event loop. Parallel cold starts do not wait for each other's handshakes.
@@ -1721,9 +1760,8 @@ or a failed reservation permits a fresh handshake before Framer Start;
 losing the association fails its active streams, without replaying Sends.
 
 Set ``preconnection.set_property("isolateSession", True)`` **before**
-Initiate to require a private association. Clones still share it. Use this
-when the application protocol requires its own association, a raw QUIC
-DATAGRAM channel, or independent control of packet marking or keep-alive.
+Initiate to override the extension and also isolate session tickets.
+Clones still share the group's association and session state.
 DATAGRAM and active-migration Initiates do not share associations across
 groups. Incompatible packet policies select separate associations at open;
 conflicting changes or DATAGRAM clones on a shared association raise
@@ -1733,7 +1771,7 @@ QUIC session tickets are stored in the shared ``ConnectionContext``. Reusing
 the same Preconnection, or otherwise sharing its ConnectionContext, therefore
 allows a later association to resume the authenticated session. The cache is
 bounded, expires tickets, consumes each ticket at most once, and keys client
-tickets by peer and security policy. ``isolateSession`` creates a context that
+tickets by peer, network and security policy. ``isolateSession`` creates a context that
 does not inherit those tickets.
 
 A client with a local identity, disabled session cache or trust verification
