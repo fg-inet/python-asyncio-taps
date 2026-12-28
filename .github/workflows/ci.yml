@@ -209,6 +209,22 @@ jobs:
         run: |
           python -m ruff check .
 
+      - name: Verify external PSK authentication, racing and ticket isolation
+        if: matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          set -o pipefail
+          python -c 'from pytaps import tls_psk; assert tls_psk.available(), "PSK callbacks required for this job"'
+          log="$RUNNER_TEMP/external-psk.log"
+          status=0
+          timeout 90s python -u -m pytest -v --timeout=15 -W error --tb=short --show-capture=no \
+            tests/test_external_psk.py 2>&1 | tee "$log" || status=$?
+          if [[ "$status" != 0 ]]; then
+            sed -n -E 's@^(FAILED|ERROR) (tests/[^ ]+).*@::error title=PSK regression::\2@p' "$log"
+            awk '/^tests\// { test=$1 } END { print "::error title=Last PSK test::" test }' "$log"
+            exit "$status"
+          fi
+
       - name: Verify interrupted stream Sends and scheduler backpressure
         shell: bash
         run: |
@@ -370,9 +386,9 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          timeout 10m python -m pytest -v -W error 2>&1 | tee "$RUNNER_TEMP/pytest.log" || status=$?
+          timeout 10m python -u -m pytest -v --timeout=90 -W error 2>&1 | tee "$RUNNER_TEMP/pytest.log" || status=$?
           if [[ "$status" == 124 ]]; then
-            tail -5 "$RUNNER_TEMP/pytest.log" | tr '\n' '|' | sed 's/^/::error title=Test timeout::/'
+            awk '/^tests\// { test=$1 } END { print "::error title=Test timeout::" test }' "$RUNNER_TEMP/pytest.log"
           fi
           if [[ "$status" != 0 ]]; then
             sed -n -E 's@^(FAILED|ERROR) (tests/.*)@::error title=pytest \1::\2@p' "$RUNNER_TEMP/pytest.log"

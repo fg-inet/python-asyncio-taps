@@ -413,7 +413,8 @@ async def test_psk_filters_versions_algorithms_and_certificates():
     (None, IDENTITY), (b"", IDENTITY), (b"short", IDENTITY), ("not bytes", IDENTITY),
     (bytes(257), IDENTITY), (bytes(32), ""), (bytes(32), None), (bytes(32), "a\x00b"),
     (bytes(32), "a" * 257), (bytes(32), b"wrong type"),
-])
+], ids=["missing-key", "empty-key", "short-key", "non-binary-key", "long-key",
+        "empty-identity", "missing-identity", "nul-identity", "long-identity", "non-text-identity"])
 def test_invalid_replacement_does_not_remove_existing_psk(key, identity):
     params = taps.SecurityParameters().add_pre_shared_key(secrets.token_bytes(32), IDENTITY)
     original = params.pre_shared_key
