@@ -5,7 +5,7 @@ import re
 import ssl
 from functools import cache
 
-from . import handshake_policy
+from . import handshake_policy, tls_psk
 from .utility import setup_logger
 
 logger = setup_logger(__name__, "magenta")
@@ -139,6 +139,8 @@ class SecurityParameters:
         versions = self.tls_versions()
         if self.unsupported_handshake_parameters():
             return set()
+        if self.pre_shared_key is not None:
+            return {"tls-tcp"}
         if self.mode == "disabled":
             if versions:
                 raise ValueError("Disabled security cannot enforce allowed TLS versions")
@@ -164,7 +166,7 @@ class SecurityParameters:
     def unsupported_handshake_parameters(self):
         return [name for name, supplied in (
             ("securityAlgorithms", bool(self.security_algorithms)),
-            ("preSharedKey", self.pre_shared_key is not None),
+            ("preSharedKey", self.pre_shared_key is not None and tls_psk.policy(self) is None),
             ("privateKeyCallbackHandle", self.private_key_callback_handle is not None),
         ) if supplied]
 
@@ -252,9 +254,21 @@ class SecurityParameters:
         self.signature_algorithms = signatures
         return self
 
-    def add_pre_shared_key(self, pre_shared_key):
-        self.pre_shared_key = pre_shared_key
-        logger.info("Configured pre-shared key.")
+    def set_pre_shared_key(self, key, identity=None):
+        """Replace an external key and its peer-visible identity, or clear both with None."""
+        if key is None and identity is None:
+            self.pre_shared_key = None
+        else:
+            self.pre_shared_key = tls_psk.Credential(key, identity)
+        return self
+
+    def add_pre_shared_key(self, pre_shared_key, identity=None):
+        if identity is None:
+            # The old YANG input has no PSK identity. Keep it ineligible
+            # without retaining its secret or treating it as no restriction.
+            self.pre_shared_key = "[missing identity]"
+            return self
+        return self.set_pre_shared_key(pre_shared_key, identity)
 
     def add_private_key(self, private_key):
         self.private_key = private_key
@@ -356,7 +370,7 @@ class SecurityParameters:
     @staticmethod
     def supported_cipher_suites():
         """Exact configurable suite names; availability also depends on the candidate."""
-        return tuple(sorted(_QUIC_SUITES.union(*_default_cipher_names().values())))
+        return tuple(sorted(_QUIC_SUITES.union({tls_psk.TLS12_SUITE}, *_default_cipher_names().values())))
 
     @property
     def cipher_suites(self):
@@ -386,6 +400,9 @@ class SecurityParameters:
 
     def tcp_cipher_policy(self, context=None):
         """Allowed suites by usable TLS version for an explicit allowlist."""
+        if self.pre_shared_key is not None:
+            selected = tls_psk.policy(self)
+            return {selected[0]: selected[1]} if selected else {}
         versions = self.tls_versions()
         policy = {}
         for version, label in ((ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")):

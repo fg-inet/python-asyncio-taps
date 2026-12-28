@@ -2028,6 +2028,12 @@ class StreamHandler(asyncio.Protocol):
     def connection_made(self, transport):
         # asyncio creates the protocol before the TLS handshake. If it
         # fails, there may be no connection_lost to detach a TAPS group.
+        if self.protocol_name == "tls-tcp" and self.listener.security_parameters.pre_shared_key is not None:
+            from .tls_psk import authenticated
+
+            if not authenticated(transport.get_extra_info("ssl_object"), self.listener.security_parameters):
+                transport.abort()
+                return
         self.connection = self.listener._new_connection()
         if self.local_endpoint is not None:
             self.connection.local_endpoint = self.local_endpoint.clone()

@@ -6517,6 +6517,13 @@ class TcpTransport(FramedStreamTransport):
         # Check if its an incoming or outgoing connection
         if self.connection.active:
             security_parameters = self.connection.security_parameters
+            if self.protocol_name == "tls-tcp" and security_parameters and security_parameters.pre_shared_key is not None:
+                from .tls_psk import authenticated
+
+                if not authenticated(transport.get_extra_info("ssl_object"), security_parameters):
+                    self._open_error = ssl.SSLError("TLS peer did not authenticate with the external PSK")
+                    transport.abort()
+                    return
             if self.protocol_name == "tls-tcp" and security_parameters and any(security_parameters.algorithm_policy):
                 from .tls_policy import PolicyTLSObject
 

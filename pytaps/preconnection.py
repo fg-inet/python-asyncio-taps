@@ -226,6 +226,11 @@ class Preconnection:
 
         if is_listener is None:
             is_listener = bool(self.local_endpoints and not self.remote_endpoints)
+        if alpn_protocols is None:
+            alpn_protocols = self.security_parameters.alpn_protocols
+        if self.security_parameters.pre_shared_key is not None:
+            from .tls_psk import build_context
+            return build_context(self.security_parameters, is_listener, alpn_protocols)
         if is_listener:
             security_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         else:
@@ -274,8 +279,6 @@ class Preconnection:
             # newer OpenSSL releases, so keep chain verification enabled but relax
             # strict profile checks for explicit custom trust anchors.
             security_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        if alpn_protocols is None:
-            alpn_protocols = self.security_parameters.alpn_protocols
         if alpn_protocols:
             security_context.set_alpn_protocols(alpn_protocols)
         if versions:
@@ -494,11 +497,11 @@ class Preconnection:
                 supported.add("udp")
             available.intersection_update(supported)
         if (
-            not security.require_peer_authentication
+            security.pre_shared_key is None and not security.require_peer_authentication
             and self.transport_properties.get("peerAuthentication") is PreferenceLevel.REQUIRE
         ):
             return set()
-        if listener and not (security.identity or security.public_key):
+        if listener and not (security.identity or security.public_key or security.pre_shared_key is not None):
             available.difference_update(("tls-tcp", "quic"))
         return available
 

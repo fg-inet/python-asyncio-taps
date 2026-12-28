@@ -64,7 +64,7 @@ TLS/TCP is ineligible, but QUIC can still negotiate it. An explicit list
 never permits a plaintext fallback. Pass ``None`` to restore the defaults.
 An explicit TLS version list, required peer authentication, a certificate
 pin or a trust veto likewise excludes opportunistic plaintext. Generic
-algorithm lists, external PSKs and external signing handles can be represented
+algorithm lists and external signing handles can be represented
 but cannot currently be used to establish or listen. PyTAPS reports a
 configuration error rather than using a different credential.
 
@@ -91,6 +91,42 @@ after version and suite filtering, that candidate is ineligible. For example,
 ``rsa_pkcs1_sha256`` alone excludes TLS 1.3 and QUIC. There is no plaintext
 fallback. Changing either list partitions TLS/TCP sessions, QUIC tickets
 and opt-in live QUIC association reuse.
+
+For external PSK authentication on **TLS/TCP**, provision both endpoints
+out of band with the same random key and identity. Use a separate key per
+peer pair, role assignment and TLS version. For example, with an application
+that supplies ``key_bytes`` and ``identity``::
+
+    security = taps.SecurityParameters()
+    security.set_pre_shared_key(key_bytes, identity)
+    pre = taps.Preconnection(remote_endpoint=remote, security_parameters=security)
+    connection = await pre.initiate(timeout=5)
+
+The listener uses the same configuration with a local endpoint and
+``listen()`` instead of a certificate. The key must be 16 to 256 random
+bytes, not a password. The identity is a nonempty string without NUL
+(at most 256 UTF-8 bytes). The identity is visible to the peer and may
+be visible on the wire. Neither value appears in configuration snapshots.
+See `RFC 9622 Section 6.3.7 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.7>`__
+and `RFC 9257 <https://www.rfc-editor.org/rfc/rfc9257.html>`__.
+
+This requires Python 3.13 or later with ``ssl.HAS_PSK`` and both PSK
+callbacks. The default is TLS 1.3 with a SHA-256 suite. For TLS 1.2 set
+``security.set_allowed_security_protocols(["TLS1.2"])`` explicitly;
+the provider must support ``ECDHE-PSK-CHACHA20-POLY1305``. Selecting both
+versions with one key is rejected. Missing provider support, incompatible
+suite restrictions, certificate credentials or verification policies,
+explicit group or signature lists, and a key without an identity do not
+permit fallback to other authentication methods, QUIC or plaintext.
+
+Within one race, TCP connections compete before one candidate offers the
+PSK. If its authentication fails, start a new Initiate rather than offering
+the identity to another candidate automatically. PSK connections do not
+use TLS tickets or 0-RTT application data. To rotate credentials, call
+``pre.security_parameters.set_pre_shared_key(new_key, new_identity)``
+before the next Initiate or Listen. Existing Connections and Listeners
+retain their original configuration; restart the Listener to change what
+it accepts. ``set_pre_shared_key(None)`` explicitly clears the requirement.
 
 To specify a Certificate Authority to trust or to set a certificate as the local identity, set SecurityParameters as follows::
 

@@ -208,6 +208,7 @@ class Connection:
         self._queued_messages = []
         self._race_gates = []
         self._race_stats = {}
+        self._psk_claimed = False
         self._final_message_id = None
         self._sent_final_message = False
         self._received_final_message = False
@@ -2800,7 +2801,9 @@ class Connection:
                 if cached:
                     transport._tls_offered_id = cached[1].id
             try:
-                if candidate_local and candidate_local._attachment:
+                scoped = candidate_local and candidate_local._attachment
+                psk = candidate.protocol == "tls-tcp" and parameters.pre_shared_key is not None
+                if scoped or psk:
                     # The kernel Fast Open cookie cache is not partitioned
                     # by logical view. Never issue an unscoped early SYN.
                     if candidate.protocol == "tcp":
@@ -2808,14 +2811,27 @@ class Connection:
                             raise NotImplementedError("TCP Fast Open cannot isolate network views")
                         transport.fast_open_unavailable = True
 
-                    async def connect_scoped():
+                    async def connect_socket():
                         sock = socket.socket(candidate.address_family, socket.SOCK_STREAM)
                         try:
                             sock.setblocking(False)
-                            network_views.bind_socket(sock, candidate_local._attachment)
-                            sock.bind(local_address_to_use)
+                            if scoped:
+                                network_views.bind_socket(sock, candidate_local._attachment)
+                            if local_address_to_use is not None:
+                                sock.bind(local_address_to_use)
                             await self.loop.sock_connect(sock, (candidate_remote.socket_address(), candidate_remote.port))
-                            network_views.current(self.connection_context, candidate_local)
+                            if scoped:
+                                network_views.current(self.connection_context, candidate_local)
+                            if psk:
+                                # Race TCP connects, not PSK offers (RFC 9623 section 5.3).
+                                # Claim once before handing the socket to TLS, even if
+                                # authentication fails or the handshake is cancelled.
+                                if self._psk_claimed or self.state is not ConnectionState.ESTABLISHING:
+                                    raise asyncio.CancelledError
+                                self._psk_claimed = True
+                                for task in self.pending:
+                                    if task is not asyncio.current_task():
+                                        task.cancel()
                             with offer_session(context, server_hostname, cached):
                                 return await self.loop.create_connection(
                                     lambda: transport, sock=sock,
@@ -2828,7 +2844,7 @@ class Connection:
                             raise
 
                     # Once asyncio accepts the fd, only its transport may close it.
-                    return await _open_asyncio_candidate(connect_scoped(), transport)
+                    return await _open_asyncio_candidate(connect_socket(), transport)
                 if candidate.protocol == "tcp":
                     entry = self._tcp_fast_open_entry()
                     if entry is not None:

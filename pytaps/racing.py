@@ -408,6 +408,12 @@ class CandidateRace:
                 self._watch_expiry()
             self._start()
             while conn.state is ConnectionState.ESTABLISHING:
+                if not gather_only and conn._psk_claimed:
+                    # The single PSK leaf owns this race. Do not start more
+                    # handshakes or wait for DNS after it has finished.
+                    if self.attempts:
+                        await asyncio.wait(self.attempts)
+                    break
                 if not gather_only:
                     self._schedule_synthesis()
                 self._advance_tiers(gather_only)

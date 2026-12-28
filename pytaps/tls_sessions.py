@@ -49,7 +49,8 @@ def _trust_files(anchors):
 
 
 def trust_scope(params):
-    if (not params.require_peer_authentication or params.trust_verification_callback is not None
+    if (params.pre_shared_key is not None or not params.require_peer_authentication
+            or params.trust_verification_callback is not None
             or params.identity_challenge_callback is not None or params.identity or params.public_key or params.private_key
             or params.session_cache_capacity == 0 or params.session_cache_lifetime == 0):
         return None
@@ -60,7 +61,7 @@ def trust_scope(params):
 
 
 def client_key(params, context, remote, name):
-    if (not name or not isinstance(context, ssl.SSLContext)
+    if (params.pre_shared_key is not None or not name or not isinstance(context, ssl.SSLContext)
             or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
         return None
     trust = getattr(context, "_pytaps_trust_scope", None)

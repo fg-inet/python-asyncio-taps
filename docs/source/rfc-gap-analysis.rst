@@ -267,10 +267,14 @@ Latest correctness fixes
    profile when the initiating socket's baseline changes during the wait.
    Native multicast publications also preserve the Send's profile across
    a blocked retry, restoring the live default before yielding.
-6. **Unsupported security parameters.** A generic algorithm list, external
-   PSK or external signer handle rules out all current backends. Initiate
-   and Listen fail rather than ignoring the request. Configuration and
-   monitoring snapshots do not disclose the supplied PSK.
+6. **External PSKs.** TLS/TCP supports an external key and identity on
+   Python 3.13+ builds with PSK callbacks. ``tests/test_external_psk.py``
+   exercises IPv4 and IPv6 with TLS 1.2 and TLS 1.3, both roles, rejection,
+   rotation, ticket isolation, cancellation, redaction and one offer per
+   race. No PSK support is claimed for QUIC. Missing identity, unsupported
+   policies, generic algorithm lists and external signer handles fail
+   closed. See `RFC 9622 Section 6.3.7 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.7>`__
+   and `RFC 9623 Section 5.3 <https://www.rfc-editor.org/rfc/rfc9623.html#section-5.3>`__.
 
 Previously fixed findings
 -------------------------
@@ -345,7 +349,8 @@ RFC 9621 audit
        verify the requested peer identity, and certificate pins are checked
        separately from PKI trust in live local tests. Security modes and
        version, group, signature and ciphersuite restrictions constrain
-       candidate eligibility. External signing and PSKs remain unsupported.
+       candidate eligibility. External PSKs require TLS/TCP with PSK
+       callbacks. External signing remains unsupported.
    * - Peer independence from TAPS
      - ``verified``
      - TCP, UDP, TLS, QUIC, and multicast use ordinary wire protocols and do
@@ -783,7 +788,7 @@ Security and transport-specific behavior
      - A synchronous trust callback receives peer certificate data and can
        veto client establishment for TLS and QUIC. The TLS identity callback
        can unlock an encrypted local key. This is not a general private-key
-       signing callback. External-signer handles, external PSKs, and the
+       signing callback. External-signer handles and the
        legacy untyped algorithm list are not wired into the handshakes.
        Explicit requests for these unsupported mechanisms are rejected.
        Session-cache capacity and lifetime constrain both the TLS/TCP client
@@ -1256,8 +1261,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        For TLS 1.2 and 1.3, both peers report a resumed second handshake.
        Changing the verified name, trust anchors or pins prevents cross-policy
        reuse. Dynamic trust callbacks and client certificates require full
-       handshakes. TLS early data, application-managed server ticket keys,
-       external PSKs and external signers are not implemented.
+       handshakes. External PSKs authenticate independently of cached
+       tickets. TLS early data, application-managed server ticket keys
+       and external signers are not implemented.
    * - QUIC
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
@@ -1393,9 +1399,9 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.
-2. **Advanced security and implementation breadth.** External PSKs
-   and signing handles need provider-backed handshake tests before
-   enabling them. Managed DNS views,
+2. **Advanced security and implementation breadth.** Multiple local
+   certificate bundles, external signers and QUIC external PSKs need
+   provider-backed handshake tests before enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.

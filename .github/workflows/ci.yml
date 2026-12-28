@@ -100,7 +100,7 @@ jobs:
       - name: Verify TCP and TLS fragmentation capability and recovery
         run: python -m pytest -q -W error tests/test_tcp_fragmentation.py -k 'not capture'
       - name: Verify TLS/TCP and QUIC negotiation, resumption and trust boundaries
-        run: python -m pytest -q -W error tests/test_tls_sessions.py tests/test_handshake_policy.py
+        run: python -m pytest -q -W error tests/test_tls_sessions.py tests/test_handshake_policy.py tests/test_external_psk.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
       - name: Verify incremental dual-stack DNS and bounded candidate racing
