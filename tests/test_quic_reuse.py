@@ -153,7 +153,8 @@ async def test_reservation_failure_before_send_can_retry(host, handshakes, monke
 
 
 @HOSTS
-async def test_shared_stream_loses_race_without_closing_winner_or_original(host, handshakes):
+@pytest.mark.parametrize("peer_loss", [False, True])
+async def test_shared_stream_loses_race_without_closing_winner(host, handshakes, peer_loss):
     entered = asyncio.Event()
 
     async with (service("quic", host) as (pre, accept, stack),
@@ -170,17 +171,32 @@ async def test_shared_stream_loses_race_without_closing_winner_or_original(host,
                     await asyncio.Event().wait()
                 else:
                     await entered.wait()
+                    if peer_loss:
+                        await original.wait_closed(timeout=3)
 
         racing = pre.clone()
         racing.remote_endpoints.append(other.remote_endpoint)
         racing.framers = [Gate()]
-        winner = await connect(racing, stack, b"winner")
+        pending = asyncio.create_task(connect(racing, stack, b"winner"))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if peer_loss:
+                await peer.quic_association.abort_association("peer shutdown during Framer Start")
+            winner = await pending
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
         await expect(await backup(), b"winner")
         assert entered.is_set() and len(handshakes) == 2
         assert winner.quic_association is not association
-        await _wait_until(lambda: len(association.streams_by_id) == 1)
-        await original.send(b"untouched")
-        await expect(peer, b"untouched")
+        if peer_loss:
+            assert association._terminated and not association._client_transports
+            assert association not in pre.connection_context._quic_associations
+        else:
+            await _wait_until(lambda: len(association.streams_by_id) == 1)
+            await original.send(b"untouched")
+            await expect(peer, b"untouched")
 
 
 @HOSTS

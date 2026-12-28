@@ -381,8 +381,9 @@ async def test_association_termination_interrupts_pending_clone(mode):
 
 
 @pytest.mark.parametrize("mode", [STREAM, DATAGRAM], ids=["stream", "datagram"])
-async def test_listener_framer_failure_releases_peer_slot(mode):
+async def test_listener_framer_failure_releases_peer_slot(mode, monkeypatch):
     stopped = []
+    aborting, release = asyncio.Event(), asyncio.Event()
 
     class RejectFirst(taps.Framer):
         async def start(self, connection):
@@ -390,6 +391,15 @@ async def test_listener_framer_failure_releases_peer_slot(mode):
                 raise RuntimeError("inbound setup rejected")
 
         async def stop(self, connection):
+            transport = connection.transports[0]
+            abort = transport.abort
+
+            async def gated_abort(reason):
+                aborting.set()
+                await release.wait()
+                await abort(reason)
+
+            monkeypatch.setattr(transport, "abort", gated_abort)
             stopped.append(connection)
 
     props = _quic_properties()
@@ -401,10 +411,15 @@ async def test_listener_framer_failure_releases_peer_slot(mode):
         survivor = await client.clone()
         failed = client if mode == STREAM else await client.clone(connection_properties=mode)
         await failed.send(b"reject")
-        await _wait_until(lambda: stopped)
-        server = stopped[0]
+        try:
+            await asyncio.wait_for(aborting.wait(), 3)
+            server = stopped[0]
+            assert not server._closed_waiter.done()
+        finally:
+            release.set()
         await server.wait_closed(timeout=3)
         assoc = server.quic_association
+        assert str(server.last_error) == "inbound setup rejected"
         assert server.connection_group is None and not listener._accepted_connections
         assert assoc.datagram_transport is None and not assoc.stream_transports
         assert not assoc._terminated and assoc.anchor_connection is None

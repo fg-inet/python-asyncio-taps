@@ -3181,11 +3181,21 @@ class QuicAssociationManager:
         try:
             await activate()
         except BaseException as error:
+            # Do not let queued setup data re-enter a failed Framer and
+            # publish a second, unrelated error while Stop is yielding.
+            if isinstance(transport, QuicTransport):
+                transport._discard_frame_reader()
+            else:
+                transport._stop_decoder()
             try:
-                await transport._stop_framers()
+                try:
+                    await transport._stop_framers()
+                finally:
+                    # Release the stream or DATAGRAM slot before wait_closed()
+                    # lets the listener admit a replacement.
+                    await transport.abort("Inbound QUIC member setup failed")
             finally:
                 connection._report_connection_error(error, suggest_reestablishment=False)
-                await transport.abort("Inbound QUIC member setup failed")
             raise
         finally:
             connection.race_task = None
@@ -3635,6 +3645,9 @@ class TransportLayer(asyncio.Protocol):
     async def _activate_candidate(self):
         try:
             await self._start_framers()
+            if self._open_error is not None:
+                # Framer Start may have caught cancellation during setup.
+                raise self._open_error
             if not path_satisfies_constraints(self.local_endpoint, self.connection.transport_properties,
                                               self.connection.connection_context):
                 raise OSError("Candidate path no longer satisfies System Policy")
@@ -5201,12 +5214,32 @@ class QuicTransport(FramedStreamTransport):
         self._discard_decoded()
         self.framer_stack.discard_input()
 
+    def _interrupt_candidate(self, error):
+        # Until Ready this stream is just one attempt. A wire failure must
+        # wake Framer Start, not fail the Connection or its queued Sends.
+        if self._open_task is None:
+            return False
+        if self._open_error is None:
+            self._open_error = error or ConnectionError("QUIC stream closed during establishment")
+            if self._open_task is not current_task_or_none() and not self._open_task.cancelling():
+                self._open_task.cancel()
+        return True
+
     async def active_open_stream(self):
         if self.can_receive and self.framer_stack is not None:
             # A Framer can defer readiness until it parses peer setup bytes.
             self._reader_task = self.loop.create_task(self._pump_reader())
-        if not await self._activate_candidate():
-            return False
+        if self.connection._pending_clone_properties is None:
+            self._open_task = asyncio.current_task()
+        try:
+            if not await self._activate_candidate():
+                return False
+        except asyncio.CancelledError:
+            if self._open_error is not None:
+                raise self._open_error from None
+            raise
+        finally:
+            self._open_task = None
         # Only the winner may publish its validated path to the Connection
         # and its group. Other candidates may still be starting Framers.
         self.association._attach_connection(self.connection)
@@ -5524,6 +5557,8 @@ class QuicTransport(FramedStreamTransport):
         self._cancel_delivery_timeout()
         if error_code or self._delivery_pending():
             self._peer_error = QuicStreamError(self.stream_id, error_code, operation)
+        if self._interrupt_candidate(self._peer_error):
+            return
         self._peer_event_task = self.association.create_background_task(
             self._handle_peer_stream_event(error_code, operation)
         )
@@ -5581,6 +5616,8 @@ class QuicTransport(FramedStreamTransport):
         return True
 
     async def _terminate_from_stream_error(self, error):
+        if self._interrupt_candidate(error):
+            return
         await self._close_raw(
             abort=True,
             error_code=QUIC_TAPS_ABORT_ERROR_CODE,
@@ -5609,6 +5646,8 @@ class QuicTransport(FramedStreamTransport):
             self._discard_frame_reader()
         for task in list(self._send_tasks):
             task.cancel()
+        if self._interrupt_candidate(error):
+            return
         if error is not None:
             self.connection._report_connection_error(
                 error,
