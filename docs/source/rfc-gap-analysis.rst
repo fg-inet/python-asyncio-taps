@@ -272,7 +272,7 @@ Latest correctness fixes
    exercises IPv4 and IPv6 with TLS 1.2 and TLS 1.3, both roles, rejection,
    rotation, ticket isolation, cancellation, redaction and one offer per
    race. No PSK support is claimed for QUIC. Missing identity, unsupported
-   policies, generic algorithm lists and external signer handles fail
+   policies, generic algorithm lists and non-callable signer handles fail
    closed. See `RFC 9622 Section 6.3.7 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.7>`__
    and `RFC 9623 Section 5.3 <https://www.rfc-editor.org/rfc/rfc9623.html#section-5.3>`__.
 7. **Certificate bundles and trust anchors.** TLS/TCP and QUIC select
@@ -284,6 +284,13 @@ Latest correctness fixes
    live association isolation. Multiple chains for the same key type on
    one transport are not supported. See
    `RFC 9622 Section 6.3.2 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.2>`__.
+8. **External signing.** A certificate-only bundle can delegate RSA-PSS
+   or ECDSA signatures to a synchronous provider. ``tests/test_external_signing.py``
+   exercises TLS 1.2 and 1.3 via GnuTLS and QUIC via aioquic over IPv4 and
+   IPv6. Tests cover mutual authentication, peer selection, signer refusal
+   and cancellation, invalid signatures, rotation and session isolation.
+   The signer is a software test device, not a physical HSM. See
+   `RFC 9622 Section 6.3.8 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.8>`__.
 
 Previously fixed findings
 -------------------------
@@ -360,7 +367,7 @@ RFC 9621 audit
        version, group, signature and ciphersuite restrictions constrain
        candidate eligibility. Both transports support multiple CA files
        and mutual certificate authentication. External PSKs require TLS/TCP with PSK
-       callbacks. External signing remains unsupported.
+       callbacks. External certificate signing requires provider support.
    * - Peer independence from TAPS
      - ``verified``
      - TCP, UDP, TLS, QUIC, and multicast use ordinary wire protocols and do
@@ -804,10 +811,10 @@ Security and transport-specific behavior
      - A synchronous trust callback receives peer certificate data and can
        veto establishment on clients and mutually authenticated listeners
        for TLS and QUIC. The identity callback
-       can unlock an encrypted local key. This is not a general private-key
-       signing callback. External-signer handles and the
-       legacy untyped algorithm list are not wired into the handshakes.
-       Explicit requests for these unsupported mechanisms are rejected.
+       can unlock an encrypted local key. A separate, synchronous
+       signing callback delegates digest signing without loading a PEM
+       private key. Opaque handles and untyped algorithm lists are rejected.
+       Async signers and interruption during a device call are unsupported.
        Session-cache capacity and lifetime constrain both the TLS/TCP client
        cache and the QUIC ticket caches.
    * - Multicast
@@ -1279,8 +1286,9 @@ intentional scope choice rather than an RFC 9621 or RFC 9622 violation.
        Changing the verified name, trust anchors or pins prevents cross-policy
        reuse. Dynamic trust callbacks and client certificates require full
        handshakes. External PSKs authenticate independently of cached
-       tickets. TLS early data, application-managed server ticket keys
-       and external signers are not implemented.
+       tickets. GnuTLS external signing excludes explicit ciphersuite lists
+       and mixed local/external TLS identities. TLS early data and
+       application-managed server ticket keys are not implemented.
    * - QUIC
      - ``partial``
      - The live ``aioquic`` backend implements stream-per-TAPS-Connection
@@ -1417,9 +1425,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
    one outgoing profile per association, not per multiplexed Message
    (see `RFC 9622 Section 8.1.6 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.6>`__).
    Neither marking nor a capacity profile guarantees priority at a router.
-2. **Advanced security and implementation breadth.** External signers
-   and QUIC external PSKs need
-   provider-backed handshake tests before enabling them. Managed DNS views,
+2. **Advanced security and implementation breadth.** QUIC external PSKs
+   need provider-backed handshake tests before enabling them. Managed DNS views,
    TLS/TCP server ticket-key management, cross-Initiate socket pooling and
    native concurrent multipath are separate projects. Missing MPTCP,
    UDP-Lite and SCTP are not by themselves abstract-API defects.
@@ -1440,7 +1447,8 @@ and `Section 8.1.1 <https://www.rfc-editor.org/rfc/rfc9622.html#section-8.1.1>`_
   Contention across actual network paths and physical-interface handover
   remain field checks. The mixed QUIC matrix uses 4 and 12 Mbit/s links
   with and without loss, not independently delayed paths per member.
-- **Portability:** exercise the optional multicast bindings between real
+- **Portability:** verify a hardware-backed signing provider, exercise
+  the optional multicast bindings between real
   hosts and the Network.framework TLS listener with an authorized identity.
   Do not promote those combinations to verified based on a mocked binding
   or a different backend's successful handshake.

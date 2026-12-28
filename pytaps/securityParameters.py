@@ -6,7 +6,7 @@ import ssl
 from functools import cache
 
 from . import handshake_policy, tls_psk
-from .certificates import CertificateBundle, bundles
+from .certificates import CertificateBundle, SignerHandle, bundles
 from .utility import setup_logger
 
 logger = setup_logger(__name__, "magenta")
@@ -143,6 +143,8 @@ class SecurityParameters:
         if self.pre_shared_key is not None:
             return {"tls-tcp"}
         if self.mode == "disabled":
+            if self.has_signer:
+                raise ValueError("Disabled security cannot use an external signer")
             if versions:
                 raise ValueError("Disabled security cannot enforce allowed TLS versions")
             if self.cipher_suites is not None:
@@ -152,7 +154,15 @@ class SecurityParameters:
             return {"tcp", "udp"}
         protocols = {"tls-tcp"} if self.cipher_suites is None or self.tcp_cipher_policy() else set()
         restricted = any(self.algorithm_policy)
-        if restricted and not handshake_policy.tcp_versions(self):
+        if self.uses_external_signer("tls-tcp"):
+            try:
+                from .tls_external import available
+                supported = available(self)
+            except (ImportError, OSError):
+                supported = False
+            if not supported:
+                protocols.discard("tls-tcp")
+        elif restricted and not handshake_policy.tcp_versions(self):
             protocols.discard("tls-tcp")
         if (quic_available and (not versions or ssl.TLSVersion.TLSv1_3 in versions)
                 and (self.cipher_suites is None or self.quic_cipher_names())
@@ -171,7 +181,8 @@ class SecurityParameters:
         return [name for name, supplied in (
             ("securityAlgorithms", bool(self.security_algorithms)),
             ("preSharedKey", self.pre_shared_key is not None and tls_psk.policy(self) is None),
-            ("privateKeyCallbackHandle", self.private_key_callback_handle is not None),
+            ("privateKeyCallbackHandle", self.private_key_callback_handle is not None and
+             (not callable(self.private_key_callback_handle) or not (self._identities or self.public_key))),
         ) if supplied]
 
     @property
@@ -193,11 +204,28 @@ class SecurityParameters:
         self.identity = identities
         return self
 
+    @property
+    def has_signer(self):
+        return callable(self.private_key_callback_handle) or any(b.signer is not None for b in self._identities)
+
+    def uses_external_signer(self, protocol):
+        return self.has_signer and any(b.signer is not None for b in self.bundles_for(protocol))
+
     def bundles_for(self, protocol):
+        if callable(self.private_key_callback_handle):
+            if len(self._identities) > 1 or self.private_key is not None:
+                raise ValueError("Bind the external signer to a single certificate bundle")
+            bundle = self._identities[0] if self._identities else CertificateBundle(self.public_key)
+            if bundle.private_key is not None or bundle.signer is not None:
+                raise ValueError("A certificate bundle cannot have two key providers")
+            if protocol not in bundle.protocols:
+                return ()
+            return (CertificateBundle(bundle.certificate, protocols=bundle.protocols,
+                                      signer=self.private_key_callback_handle),)
         if not self._identities:
             return (CertificateBundle(self.public_key, self.private_key),) if self.public_key else ()
         if self.private_key is not None:
-            if len(self._identities) != 1 or self._identities[0].private_key is not None:
+            if self.has_signer or len(self._identities) != 1 or self._identities[0].private_key is not None:
                 raise ValueError("Specify a separate private key on each certificate bundle")
             bundle, = self._identities
             if protocol not in bundle.protocols:
@@ -297,7 +325,7 @@ class SecurityParameters:
         logger.info("Configured private key path.")
 
     def add_private_key_callback_handle(self, handle):
-        self.private_key_callback_handle = handle
+        self.private_key_callback_handle = SignerHandle(handle) if callable(handle) else handle
         logger.info("Configured external private key callback handle.")
 
     def add_public_key(self, public_key):
@@ -514,7 +542,7 @@ class SecurityParameters:
             "signatureAlgorithm": self.signature_algorithms,
             "preSharedKey": "[redacted]" if self.pre_shared_key is not None else None,
             "privateKey": self.private_key,
-            "privateKeyCallbackHandle": self.private_key_callback_handle,
+            "privateKeyCallbackHandle": "[redacted]" if self.has_signer else self.private_key_callback_handle,
             "publicKey": self.public_key,
             "alpnProtocols": list(self.alpn_protocols),
             "serverName": self.server_name,

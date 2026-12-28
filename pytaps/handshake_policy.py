@@ -84,6 +84,16 @@ def configure_quic(quic, policy, *, certificates=False):
     quic._initialize = initialize_tls
 
 
+def tcp_provider_applied(params, transport):
+    if params.uses_external_signer("tls-tcp"):
+        from .tls_external import ExternalTLSObject as expected
+    elif any(params.algorithm_policy):
+        from .tls_policy import PolicyTLSObject as expected
+    else:
+        return True
+    return isinstance(transport.get_extra_info("ssl_object"), expected)
+
+
 def tcp_versions(params):
     """Intersect versions, ciphers and key types before racing a TLS socket."""
     try:

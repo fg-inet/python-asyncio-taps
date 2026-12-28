@@ -250,15 +250,16 @@ class Preconnection:
                 security_context.set_ciphers(":".join(policy[ssl.TLSVersion.TLSv1_2]))
             if ssl.TLSVersion.TLSv1_3 in policy and hasattr(security_context, "set_ciphersuites"):
                 security_context.set_ciphersuites(":".join(policy[ssl.TLSVersion.TLSv1_3]))
-        restricted = any(self.security_parameters.algorithm_policy)
+        identities = self.security_parameters.bundles_for("tls-tcp")
+        external = any(identity.signer is not None for identity in identities)
+        restricted = not external and any(self.security_parameters.algorithm_policy)
         if restricted:
             from .handshake_policy import tcp_versions
             versions = tcp_versions(self.security_parameters)
         # RFC 9622 Section 6.3.8: a protected local identity needs a private key
         # operation, which is where the identity challenge callback is invoked.
-        identities = self.security_parameters.bundles_for("tls-tcp")
         check_tls_slots(identities)
-        if not restricted:
+        if not restricted and not external:
             for identity in identities:
                 security_context.load_cert_chain(
                     identity.certificate, keyfile=identity.private_key,
@@ -310,8 +311,11 @@ class Preconnection:
         security_context._pytaps_session_cache_lifetime = (
             self.security_parameters.session_cache_lifetime
         )
-        if restricted:
-            from .tls_policy import configure
+        if external or restricted:
+            if external:
+                from .tls_external import configure
+            else:
+                from .tls_policy import configure
             configure(security_context, self.security_parameters, is_listener, alpn_protocols, identities)
         return security_context
 

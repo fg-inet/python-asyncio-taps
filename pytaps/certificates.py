@@ -1,6 +1,7 @@
 """Local certificate bundles shared by TLS/TCP and QUIC."""
 import os
 import ssl
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -9,14 +10,35 @@ _STACKS = ("tls-tcp", "quic")
 
 
 @dataclass(frozen=True)
+class SignerHandle:
+    callback: Callable = field(repr=False)
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __call__(self, scheme, digest):
+        return self.callback(scheme, digest)
+
+
+@dataclass(frozen=True)
 class CertificateBundle:
-    """PEM chain (leaf first), optionally with a separate PEM key."""
+    """PEM chain (leaf first), with a PEM key or an external digest signer."""
 
     certificate: str
     private_key: str | None = field(default=None, repr=False)
     protocols: tuple[str, ...] = _STACKS
+    signer: Callable[[str, bytes], bytes] | None = field(default=None, repr=False, kw_only=True)
+
+    def __deepcopy__(self, memo):
+        # A provider handle is a capability, not copyable key material.
+        return self
 
     def __post_init__(self):
+        if self.signer is not None:
+            if not callable(self.signer):
+                raise TypeError("An external signer must be callable")
+            if self.private_key is not None:
+                raise ValueError("Choose a private key or an external signer, not both")
         for name in ("certificate", "private_key"):
             path = getattr(self, name)
             if name == "private_key" and path is None:
@@ -59,6 +81,8 @@ def check_tls_slots(identities):
 
 
 def load_key(identity, challenge):
+    if identity.signer is not None:
+        raise ValueError("An external signing identity has no local private key")
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
     pem = Path(identity.private_key or identity.certificate).read_bytes()

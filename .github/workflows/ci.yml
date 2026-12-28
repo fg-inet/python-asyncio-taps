@@ -78,6 +78,10 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -m pip install -e '.[test,quic,system-policy]'
+      - name: Require the external signing provider
+        run: |
+          brew list --versions gnutls || brew install gnutls
+          python -c "import pytaps.tls_external"
       - name: Verify native provisioning domain discovery
         run: python -m pytest -q -W error tests/test_pvd.py tests/test_router_advertisement.py tests/test_dhcp.py tests/test_pvd_https.py
       - name: Verify Router Advertisements on a disposable Darwin tunnel
@@ -102,7 +106,7 @@ jobs:
       - name: Verify TLS/TCP and QUIC negotiation, resumption and trust boundaries
         run: >-
           python -m pytest -q -W error tests/test_tls_sessions.py tests/test_handshake_policy.py
-          tests/test_external_psk.py tests/test_certificate_bundles.py
+          tests/test_external_psk.py tests/test_certificate_bundles.py tests/test_external_signing.py
       - name: Verify scoped DNS views, TTLs and VPN no-fallback controls
         run: python -m pytest -q -W error tests/test_scoped_dns.py -k 'not two_network_dns_views_on_wire'
       - name: Verify incremental dual-stack DNS and bounded candidate racing
@@ -206,6 +210,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[test,dev,quic]'
+          python -c "import pytaps.tls_external"
 
       - name: Lint
         run: |

@@ -64,9 +64,7 @@ TLS/TCP is ineligible, but QUIC can still negotiate it. An explicit list
 never permits a plaintext fallback. Pass ``None`` to restore the defaults.
 An explicit TLS version list, required peer authentication, a certificate
 pin or a trust veto likewise excludes opportunistic plaintext. Generic
-algorithm lists and external signing handles can be represented
-but cannot currently be used to establish or listen. PyTAPS reports a
-configuration error rather than using a different credential.
+algorithm lists and opaque, non-callable signing handles are rejected.
 
 To restrict key exchange and handshake signatures independently, use the
 named lists from `RFC 9622 Section 6.3.5 <https://www.rfc-editor.org/rfc/rfc9622.html#section-6.3.5>`__::
@@ -83,7 +81,7 @@ for either list. The configuration exposes ``supportedGroup`` and
 ``signatureAlgorithm``. These settings do not replace certificate validation.
 
 Install ``python -m pip install -e '.[tls-policy,quic]'`` for both providers.
-Explicit lists on TLS/TCP use the optional pyOpenSSL memory-BIO provider;
+For local PEM keys, explicit TLS/TCP lists use the optional pyOpenSSL memory-BIO provider;
 without either list the standard Python TLS backend is unchanged. QUIC uses
 aioquic's TLS 1.3 handshake, including the listener's choice of signing scheme.
 If a provider lacks the required controls or no compatible choice remains
@@ -162,6 +160,41 @@ Changing trust anchors or Listener certificates prevents reuse of previous
 sessions. Client identities require fresh handshakes, not resumed sessions
 or cross-Initiate QUIC association reuse. QUIC client authentication takes
 place in the initial handshake, without 0-RTT.
+
+For **external signing**, PyTAPS needs the public PEM certificate chain
+and a callable, not a local private key. Use one callable per identity.
+For example, with an application-supplied device adapter::
+
+    security = taps.SecurityParameters()
+    security.add_identity(taps.CertificateBundle("rsa.crt", signer=rsa_device.sign_digest))
+    security.add_identity(taps.CertificateBundle("ec.crt", signer=ec_device.sign_digest))
+
+Alternatively, bind ``security.add_private_key_callback_handle(callback)``
+to a single certificate-only identity. The password callback for encrypted
+PEM files is separate. Neither an inline key nor a separate key path is
+accepted for an external identity.
+
+The synchronous callback ``callback(scheme, digest)`` returns ``bytes``.
+The input is already hashed: do not hash it a second time. For
+``rsa_pss_rsae_sha256``, for example, use RSA-PSS with SHA-256, MGF1
+with SHA-256 and a 32-byte salt. RSA requires at least 2048 bits.
+For ``ecdsa_secp256r1_sha256``, return a DER-encoded ECDSA signature,
+not two concatenated integers. PyTAPS checks the signature against the
+certificate before returning it to the handshake. Exceptions, cancelled
+signing, invalid signatures and coroutine results fail that handshake.
+The callback runs on the event-loop thread: use a fast, bounded operation.
+Cancelling Initiate interrupts a pending handshake but cannot preempt a
+synchronous device call in progress.
+
+TLS/TCP external signing requires ``python -m pip install -e '.[external-signing]'``
+and the GnuTLS 3.7+ shared library (e.g. ``brew install gnutls`` on macOS).
+This provider requires all TLS/TCP bundles to use external signers.
+Explicit ciphersuite lists and unsupported group or signature policies
+exclude this TLS/TCP candidate. QUIC uses the ``quic`` extra without GnuTLS.
+External signing does not authorize cleartext fallback. Listeners using
+external signers do not issue or accept session tickets. Replace the
+bundle and restart the Listener to rotate a device key; do not mutate a
+signer shared by existing Preconnections.
 
 For plain UDP, opt out of transport security and use the datagram profile::
 

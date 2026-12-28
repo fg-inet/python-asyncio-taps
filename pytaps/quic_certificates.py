@@ -8,13 +8,16 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 
 from .certificates import load_key
+from .signing import SigningKey, public_chain
 
 
 def supported(params, *, is_client):
     """Do not offer a QUIC candidate that cannot enforce this policy."""
-    multiple = len(params.bundles_for("quic")) > 1
+    bundles = params.bundles_for("quic")
+    multiple = len(bundles) > 1
+    external = any(b.signer is not None for b in bundles)
     mutual = not is_client and params.require_peer_authentication and params.trustedCA
-    if not multiple and not mutual:
+    if not multiple and not mutual and not external:
         return True
     try:
         from aioquic import tls
@@ -27,10 +30,10 @@ def supported(params, *, is_client):
                        and hasattr(tls.Context, "_server_handle_certificate_verify")
                        and hasattr(tls.Context(is_client=False), "_request_client_certificate")):
         return False
+    if (multiple or external) and not hasattr(tls.Context, "_signature_algorithms_for_private_key"):
+        return False
     if not multiple:
         return True
-    if not hasattr(tls.Context, "_signature_algorithms_for_private_key"):
-        return False
     if is_client:
         return hasattr(tls.Context, "_client_handle_certificate_request")
     return (hasattr(tls.Context, "_server_handle_hello") and hasattr(tls, "pull_client_hello")
@@ -42,6 +45,9 @@ def _read_chain(path):
 
 
 def _load_bundle(bundle, challenge):
+    if bundle.signer is not None:
+        leaf, *chain = public_chain(bundle)
+        return leaf, chain, SigningKey(leaf, bundle.signer)
     leaf, *chain = _read_chain(bundle.certificate)
     try:
         key = load_key(bundle, challenge)
@@ -62,6 +68,7 @@ def configure(configuration, params, is_client):
     if identities:
         configuration.certificate, configuration.certificate_chain, configuration.private_key = identities[0]
     configuration._pytaps_identities = identities
+    configuration._pytaps_external = any(isinstance(key, SigningKey) for _, _, key in identities)
     configuration._pytaps_client_trust = None
     anchors = params.trustedCA or params.pinned_server_certificates
     if anchors:
@@ -99,6 +106,16 @@ def install(context, configuration):
     from aioquic import tls
 
     identities = configuration._pytaps_identities
+    if configuration._pytaps_external:
+        for_key = context._signature_algorithms_for_private_key
+
+        def schemes():
+            key = context.certificate_private_key
+            if not isinstance(key, SigningKey):
+                return for_key()
+            return [s for s in context._signature_algorithms if getattr(s, "name", "").lower() in key.schemes]
+
+        context._signature_algorithms_for_private_key = schemes
     if len(identities) > 1:
         if configuration.is_client:
             on_request = context._client_handle_certificate_request

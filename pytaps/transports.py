@@ -343,6 +343,7 @@ class PytapsQuicProtocol(
         config = getattr(quic, "configuration", None)
         policy = getattr(config, "_pytaps_algorithm_policy", None)
         certificates = (len(getattr(config, "_pytaps_identities", ())) > 1
+                        or getattr(config, "_pytaps_external", False)
                         or getattr(config, "_pytaps_client_trust", None) is not None)
         if policy is not None or certificates:
             from .handshake_policy import configure_quic
@@ -2403,7 +2404,7 @@ class QuicAssociationManager:
         params = listener.security_parameters
         ticket_scope = (local_endpoint._attachment, certificate_scope(configuration),
                         params.algorithm_policy, params.cipher_suites, tuple(configuration.alpn_protocols))
-        mutual = configuration._pytaps_client_trust is not None
+        fresh_handshake = configuration._pytaps_client_trust is not None or configuration._pytaps_external
 
         def store_session_ticket(ticket):
             listener.connection_context.cache_quic_server_session_ticket(
@@ -2421,8 +2422,8 @@ class QuicAssociationManager:
         options = dict(
             configuration=configuration,
             create_protocol=create_protocol,
-            session_ticket_fetcher=None if mutual else fetch_session_ticket,
-            session_ticket_handler=None if mutual else store_session_ticket,
+            session_ticket_fetcher=None if fresh_handshake else fetch_session_ticket,
+            session_ticket_handler=None if fresh_handshake else store_session_ticket,
             stream_handler=None,
         )
         if local_endpoint._attachment:
@@ -6487,10 +6488,10 @@ class TcpTransport(FramedStreamTransport):
                     self._open_error = ssl.SSLError("TLS peer did not authenticate with the external PSK")
                     transport.abort()
                     return
-            if self.protocol_name == "tls-tcp" and security_parameters and any(security_parameters.algorithm_policy):
-                from .tls_policy import PolicyTLSObject
+            if self.protocol_name == "tls-tcp" and security_parameters:
+                from .handshake_policy import tcp_provider_applied
 
-                if not isinstance(transport.get_extra_info("ssl_object"), PolicyTLSObject):
+                if not tcp_provider_applied(security_parameters, transport):
                     self._open_error = ssl.SSLError("Event loop did not apply the TLS handshake policy")
                     transport.abort()
                     return

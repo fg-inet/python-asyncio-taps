@@ -496,6 +496,18 @@ peer presents it; returning a falsy value or raising rejects that candidate. It
 runs for both TLS and QUIC. The identity challenge callback is invoked when a
 private key operation is needed to unlock a protected local identity.
 
+For an external key, supply a certificate-only PEM chain and a synchronous
+signer instead of a passphrase:
+
+~~~python
+security.add_identity(taps.CertificateBundle("chain.pem", signer=device.sign_digest))
+~~~
+
+The signer receives a TLS signature scheme name and an already hashed digest.
+It returns signature bytes, never the private key. TLS/TCP requires the
+`external-signing` extra and GnuTLS 3.7+; QUIC uses the `quic` extra.
+See the [API guide](docs/source/api.rst) for the formats and limitations.
+
 ## Live Video Example
 
 `examples/video_example` streams live H.264 over QUIC with one TAPS Message per
