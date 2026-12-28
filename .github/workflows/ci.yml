@@ -263,7 +263,13 @@ jobs:
             log="$RUNNER_TEMP/pool-$scenario.log"
             status=0
             timeout 120s sh tests/interop/linux_quic_handover.sh "$(command -v python)" "$scenario" 2>&1 | tee "$log" || status=$?
-            sed -n 's/^.*Pool wire: /::notice title=Pool wire::/p' "$log"
+            # Keep both scenarios visible within the per-step notice limit.
+            sed -n 's/^.*Pool wire: //p' "$log" | awk -v mode="$scenario" '
+              { report[$2] = report[$2] (report[$2] ? " | " : "") $0 }
+              END {
+                for (proto in report)
+                  printf "::notice title=Pool wire (%s, %s)::%s\n", proto, mode, report[proto]
+              }'
             if [[ "$status" != 0 ]]; then
               tail -35 "$log" | tr '\n' '|' | sed 's/^/::error title=Pool diagnostics::/'
               exit "$status"
